@@ -170,7 +170,7 @@ carried. The `libLiteRt.so` comes from the Google Maven AAR, not a source build
 $ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.2.12479018"
 $env:ANDROID_HOME      = "$env:LOCALAPPDATA\Android\Sdk"
 $env:ANDROID_NDK_HOME  = $ndk
-$env:CARGO_TARGET_DIR  = "C:\kt-android"   # keep the Rust build off the long repo path
+$env:CARGO_TARGET_DIR  = "D:\kt-android"   # short path off the repo tree, on the Dev Drive
 ```
 
 `cargo-ndk` (`cargo install cargo-ndk`) is required to cross-compile the Rust
@@ -295,8 +295,9 @@ end, and Play rejects the artifact, so nothing ships by accident.
 - **The engine's key is sealed.** After first launch there is no plaintext
   `encryption.key` in the app's `bigtiny-v2/` directory, and provider keys
   still work after a force-stop.
-- **Specialists and Memorabilia are off.** The model is *not* offered
-  `call_specialist`, and neither pane appears in Settings.
+- **Memorabilia is off, Specialists are on.** The model *is* offered
+  `call_specialist` (when Specialists are enabled), while Memorabilia stays
+  excluded from Settings and the model's toolset on Android.
 - **Share into Kitty** from another app (an image, a PDF, a link): a new chat
   opens with it attached.
 - **Notifications**: the four channels (approvals, finished, problems, engine
