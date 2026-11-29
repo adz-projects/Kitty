@@ -264,7 +264,7 @@ body:has(.overlay-root) {
 .overlay-root {
   display: flex;
   align-items: flex-end;
-  justify-content: center;
+  justify-content: flex-end;
   height: 100%;
   padding: 0;
   overflow: hidden;
@@ -273,6 +273,7 @@ body:has(.overlay-root) {
 .overlay-run-card {
   position: relative;
   width: 100%;
+  max-width: 480px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -343,12 +344,18 @@ body:has(.overlay-root) {
 .overlay-run-control-wrap {
   position: relative;
   display: inline-flex;
+  min-width: 0;
+}
+
+.overlay-run-control-wrap:has(> .overlay-run-attach, > .effort-picker) {
+  flex-shrink: 0;
 }
 
 .overlay-run-attach {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 28px;
   height: 28px;
   padding: 0;
@@ -369,7 +376,8 @@ body:has(.overlay-root) {
 }
 
 .overlay-run-cwd {
-  max-width: none;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .overlay-run-cwd:hover {
@@ -394,6 +402,7 @@ body:has(.overlay-root) {
   align-items: center;
   gap: 5px;
   height: 100%;
+  min-width: 0;
   padding: 0 4px 0 9px;
   border: none;
   background: transparent;
@@ -425,16 +434,22 @@ body:has(.overlay-root) {
 }
 
 /* Override the `@media (max-width: 700px)` 90px mobile cap (the desktop
-   overlay is 580px wide) and size the label to fit ~"Qwen: DeepSeek V4 4.1 1017". */
+   overlay is 480px wide) and size the label to fit ~"Qwen: DeepSeek V4 4.1 1017". */
 .overlay-run-footer .provider-badge {
-  max-width: none;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .overlay-run-footer .provider-badge-label {
   max-width: 24ch;
 }
 
+.overlay-run-footer .effort-picker {
+  flex-shrink: 0;
+}
+
 .overlay-run-send {
+  flex-shrink: 0;
   height: 28px;
   padding: 0 14px;
   line-height: 1;
@@ -454,7 +469,7 @@ body:has(.overlay-root) {
 
 .overlay-root .mode-popover.overlay-run-popover.provider-popover {
   min-width: 240px;
-  max-width: 380px;
+  max-width: 280px;
 }
 
 .overlay-root .mode-popover.overlay-run-popover.cwd-popover {
@@ -2262,8 +2277,23 @@ body:has(.overlay-root) {
      flex-start alignment would otherwise leave the icon sitting above. */
   margin-top: 2px;
 }
+.provider-option-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
 .provider-option-name {
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.provider-option-meta {
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mode-popover-sep {
   border: none;
@@ -2589,6 +2619,12 @@ body:has(.overlay-root) {
   min-height: 0;
   overflow-y: auto;
 }
+.session-list-top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+}
 .session-search {
   display: flex;
   gap: 6px;
@@ -2599,18 +2635,50 @@ body:has(.overlay-root) {
   background: var(--surface);
   z-index: 2;
 }
+.session-list-top .session-search {
+  position: static;
+}
+.session-search-field {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.session-search-field input {
+  width: 100%;
+  padding-right: 28px;
+}
+.session-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-base);
+  line-height: 1;
+}
 .session-list-head {
   /* Pinned to the top of the sidebar while the chats scroll under it. On the
-     desktop the search box is up in the title bar, so this is the first thing
-     in the list; where the search box still heads the list, it pins below it. */
+     desktop the search box is up in the title bar, so this sticks on its own;
+     elsewhere `.session-list-top` holds both together without a magic offset. */
   position: sticky;
   top: 0;
   background: var(--surface);
   z-index: 1;
   border-bottom: 1px solid var(--border);
 }
-.session-search + .session-list-head {
-  top: 51px;
+.session-list-top .session-list-head {
+  position: static;
 }
 .session-primary-actions {
   display: flex;
@@ -2840,6 +2908,22 @@ body:has(.overlay-root) {
 }
 .session-selection-bar .chat-error {
   padding: 0;
+}
+/* "Move N chats to" picker: one full-width row per folder. */
+.folder-move-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.folder-move-list > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  padding: 10px 12px;
 }
 .session-title {
   grid-area: 1 / 1;
@@ -4927,4 +5011,275 @@ button.link {
 [data-theme-style='cli'][data-theme='dark']
   :is(.session-item.active, .settings-nav button.active, button.primary) {
   box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Touch devices have no hover, so row/folder controls and wrapping action bars stay accessible. */
+:root[data-platform='android'] .session-row-actions,
+:root[data-platform='android'] .folder-actions {
+  opacity: 1;
+}
+
+.artifacts-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+:root[data-platform='android'] .artifact-actions,
+:root[data-platform='android'] .output-card-actions {
+  flex-wrap: wrap;
+}
+
+/* --- Pass 2: Chat transcript wrapper, scroll-to-bottom pill & empty state --- */
+.message-list-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.message-list-wrap > .message-list {
+  flex: 1;
+  min-height: 0;
+}
+.scroll-bottom-btn {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  box-shadow: var(--overlay-shadow);
+}
+.chat-empty-state {
+  margin: auto;
+  max-width: 300px;
+  padding: 24px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  color: var(--text-muted);
+}
+.chat-empty-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+.chat-empty-sub {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+/* --- Pass 2: Android header pill, composer footer controls & 1-tap actions --- */
+:root[data-platform='android'] .main-header-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+:root[data-platform='android'] .main-header button.main-header-artifacts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 0 10px;
+}
+:root[data-platform='android'] .main-header button.main-header-artifacts.artifacts-unseen {
+  border-color: var(--accent);
+}
+:root[data-platform='android'] .composer-footer .provider-badge {
+  max-width: 132px;
+  min-width: 0;
+}
+:root[data-platform='android'] .composer-footer .provider-badge-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-platform='android'] .composer-footer .status-badge {
+  min-height: 36px;
+  padding: 0 8px;
+}
+:root[data-platform='android'] .composer-footer .composer-submit {
+  min-height: 36px;
+}
+.composer-attach-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 12px;
+  width: 100%;
+  font-size: var(--fs-md);
+}
+
+.msg-actions-mobile {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.msg-actions-mobile button.msg-action-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
+/* Mobile bubble width fits short prompts instead of stretching to 75%. */
+:root[data-platform='android'] .msg-user .bubble {
+  width: fit-content;
+  max-width: 82%;
+}
+@media (max-width: 600px) {
+  .msg-user .bubble {
+    width: fit-content;
+    max-width: 82%;
+  }
+}
+
+/* --- Pass 2: Saved Chats hold cue & touch interaction polish --- */
+.session-item.pressing {
+  background: var(--surface-2);
+  transform: scale(0.985);
+}
+@media (hover: none) {
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:hover {
+    background: var(--surface-2);
+  }
+  button.primary:hover {
+    background: var(--accent-fill, var(--accent));
+  }
+  button.link:hover,
+  .msg-actions button:hover,
+  .composer-attach:hover,
+  .artifact-actions button:hover,
+  .session-search-clear:hover {
+    background: transparent;
+  }
+  .session-item:hover,
+  .artifact-card:hover,
+  .settings-nav button:hover {
+    background: transparent;
+  }
+  .session-item.active:hover,
+  .settings-nav button.active:hover {
+    background: var(--surface-2);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-platform='android']
+    :is(button, .session-item, .artifact-card, .msg-action-pill, .scroll-bottom-btn):active:not(
+      :disabled
+    ) {
+    transform: scale(0.97);
+    transition: transform 90ms ease;
+  }
+}
+
+/* --- Pass 2: Mobile settings nav fade, tighter padding & stacked schedule cards --- */
+.sched-task-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.sched-task-title {
+  font-weight: 500;
+}
+.sched-task-meta {
+  font-size: var(--fs-xs-plus);
+}
+.sched-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.setup-move-btn {
+  font-size: var(--fs-sm);
+  line-height: 1;
+}
+
+@media (max-width: 600px) {
+  .settings-nav[data-nav-fade='right'] {
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+  .settings-nav[data-nav-fade='left'] {
+    mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+  }
+  .settings-nav[data-nav-fade='both'] {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 24px,
+      #000 calc(100% - 28px),
+      transparent
+    );
+  }
+  .settings-main {
+    padding: 16px 14px;
+  }
+  .mem-card {
+    padding: 12px 14px;
+  }
+  .sched-task-row {
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+  }
+  .sched-task-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+:root[data-platform='android'] .settings-main {
+  padding: 16px 14px;
+}
+:root[data-platform='android'] .mem-card {
+  padding: 12px 14px;
+}
+:root[data-platform='android'] .sched-task-row {
+  flex-direction: column;
+  align-items: stretch !important;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+:root[data-platform='android'] .sched-task-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
 }

@@ -37,7 +37,7 @@ pub struct OverlayHitRect {
 /// kept at a constant transparent height (`.shadow(false)`) so upward popovers
 /// and multiline prompts render inside the fixed surface without resizing or
 /// moving the native `HWND` (eliminating Win32/WebView2 resize flash and shift).
-const OVERLAY_W: u32 = 580;
+const OVERLAY_W: u32 = 480;
 const OVERLAY_H: u32 = 400;
 
 /// Slide-animation tuning (Round-3 follow-up: overlay rises from/sinks into the
@@ -181,6 +181,7 @@ pub fn create_overlay(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .title("Kitty")
         .inner_size(f64::from(OVERLAY_W), f64::from(OVERLAY_H))
         .min_inner_size(360.0, 72.0)
+        .max_inner_size(f64::from(OVERLAY_W), f64::from(OVERLAY_H))
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -232,9 +233,33 @@ fn overlay_target_position(_win: &WebviewWindow) -> Option<(i32, i32)> {
     None
 }
 
+/// Return `true` when the overlay's current physical size has drifted from
+/// `(OVERLAY_W, OVERLAY_H)` logical px (e.g. after a monitor or DPI change).
+fn overlay_size_needs_reset(phys_size: (u32, u32), scale: f64) -> bool {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let logical_w = f64::from(phys_size.0) / scale;
+    let logical_h = f64::from(phys_size.1) / scale;
+    (logical_w - f64::from(OVERLAY_W)).abs() > 2.0
+        || (logical_h - f64::from(OVERLAY_H)).abs() > 2.0
+}
+
+/// Re-apply the fixed logical overlay dimensions only if they have drifted,
+/// avoiding redundant `set_size` calls (and Win32 resize flash) on normal shows.
+fn ensure_overlay_size(win: &WebviewWindow) {
+    if let (Ok(phys), Ok(scale)) = (win.inner_size(), win.scale_factor()) {
+        if overlay_size_needs_reset((phys.width, phys.height), scale) {
+            let _ = win.set_size(tauri::LogicalSize::new(
+                f64::from(OVERLAY_W),
+                f64::from(OVERLAY_H),
+            ));
+        }
+    }
+}
+
 /// Position the overlay at its resting spot (used once, at creation).
 #[cfg(desktop)]
 fn place_overlay_bottom_right(win: &WebviewWindow) {
+    ensure_overlay_size(win);
     if let Some((x, y)) = overlay_target_position(win) {
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
     }
@@ -391,6 +416,7 @@ pub fn set_overlay_hit_rects(app: &AppHandle, rects: Vec<OverlayHitRect>) {
 /// rising out of the taskbar) to its resting position, then focus it. Falls
 /// back to a plain show if the work-area geometry can't be read.
 fn animate_overlay_in(win: &WebviewWindow) {
+    ensure_overlay_size(win);
     let target = overlay_target_position(win);
     let Some((x, target_y)) = target else {
         let _ = win.show();
@@ -1103,7 +1129,8 @@ pub fn open_wizard(app: &AppHandle, mode: &str) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_cwd, should_ignore_overlay_cursor, should_steal_focus_on_reveal, OverlayHitRect,
+        find_cwd, overlay_size_needs_reset, should_ignore_overlay_cursor,
+        should_steal_focus_on_reveal, OverlayHitRect, OVERLAY_H, OVERLAY_W,
     };
     use serde_json::json;
 
@@ -1190,5 +1217,16 @@ mod tests {
         assert!(should_steal_focus_on_reveal(false, 800, Some(750)));
         // User switched apps and typed again after submitting -> do not steal focus!
         assert!(!should_steal_focus_on_reveal(false, 4000, Some(120)));
+    }
+
+    #[test]
+    fn overlay_size_needs_reset_detects_dpi_drift_within_tolerance() {
+        assert!(!overlay_size_needs_reset((OVERLAY_W, OVERLAY_H), 1.0));
+        assert!(!overlay_size_needs_reset((OVERLAY_W * 2, OVERLAY_H * 2), 2.0));
+        // 1px rounding difference at fractional DPI stays untouched.
+        assert!(!overlay_size_needs_reset((721, 600), 1.5));
+        // Oversized window (e.g. stale DPI or 1.5x drift) triggers reset.
+        assert!(overlay_size_needs_reset((1080, 600), 1.5));
+        assert!(overlay_size_needs_reset((OVERLAY_W + 100, OVERLAY_H), 1.0));
     }
 }
