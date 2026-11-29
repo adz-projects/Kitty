@@ -41,6 +41,7 @@ pub async fn send_prompt(
     research: Option<crate::bigtiny::research::ResearchArgs>,
     critique: Option<String>,
     tidy: Option<bool>,
+    schedule: Option<bool>,
 ) -> Result<(), String> {
     // `/debate`: a moderator brief rides as the turn's last document, and the
     // panel it names is armed in the engine for this turn only.
@@ -110,6 +111,23 @@ pub async fn send_prompt(
                         .to_string()
                 } else {
                     "Could not read the chats to tidy.".to_string()
+                }
+            })?;
+        documents.push(doc);
+    }
+    // `/schedule`: the chat is marked so its model may propose a task, and
+    // the brief (the date, the folders, the rules) rides with the request.
+    if schedule.unwrap_or(false) {
+        let doc = crate::bigtiny::schedule::prepare(&app, &session_id)
+            .await
+            .map_err(|e| {
+                tracing::warn!("schedule prepare for {session_id}: {e}");
+                // An engine left running from before /schedule existed.
+                if e.contains("no schedule server") {
+                    "Kitty's engine is older than this Kitty and has no /schedule yet. It                      updates when it restarts: on its own once nothing is using it, or from the                      banner."
+                        .to_string()
+                } else {
+                    "Could not start scheduling.".to_string()
                 }
             })?;
         documents.push(doc);

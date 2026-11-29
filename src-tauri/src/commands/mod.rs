@@ -21,6 +21,7 @@ mod models;
 mod overnight;
 mod provider;
 mod research;
+mod schedule;
 mod scheduled_tasks;
 // Win32 GDI desktop capture — see `crate::screenshot` (docs/ANDROID.md §2.5).
 mod export;
@@ -49,6 +50,7 @@ pub use models::*;
 pub use overnight::*;
 pub use provider::*;
 pub use research::*;
+pub use schedule::*;
 pub use scheduled_tasks::*;
 #[cfg(windows)]
 pub use screenshot::*;

@@ -9,6 +9,15 @@ Nothing open.
 
 ## Noted for later
 
+- **Weekly and daily tasks keep their clock time across a DST change.**
+  Kitty's tasks are the engine's `once` and `interval` kinds, so a task from
+  `/schedule` (or Settings) that runs "every Friday at 12:00" is a 7-day
+  interval and runs at 11:00 or 13:00 after the clocks change. The engine's
+  `cron` kind runs in UTC, so it drifts the same way. A fix is a local-time
+  calendar kind in the engine (weekday + time, in a named time zone), which
+  would also let `/schedule` express "the first of each month" and "weekdays
+  only", which the brief now tells the model to decline.
+
 - **"Remember this" on an attachment or paste (overnight intake).** A
   document the user marks should go into Memorabilia without waiting for its
   topic to recur in a second chat. The engine supports it

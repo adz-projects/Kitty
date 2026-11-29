@@ -37,6 +37,12 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     takesText: true,
   },
   {
+    name: 'schedule',
+    args: 'what to do, and when',
+    description: 'Set up a task that runs later or on a repeat. You approve the plan first.',
+    takesText: true,
+  },
+  {
     name: 'tidy',
     args: '[what to keep or clear]',
     description: 'Suggest old chats to delete. You approve the list first.',

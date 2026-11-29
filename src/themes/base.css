@@ -2095,6 +2095,37 @@ body:has(.overlay-root) {
 .tidy-note {
   font-style: italic;
 }
+/* A /schedule plan awaiting the user (SchedulePrompt). */
+.schedule-summary {
+  margin: 0;
+}
+.schedule-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  align-items: center;
+}
+.schedule-facts dt {
+  color: var(--text-muted);
+}
+.schedule-facts dd {
+  margin: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.schedule-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.schedule-problems {
+  margin: 0;
+  padding-left: 1.2em;
+  color: var(--danger);
+}
 /* A deep research run's progress, above the composer (ResearchProgressCard). */
 .research-card {
   display: flex;

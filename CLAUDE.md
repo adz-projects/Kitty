@@ -278,6 +278,19 @@ engine-managed) and why mixing them is a bug.
   candidate's first and last exchange (`read_chats`) only after the user
   allows it there, which the engine enforces. Approving deletes the checked
   chats permanently, then the tidy chat itself.
+- **Scheduling in chat** (`bigtiny/schedule.rs`, `commands/schedule.rs`,
+  `lib/schedule.ts`, `SchedulePrompt`; engine
+  `BigTinyV2/daemon/src/schedule_draft/`). A message starting
+  `/schedule what, and when` marks the chat (the `schedule_draft` metadata
+  key, which is what offers the model `propose_schedule`) and sends a brief
+  with the date and time, the device's well-known folders and the rules for a
+  plan: self-contained run instructions, a local first run, a fixed repeat,
+  the folder it works in, and never deleting the user's files unasked. The
+  model proposes through `propose_schedule` (an always-ask tool), shown as a
+  card with the time in words, the folder (Change…), the setup it runs on
+  (the chat's by default) and Approve, Revise and Reject. Approving re-checks
+  the plan from Kitty's own copy of the call, creates the task like Settings
+  does, records it on the chat for the tool's result, and answers the call.
 - **Scheduled tasks** (`commands/scheduled_tasks.rs` over `/api/schedules`,
   `components/settings/ScheduledTasks.tsx`) — instructions the engine runs
   later, once or on an interval, on a chosen provider card with its system

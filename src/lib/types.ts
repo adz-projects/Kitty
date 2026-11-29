@@ -1143,6 +1143,7 @@ export interface OverlayPromptRequest {
   research?: { max_turns: number | null } | null;
   critique?: 'start' | 'continue' | null;
   tidy?: boolean | null;
+  schedule?: boolean | null;
   raw_prompt?: string | null;
 }
 

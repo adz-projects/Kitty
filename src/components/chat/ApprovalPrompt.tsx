@@ -2,6 +2,8 @@ import type { PendingApproval } from '@/lib/types';
 import { useApprovalStore } from '@/stores/approvalStore';
 import { RESEARCH_PLAN_TOOL } from '@/lib/research';
 import { ResearchPlanPrompt } from './ResearchPlanPrompt';
+import { SCHEDULE_TOOL } from '@/lib/schedule';
+import { SchedulePrompt } from './SchedulePrompt';
 import { TIDY_TOOL } from '@/lib/tidy';
 import { TidyPrompt } from './TidyPrompt';
 
@@ -36,6 +38,9 @@ export function ApprovalPrompt({
 }) {
   if (approval.tool_name === RESEARCH_PLAN_TOOL) {
     return <ResearchPlanPrompt approval={approval} inline={inline} />;
+  }
+  if (approval.tool_name === SCHEDULE_TOOL) {
+    return <SchedulePrompt approval={approval} inline={inline} />;
   }
   if (approval.tool_name === TIDY_TOOL) {
     return <TidyPrompt approval={approval} inline={inline} />;

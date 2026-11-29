@@ -59,6 +59,8 @@ pub struct OverlayPromptRequest {
     #[serde(default)]
     pub tidy: Option<bool>,
     #[serde(default)]
+    pub schedule: Option<bool>,
+    #[serde(default)]
     pub raw_prompt: Option<String>,
 }
 
@@ -156,7 +158,7 @@ fn build_attachment_signature(req: &OverlayPromptRequest) -> String {
     doc_labels.sort();
     let image_count = req.images.as_ref().map(|i| i.len()).unwrap_or(0);
     let slash_sig = format!(
-        "db:{},rs:{},cr:{},td:{}",
+        "db:{},rs:{},cr:{},td:{},sc:{}",
         req.debate.unwrap_or(false),
         req.research
             .as_ref()
@@ -164,6 +166,7 @@ fn build_attachment_signature(req: &OverlayPromptRequest) -> String {
             .unwrap_or_default(),
         req.critique.as_deref().unwrap_or(""),
         req.tidy.unwrap_or(false),
+        req.schedule.unwrap_or(false),
     );
     format!(
         "cwd:{cwd_sig}|slash:{slash_sig}|p:[{}]|d:[{}]|img:{image_count}",
@@ -1265,7 +1268,8 @@ pub async fn submit_overlay_prompt(app: AppHandle, req: OverlayPromptRequest) ->
             .critique
             .as_deref()
             .is_some_and(|s| crate::bigtiny::critique::Stage::parse(s).is_some())
-        || req.tidy.unwrap_or(false);
+        || req.tidy.unwrap_or(false)
+        || req.schedule.unwrap_or(false);
     if req.text.trim().is_empty() && !has_attachments && !has_slash_command {
         return Ok(());
     }
@@ -1533,6 +1537,21 @@ async fn execute_recorded_submission(
                         .to_string()
                 } else {
                     "Could not read the chats to tidy.".to_string()
+                }
+            })?;
+        documents.push(doc);
+    }
+    if req.schedule.unwrap_or(false) {
+        let doc = crate::bigtiny::schedule::prepare(app, &session_id)
+            .await
+            .map_err(|e| {
+                tracing::warn!("schedule prepare for {session_id}: {e}");
+                // An engine left running from before /schedule existed.
+                if e.contains("no schedule server") {
+                    "Kitty's engine is older than this Kitty and has no /schedule yet. It                      updates when it restarts: on its own once nothing is using it, or from the                      banner."
+                        .to_string()
+                } else {
+                    "Could not start scheduling.".to_string()
                 }
             })?;
         documents.push(doc);

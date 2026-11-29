@@ -2,6 +2,7 @@
 // frontend goes through these typed wrappers (CLAUDE.md rule 2).
 
 import type { ResearchDetail } from './research';
+import type { SchedulePlanView } from './schedule';
 import type { TidyState } from './tidy';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -209,7 +210,10 @@ export const ipc = {
     critique?: 'start' | 'continue',
     /** `/tidy`: Kitty grades the chats, ties the candidates to this chat, and
         this turn proposes which to delete (`bigtiny::tidy`). */
-    tidy?: boolean
+    tidy?: boolean,
+    /** `/schedule`: the chat may propose a scheduled task, and the brief
+        rides with the request (`bigtiny::schedule`). */
+    schedule?: boolean
   ) =>
     invoke<void>('send_prompt', {
       sessionId,
@@ -221,6 +225,7 @@ export const ipc = {
       research: research ?? null,
       critique: critique ?? null,
       tidy: tidy ?? null,
+      schedule: schedule ?? null,
     }),
   cancelPrompt: (sessionId: string) => invoke<void>('cancel_prompt', { sessionId }),
   /** Fresh (not client-cached) check of whether `session/prompt` is currently
@@ -521,6 +526,21 @@ export const ipc = {
   setDefaultProvider: (id: string) => invoke<void>('set_default_provider', { id }),
   /** One chat's card (the badge, on a chat with no messages). */
   setChatProvider: (sessionId: string, id: string) =>
+  /** A proposed scheduled task, checked (`bigtiny::schedule::plan_view`). */
+  previewSchedule: (args: unknown) => invoke<SchedulePlanView>('preview_schedule', { args }),
+  /** Save the proposed task and answer its approval. */
+  scheduleApply: (
+    sessionId: string,
+    actionId: string,
+    providerId: string | null,
+    folder: string | null
+  ) =>
+    invoke<{ id: string; name: string; when: string }>('schedule_apply', {
+      sessionId,
+      actionId,
+      providerId,
+      folder,
+    }),
     invoke<void>('set_chat_provider', { sessionId, id }),
   // Local models (GGUFs on disk)
   listLocalModels: () => invoke<LocalModel[]>('list_local_models'),

@@ -18,6 +18,7 @@ import { pastedFileKind, readAsDataUrl } from '@/lib/pasteFiles';
 import { effortLabel, selectedEffort } from '@/lib/effort';
 import { completeSlashCommand, isExactSlashCommand, matchSlashCommands } from '@/lib/slashCommands';
 import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
+import { parseScheduleCommand } from '@/lib/schedule';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
 import {
   isImageFileName,
@@ -598,17 +599,20 @@ export function App() {
   const parsedCritique = !slashOpen ? parseCritiqueCommand(trimmedText) : null;
   const parsedResearch = !slashOpen ? parseResearchCommand(trimmedText) : null;
   const parsedTidy = !slashOpen ? parseTidyCommand(trimmedText) : null;
+  const parsedSchedule = !slashOpen ? parseScheduleCommand(trimmedText) : null;
 
   const hasContent =
     parsedResearch !== null
       ? Boolean(parsedResearch.brief)
-      : parsedDebate !== null ||
-        parsedCritique !== null ||
-        parsedTidy !== null ||
-        trimmedText.length > 0 ||
-        files.length > 0 ||
-        docs.length > 0 ||
-        images.length > 0;
+      : parsedSchedule !== null
+        ? Boolean(parsedSchedule)
+        : parsedDebate !== null ||
+          parsedCritique !== null ||
+          parsedTidy !== null ||
+          trimmedText.length > 0 ||
+          files.length > 0 ||
+          docs.length > 0 ||
+          images.length > 0;
 
   const submit = async () => {
     if (!hasContent || degraded || bootSpinner || submittingRef.current) return;
@@ -623,8 +627,10 @@ export function App() {
       const critique = parseCritiqueCommand(trimmed);
       const research = parseResearchCommand(trimmed);
       const tidy = parseTidyCommand(trimmed);
+      const schedule = parseScheduleCommand(trimmed);
 
       if (research !== null && !research.brief) return;
+      if (schedule !== null && !schedule) return;
 
       const providerId = activeProvider?.id ?? null;
       const effortVal = activeEffortOption?.value ?? null;
@@ -664,15 +670,17 @@ export function App() {
       }
 
       const sendText =
-        tidy !== null
-          ? tidy || DEFAULT_TIDY_TEXT
-          : research !== null
-            ? research.brief
-            : critique !== null
-              ? critique
-              : debate !== null
-                ? debate
-                : trimmed;
+        schedule !== null
+          ? schedule
+          : tidy !== null
+            ? tidy || DEFAULT_TIDY_TEXT
+            : research !== null
+              ? research.brief
+              : critique !== null
+                ? critique
+                : debate !== null
+                  ? debate
+                  : trimmed;
 
       const request: OverlayPromptRequest = {
         text: sendText,
@@ -686,6 +694,7 @@ export function App() {
         ...(research !== null ? { research: { max_turns: research.maxTurns } } : {}),
         ...(critique !== null ? { critique: 'start' as const } : {}),
         ...(tidy !== null ? { tidy: true } : {}),
+        ...(schedule !== null ? { schedule: true } : {}),
         provider_id: providerId,
         thinking_effort: effortVal,
         ...(selectedCwd ? { cwd: selectedCwd } : {}),
@@ -830,6 +839,12 @@ export function App() {
               <div className="composer-hint overlay-run-hint" role="status">
                 Deep research: say what to research and what to produce. Add turns=N to set the
                 budget (default {DEFAULT_RESEARCH_TURNS}). You approve the plan before it starts.
+              </div>
+            )}
+            {parsedSchedule !== null && (
+              <div className="composer-hint overlay-run-hint" role="status">
+                Schedule: say what the task should do and when. You approve the plan before it is
+                saved.
               </div>
             )}
             {parsedTidy !== null && (

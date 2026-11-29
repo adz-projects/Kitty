@@ -22,6 +22,7 @@ pub mod private_fs;
 pub mod provider;
 pub mod routes;
 pub mod research;
+pub mod schedule_draft;
 pub mod scheduler;
 pub mod server;
 pub mod specialists;

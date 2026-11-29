@@ -33,6 +33,7 @@ const HIDDEN_SERVER_NAMES = new Set([
   'memorabilia',
   'research',
   'tidy',
+  'schedule',
   'adaptive-pathway',
   'replacement-mcp',
   'wasm-math-mcp',

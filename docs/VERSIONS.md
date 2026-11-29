@@ -203,6 +203,14 @@ routes (`GET /api/apps/me/chats/stats`, `GET`/`POST /api/chat/{id}/tidy`,
 (`propose_tidy`, always-ask; `read_chats`, only refs the user allowed), both
 withheld from chats that are not tidying.
 
+Daemon, next minor (unreleased). Additive, API version stays 2: the
+in-process `schedule` server (`propose_schedule`, always-ask), withheld from
+every chat whose metadata has no `schedule_draft` key. The client sets that
+key through the existing `PATCH /api/chat/{id}/config`, creates the task with
+`POST /api/schedules` itself, and records it under `schedule_draft.saved`
+before answering `allow`, which is what the tool reports. An engine without
+the server makes `/schedule` refuse with the "engine is older" message.
+
 ## Ollama — **HISTORICAL, no longer a dependency**
 
 Kitty managed an Ollama process through Phase 2a. Phase 2b removed it

@@ -94,7 +94,9 @@ describe('chatStore send in-flight guard', () => {
       undefined,
       false,
       undefined,
-      undefined
+      undefined,
+      false,
+      false
     );
   });
 
@@ -388,7 +390,9 @@ describe('chatStore /debate', () => {
       undefined,
       true,
       undefined,
-      undefined
+      undefined,
+      false,
+      false
     );
     const bubble = useChatStore.getState().messages.find((m) => m.role === 'user');
     expect(bubble?.attachedFiles).toEqual([{ name: 'Debate brief', kind: 'debate' }]);
@@ -441,7 +445,9 @@ describe('chatStore /deepresearch', () => {
       undefined,
       false,
       { max_turns: 6 },
-      undefined
+      undefined,
+      false,
+      false
     );
   });
 

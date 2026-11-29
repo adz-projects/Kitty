@@ -66,6 +66,9 @@ lib.rs (app setup, window creation, generate_handler! list;
   │                     drafts written to <chat>/critique/
   │     research.rs    `/deepresearch`: starts an engine research run, whose
   │                     turn-0 instructions ride with the brief; reads/stops runs
+  │     schedule.rs    `/schedule`: marks the chat, sends the brief (date, folders,
+  │                     rules); checks a `propose_schedule` plan and saves it as a
+  │                     scheduled task on approval
   │     kitty_specialists.rs  the `debater` and `critic` specialists, and extractor/analyst
   │                     switched off for Kitty (once, after each MCP self-heal)
   │     providers.rs   sync every setup's card into the engine (one row each)

@@ -202,6 +202,8 @@ pub fn run() {
             commands::tidy_allow_reading,
             commands::tidy_apply,
             commands::cancel_research,
+            commands::preview_schedule,
+            commands::schedule_apply,
             commands::list_allow_rules,
             commands::revoke_allow_rule,
             commands::fetch_full_tool_result,

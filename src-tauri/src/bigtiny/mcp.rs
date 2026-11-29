@@ -249,6 +249,7 @@ const REGISTERED_BUILTINS: &[&str] = &[
     "specialists",
     "research",
     "tidy",
+    "schedule",
     "kitty-wasm",
     "kitty-tools",
     "kitty-web",
@@ -547,6 +548,28 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             env: HashMap::new(),
             headers: HashMap::new(),
             timeout_s: Some(60),
+    // `schedule` is `/schedule`'s server
+    // (`BigTinyV2/daemon/src/schedule_draft/`): `propose_schedule`
+    // (always-ask). In-process and always on: the daemon withholds it from
+    // every chat `/schedule` has not marked.
+    upsert_builtin(
+        &client,
+        &mut report,
+        "schedule",
+        &McpServerSpec {
+            name: "schedule".to_string(),
+            transport: "in_process".to_string(),
+            command: Some("schedule".to_string()),
+            args: vec![],
+            url: None,
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            timeout_s: Some(60),
+            enabled: true,
+        },
+    )
+    .await;
+
             enabled: true,
         },
     )
@@ -966,10 +989,11 @@ mod tests {
     /// the daemon crate on desktop — it talks to it over HTTP. The Android
     /// target does link it, and asserts against the real thing below, so this
     /// mirror cannot rot silently in both places at once.
-    const DAEMON_BUILTIN_SERVERS: [&str; 8] = [
+    const DAEMON_BUILTIN_SERVERS: [&str; 9] = [
         "kitty-tools",
         "kitty-web",
         "kitty-wasm",
+        "schedule",
         "pathway",
         "memorabilia",
         "specialists",

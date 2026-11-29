@@ -49,6 +49,7 @@ engine this way.
 | `/deepresearch [turns=N] …` | Researches a brief in waves of parallel searches, critiques the findings, and writes a sourced report. You approve the plan first; a card shows progress. |
 | `/debate …` | Personas you describe debate a question, each on its own model; the chat's model moderates. |
 | `/critique [genre=…] [stage=…]` | An editor's critique of an attached or pasted draft, after you confirm the brief. |
+| `/schedule …` | Describe a task and when it should run (once, or every day, week or N hours). The model drafts a plan for you to approve, revise or reject; approved, it is saved under Settings → Scheduled tasks and runs on its own. |
 | `/tidy […]` | Suggests old chats to delete, graded on turns, age, files and titles. You approve the list; nothing is read without your say-so. Deleting is permanent. |
 | `/compact` | Folds a long chat's older messages into memory to free up context. |
 

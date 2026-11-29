@@ -1,4 +1,5 @@
 import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
+import { parseScheduleCommand } from '@/lib/schedule';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { hasSomethingToSend, useChatStore } from '@/stores/chatStore';
@@ -57,6 +58,7 @@ export function Composer({
       critique?: boolean;
       research?: { maxTurns: number | null };
       tidy?: boolean;
+      schedule?: boolean;
     }
   ) => void;
   onStop: () => void;
@@ -164,6 +166,15 @@ ${prefill}`
     const critique = parseCritiqueCommand(value);
     const research = parseResearchCommand(value);
     const tidy = isAndroid() ? null : parseTidyCommand(value);
+    const schedule = parseScheduleCommand(value);
+    if (schedule !== null) {
+      // `/schedule` alone has nothing to schedule: the hint says what to add.
+      if (!schedule || disabled || readOnly || sendBlocked) return;
+      onSend(schedule, { schedule: true });
+      setText('');
+      resetTextareaHeight();
+      return;
+    }
     if (tidy !== null) {
       if (disabled || readOnly || sendBlocked) return;
       onSend(tidy || DEFAULT_TIDY_TEXT, { tidy: true });
@@ -262,6 +273,7 @@ ${prefill}`
   const critiquing = !slashOpen && parseCritiqueCommand(text) !== null;
   const researching = !slashOpen && parseResearchCommand(text) !== null;
   const tidying = !slashOpen && !isAndroid() && parseTidyCommand(text) !== null;
+  const scheduling = !slashOpen && parseScheduleCommand(text) !== null;
 
   return (
     <div className="composer">
@@ -304,6 +316,12 @@ ${prefill}`
           Deep research: say what to research and what to produce. Add turns=N to set the budget
           (default {DEFAULT_RESEARCH_TURNS}: two research waves, a critique, the write-up). You
           approve the plan before it starts.
+        </div>
+      )}
+      {scheduling && (
+        <div className="composer-hint" role="status">
+          Schedule: say what the task should do and when (once, or every day, week or N hours). You
+          approve the plan before it is saved; it then runs on its own.
         </div>
       )}
       {tidying && (

@@ -20,6 +20,7 @@ pub mod memorabilia;
 pub mod pathway;
 pub mod providers;
 pub mod research;
+pub mod schedule;
 pub mod sessions;
 pub mod specialists;
 pub mod stream;

@@ -145,6 +145,17 @@ pub async fn connect(
             })
             .await
         }
+        "schedule" => {
+            // `/schedule`'s proposal tool (`crate::schedule_draft`), withheld
+            // from every chat that is not scheduling a task.
+            MCPServerClient::connect_in_process(server_id, |stream| async move {
+                let server = crate::schedule_draft::ScheduleDraftServer::new(pool);
+                if let Err(e) = server.serve_in_process(stream).await {
+                    tracing::error!("schedule in-process server exited with error: {e}");
+                }
+            })
+            .await
+        }
         "kitty-tools" => {
             let config = kitty_tools::InProcessConfig::from_map(&env);
             MCPServerClient::connect_in_process(server_id, |stream| async move {
@@ -198,7 +209,7 @@ fn env_map(env: Option<&serde_json::Value>) -> HashMap<String, String> {
 
 /// Every registered built-in name, for callers that want to validate a
 /// configured name before attempting a connect.
-pub const BUILTIN_SERVERS: [&str; 8] = [
+pub const BUILTIN_SERVERS: [&str; 9] = [
     "kitty-tools",
     "kitty-web",
     "kitty-wasm",
@@ -207,6 +218,7 @@ pub const BUILTIN_SERVERS: [&str; 8] = [
     "specialists",
     "research",
     "tidy",
+    "schedule",
 ];
 
 /// Tool names owned by the `pathway` server, which need the executing

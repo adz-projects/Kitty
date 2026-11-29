@@ -308,6 +308,7 @@ interface ChatState {
       called when the user dismisses the suggestion, or when a fresh turn
       starts. Does not itself cancel anything; only `cancel()`/`forceStop()`
       do that, and only when the user actually chooses to. */
+      schedule?: boolean;
   dismissLoopWarning: () => void;
   /** Set the active session's reasoning effort (Round-7) — live, no goosed
       restart. No-op if there's no active session or effort control isn't
@@ -882,7 +883,9 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         answer to its brief. */
     critique?: 'start' | 'continue',
     /** `/tidy`: Kitty grades the chats and this turn proposes a tidy. */
-    tidy = false
+    tidy = false,
+    /** `/schedule`: this turn proposes a scheduled task. */
+    schedule = false
   ): Promise<boolean> => {
     const trimmed = text;
     // Captured before ANY await — see the note above. This is also what makes
@@ -998,6 +1001,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
             ? `(${attachments.length} document(s))`
             : pendingImages.length
               ? `(${pendingImages.length} image(s))`
+        ...(schedule ? [{ name: 'Scheduling instructions', kind: 'document' as const }] : []),
               : ''),
         reasoning: '',
         toolCalls: [],
@@ -1050,7 +1054,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         debate,
         research ? { max_turns: research.maxTurns } : undefined,
         critique,
-        tidy
+        tidy,
+        schedule
       );
       // A turn that carried attachments just widened the session's grant set
       // daemon-side. Re-read it now, before the model's first tool call, or
@@ -2207,7 +2212,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // and enqueue two prompts.
       sendInFlight = true;
       try {
-        await doSend(trimmed, undefined, debate, research, critique, tidy);
+        await doSend(trimmed, undefined, debate, research, critique, tidy, schedule);
       } finally {
         sendInFlight = false;
       }
@@ -2221,12 +2226,14 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // force-stopped (Round-5) — that abandonment is cleared when the next
       // send() starts a fresh turn on the session.
       const forActive = (sid: string) => get().sessionId === sid && get().abandonedSession !== sid;
+        schedule?: boolean;
 
       // Append a text/reasoning chunk to the open message of `role`, opening a new
       // one (and closing any prior open message) when the turn changes.
       const appendChunk = (role: 'user' | 'assistant', field: 'text' | 'reasoning', text: string) =>
         set((s) => {
           const msgs = s.messages.slice();
+      const schedule = opts?.schedule ?? false;
           const last = msgs[msgs.length - 1];
           if (last && last.role === role && last.open) {
             msgs[msgs.length - 1] = { ...last, [field]: last[field] + text };
@@ -2235,6 +2242,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
           const closed = closeOpen(msgs);
           closed.push({
             id: newId(),
+      // So does a scheduled task: `/schedule` alone has nothing to schedule.
+      if (schedule && !trimmed) return;
             role,
             text: field === 'text' ? text : '',
             reasoning: field === 'reasoning' ? text : '',
