@@ -246,6 +246,15 @@ interface ChatState {
       composer is disabled for the window's whole life; there is no way out of
       this mode except closing it. */
   spectating: string | null;
+  /** On Android, the parent chat to return to when leaving an in-window
+      specialist/research spectate view. */
+  spectateReturn: {
+    sessionId: string;
+    cwd: string;
+    title: string | null;
+    providerId: string | null;
+    modelId: string | null;
+  } | null;
   subagents: SubagentStatusEvent[];
   bindEvents: () => void;
   dismissWarning: () => void;
@@ -272,6 +281,8 @@ interface ChatState {
       composer clears it once used. */
   composerPrefill: string | null;
   setComposerPrefill: (text: string | null) => void;
+  /** True while draining Android shared content URIs into Kitty's inbox. */
+  incomingCopying: boolean;
   removePendingImage: (id: string) => void;
   exportSession: (upToIndex?: number) => Promise<void>;
   newSession: (cwd?: string) => Promise<void>;
@@ -297,6 +308,7 @@ interface ChatState {
       critique?: boolean;
       research?: { maxTurns: number | null };
       tidy?: boolean;
+      schedule?: boolean;
     }
   ) => Promise<void>;
   cancel: () => Promise<void>;
@@ -308,7 +320,6 @@ interface ChatState {
       called when the user dismisses the suggestion, or when a fresh turn
       starts. Does not itself cancel anything; only `cancel()`/`forceStop()`
       do that, and only when the user actually chooses to. */
-      schedule?: boolean;
   dismissLoopWarning: () => void;
   /** Set the active session's reasoning effort (Round-7) — live, no goosed
       restart. No-op if there's no active session or effort control isn't
@@ -332,6 +343,8 @@ interface ChatState {
     providerId?: string,
     modelId?: string
   ) => Promise<void>;
+  /** On Android, return from in-window spectate back to the parent chat. */
+  exitSpectate: () => Promise<void>;
   adoptSession: (info: {
     session_id: string;
     cwd: string;
@@ -988,6 +1001,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         ...(critique === 'start' ? [{ name: 'Critique playbook', kind: 'critique' as const }] : []),
         ...(research ? [{ name: 'Deep research instructions', kind: 'document' as const }] : []),
         ...(tidy ? [{ name: 'Tidy candidates', kind: 'document' as const }] : []),
+        ...(schedule ? [{ name: 'Scheduling instructions', kind: 'document' as const }] : []),
       ];
 
       const userMsg: Message = {
@@ -1001,7 +1015,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
             ? `(${attachments.length} document(s))`
             : pendingImages.length
               ? `(${pendingImages.length} image(s))`
-        ...(schedule ? [{ name: 'Scheduling instructions', kind: 'document' as const }] : []),
               : ''),
         reasoning: '',
         toolCalls: [],
@@ -1110,9 +1123,9 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     abandonedSession: null,
     loopSuspected: false,
     subagents: resetSubagents(),
-    // Set once, by `spectateSession`, and never cleared: a watch window is a
-    // watch window for its whole life.
+    // Set once by `spectateSession` (and cleared by `exitSpectate` on Android).
     spectating: null,
+    spectateReturn: null,
 
     dismissWarning: () => set({ warning: null }),
     dismissCompactionNotice: () => set({ compactionNotice: null }),
@@ -1254,6 +1267,23 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     },
 
     spectateSession: async (sessionId, specialist, providerId, modelId) => {
+      // On Android, spectating runs inside the single hub window, so remember
+      // the parent chat the user can return to. Preserve any outer return target
+      // if switching between workers mid-spectate.
+      if (isAndroid() && !get().spectating) {
+        const cur = get();
+        if (cur.sessionId) {
+          set({
+            spectateReturn: {
+              sessionId: cur.sessionId,
+              cwd: cur.cwd ?? '',
+              title: cur.title,
+              providerId: cur.sessionProviderId,
+              modelId: cur.sessionModelId,
+            },
+          });
+        }
+      }
       // Latch *before* the load: `loadSession` replays the transcript through
       // the same events a live turn uses, and a composer that is briefly
       // enabled during a multi-second replay is a composer someone can type
@@ -1279,6 +1309,18 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       } catch (e) {
         console.warn('attachSessionStream failed', e);
       }
+    },
+    exitSpectate: async () => {
+      const target = get().spectateReturn;
+      set({ spectateReturn: null });
+      if (!target) return;
+      await get().loadSession(
+        target.sessionId,
+        target.cwd,
+        target.title ?? undefined,
+        target.providerId ?? undefined,
+        target.modelId ?? undefined
+      );
     },
     adoptSession: async (info) => {
       // Replay the handed-off conversation (Expand / auto-promote) so the full
@@ -1537,6 +1579,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         sessionEpoch: epoch,
         // A watch window that starts a chat of its own stops watching.
         spectating: null,
+        spectateReturn: null,
         // A fresh blank chat is never "replaying" — leaving the stale value
         // would pin the "Loading conversation…" placeholder on it forever,
         // since the epoch guard now stops the old replay from clearing it.
@@ -1710,6 +1753,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         // Loading any other chat ends a watch; `spectateSession` loads with
         // the latch already chosen (#56).
         spectating: spectatePending,
+        spectateReturn: spectatePending ? get().spectateReturn : null,
         cwd,
         chatDir: cwd,
         title: title ?? null,
@@ -2072,6 +2116,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
 
     composerPrefill: null,
     setComposerPrefill: (text) => set({ composerPrefill: text }),
+    incomingCopying: false,
 
     addPendingImage: (mime: string, dataUrl: string) => {
       if (
@@ -2092,9 +2137,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     exportSession: async (upToIndex?: number) => {
       const { sessionId, messages, title } = get();
       if (!sessionId || messages.length === 0) return;
-      // ChatML + .meta.json, built by the backend from the chat's stored
-      // history (desktop only).
-      if (isAndroid()) return;
       const base = (title || 'kitty-chat')
         .replace(/[\\/:*?"<>|]/g, '_')
         .trim()
@@ -2184,12 +2226,14 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         critique?: boolean;
         research?: { maxTurns: number | null };
         tidy?: boolean;
+        schedule?: boolean;
       }
     ) => {
       const trimmed = text.trim();
       const debate = opts?.debate ?? false;
       const research = opts?.research;
       const tidy = opts?.tidy ?? false;
+      const schedule = opts?.schedule ?? false;
       // `/critique` starts one; the next message answers its brief and runs it.
       const critique: 'start' | 'continue' | undefined = opts?.critique
         ? 'start'
@@ -2198,6 +2242,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
           : undefined;
       // A research run needs a brief to plan from.
       if (research && !trimmed) return;
+      // So does a scheduled task: `/schedule` alone has nothing to schedule.
+      if (schedule && !trimmed) return;
       // `/debate` and `/critique` alone are requests too: the brief says what to do.
       if (
         sendInFlight ||
@@ -2226,14 +2272,12 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // force-stopped (Round-5) — that abandonment is cleared when the next
       // send() starts a fresh turn on the session.
       const forActive = (sid: string) => get().sessionId === sid && get().abandonedSession !== sid;
-        schedule?: boolean;
 
       // Append a text/reasoning chunk to the open message of `role`, opening a new
       // one (and closing any prior open message) when the turn changes.
       const appendChunk = (role: 'user' | 'assistant', field: 'text' | 'reasoning', text: string) =>
         set((s) => {
           const msgs = s.messages.slice();
-      const schedule = opts?.schedule ?? false;
           const last = msgs[msgs.length - 1];
           if (last && last.role === role && last.open) {
             msgs[msgs.length - 1] = { ...last, [field]: last[field] + text };
@@ -2242,8 +2286,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
           const closed = closeOpen(msgs);
           closed.push({
             id: newId(),
-      // So does a scheduled task: `/schedule` alone has nothing to schedule.
-      if (schedule && !trimmed) return;
             role,
             text: field === 'text' ? text : '',
             reasoning: field === 'reasoning' ? text : '',

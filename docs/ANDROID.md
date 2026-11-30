@@ -21,37 +21,39 @@ is right.
   `encryption.key` is adopted into the SecretStore and deleted — superseding
   D26(b). A V1 install's data is offered for one-click import (the hub
   banner), superseding D26(c)'s "start fresh".
-- **No engine restart on the phone.** Start-up settings apply the next time
-  Kitty starts; the restart buttons are hidden and the hub says so.
+- **In-process engine restart & recovery.** Start-up settings can apply via
+  in-process engine restart (`bigtiny_embedded::stop_current` + `start`), and
+  foreground health checks auto-reattach if the embedded daemon goes down.
 - **Memory**: Adaptive Pathway runs when the EmbeddingGemma 2 model is on disk
   (or, on an install from before it, the EmbeddingGemma 1 `.tflite` and its
   `tokenizer.json`) and the toggle is on;
-  switched per app without a restart. **Memorabilia and specialists are off on
-  Android** — their Settings panes are hidden and their MCP rows register
-  disabled. No generative model runs on the phone; compaction uses the chat's
-  own provider.
+  switched per app without a restart. **Specialists are on, while Memorabilia is
+  intentionally off on Android** — Memorabilia's Settings pane stays hidden and
+  its MCP row stays disabled. No generative model runs on the phone; compaction
+  uses the chat's own provider.
 - **In-process MCP servers** (`kitty-tools` 24 tools — no shell — plus 4
   visualization; `kitty-web`; `kitty-wasm`) are configured through an explicit
   `InProcessConfig` from their MCP rows (grant roots, plugin home, keys), never
   the process environment (D10).
-- **Scheduled tasks run while Kitty's process is alive.** A task that fell due
-  while Android had closed Kitty runs when it next opens (the engine's
-  start-up catch-up). Headless runs via WorkManager were scoped and deferred:
-  `docs/BACKLOG.md`. This supersedes §7.
-- **Share-to-Kitty**: `SEND` / `SEND_MULTIPLE` for text, images and documents.
-  `KittyPlugin` copies shared files out of the sending app at once and queues
-  the share; the hub opens a new chat with the files attached and the text in
-  the composer (`commands::take_incoming`, `lib/incoming.ts`).
-- **Notifications**: one channel per kind — approvals (high importance),
-  finished replies, problems, engine status — tuned in Android's own Settings.
-  Tapping one opens the chat it is about (through the same intent queue), and
-  a waiting approval shows there. Notification permission is asked before the
+- **Scheduled tasks run while Kitty's process is alive, with WorkManager wake
+  reminders.** `ScheduleWakeWorker` schedules due-time wakes (`TurnService` when
+  running, or a tap-to-open reminder notification when cold-started so opening
+  Kitty runs startup catch-up).
+- **Share-to-Kitty**: `SEND` / `SEND_MULTIPLE` for text, images, media and
+  documents. `KittyPlugin` copies shared files out of the sending app at once
+  and queues the share; the hub opens a new chat with the files attached and the
+  text in the composer (`commands::take_incoming`, `lib/incoming.ts`).
+- **Notifications**: one channel per kind — approvals (high importance, with
+  inline Allow/Reject actions), finished replies, problems, engine status —
+  tuned in Android's own Settings. Tapping one opens the chat it is about
+  (through the same intent queue). Notification permission is asked before the
   first download or the first chat turn, whichever comes first — there is no
   wizard permissions step (superseding §8.3).
-- **Chat menu (⋯)**: incognito, and "Allowed folders" to see and revoke what
-  the chat may read and write.
-- **Desktop-only by design**: rename/folders/move-to-folder, per-chat and bulk
-  export, custom themes, screenshots, watching a specialist, and shell tools.
+- **Chat & Android integration**: incognito, Find in chat, "Allowed folders",
+  chat rename/folders, ChatML/ZIP/backup export, custom CSS theme import,
+  in-window specialist spectating, Camera/Photo Picker, voice dictation, and
+  chunked read-aloud.
+- **Desktop-only by design**: Win32 screen-region screenshots and shell tools.
 
 > **Two things below are superseded by later work and kept only as record.**
 > Read them through these corrections:

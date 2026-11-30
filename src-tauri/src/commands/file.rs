@@ -91,6 +91,7 @@ fn mime_for(name: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "zip" => "application/zip",
         _ => "application/octet-stream",
     }
 }
@@ -292,12 +293,177 @@ pub async fn inspect_paths(paths: Vec<String>) -> Result<Vec<PathInfo>, String> 
 }
 
 /// Open a file/folder with the OS default handler (artifacts "Open").
+/// On Android, shares the file temporarily via FileProvider with `ACTION_VIEW`.
 #[tauri::command]
-pub fn open_path(app: AppHandle, path: String) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(&path, None::<&str>)
-        .map_err(|e| format!("could not open {path}: {e}"))
+pub async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        return tokio::task::spawn_blocking(move || {
+            crate::android::share::open_file(&path, Some(mime_for(&path)))
+        })
+        .await
+        .map_err(|e| format!("open file task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(&path, None::<&str>)
+            .map_err(|e| format!("could not open {path}: {e}"))
+    }
+}
+
+/// Share a local file through the system share sheet (Android).
+#[tauri::command]
+pub async fn share_file(path: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(move || {
+            crate::android::share::share_file(&path, Some(mime_for(&path)))
+        })
+        .await
+        .map_err(|e| format!("share file task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        Err("System file share sheet is available on Android.".to_string())
+    }
+}
+
+/// Share plain text (e.g., an assistant reply) through the system share sheet.
+#[tauri::command]
+pub async fn share_text(text: String, title: Option<String>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(move || {
+            crate::android::share::share_text(&text, title.as_deref())
+        })
+        .await
+        .map_err(|e| format!("share text task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (text, title);
+        Err("System share sheet is available on Android.".to_string())
+    }
+}
+
+/// Capture a photo using the device camera (Android).
+#[tauri::command]
+pub async fn capture_photo() -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(crate::android::media::capture_photo)
+            .await
+            .map_err(|e| format!("camera task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(None)
+}
+
+/// Pick one or more images via the Android Photo Picker.
+#[tauri::command]
+pub async fn pick_media() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(crate::android::media::pick_media)
+            .await
+            .map_err(|e| format!("photo picker task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(Vec::new())
+}
+
+/// Launch system voice dictation and return recognized text (Android).
+#[tauri::command]
+pub async fn start_voice_input() -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(crate::android::media::start_voice_input)
+            .await
+            .map_err(|e| format!("voice input task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(None)
+}
+
+/// Speak text aloud using the device Text-to-Speech engine (Android).
+#[tauri::command]
+pub async fn speak_text(text: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(move || crate::android::media::speak_text(&text))
+            .await
+            .map_err(|e| format!("speech task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = text;
+        Ok(())
+    }
+}
+
+/// Stop any active Text-to-Speech utterance (Android).
+#[tauri::command]
+pub async fn stop_speaking() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        return tokio::task::spawn_blocking(crate::android::media::stop_speaking)
+            .await
+            .map_err(|e| format!("stop speech task panicked: {e}"))?;
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(())
+}
+
+/// Pack a directory into a Stored ZIP and let the user save it out via dialog.
+#[tauri::command]
+pub async fn download_directory_zip(app: AppHandle, path: String) -> Result<bool, String> {
+    use tauri::Manager;
+
+    let source_dir = PathBuf::from(&path);
+    let raw_name = source_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "folder".to_string());
+    let safe_base: String = raw_name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let zip_name = format!("{}.zip", safe_base.trim().trim_matches('.'));
+    let stage_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("no cache directory to stage the ZIP in: {e}"))?
+        .join("exports");
+    let staged = stage_dir.join(format!("{zip_name}.{}", std::process::id()));
+
+    {
+        let staged_clone = staged.clone();
+        let src_clone = source_dir.clone();
+        let root_prefix = safe_base.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut zip = crate::zip_writer::ZipBuilder::new();
+            zip.add_directory_recursive(&src_clone, &root_prefix, 256 * 1024 * 1024)?;
+            zip.write_to_file(&staged_clone)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("directory archive task panicked: {e}"))??;
+    }
+
+    let outcome = save_copy_via_dialog(&app, staged.clone(), zip_name).await;
+    if let Err(e) = std::fs::remove_file(&staged) {
+        tracing::warn!("could not remove staged ZIP {}: {e}", staged.display());
+    }
+    outcome
 }
 
 /// Open an `http(s)` link with the OS default browser (markdown links in chat).
@@ -405,7 +571,7 @@ pub async fn download_text(app: AppHandle, name: String, content: String) -> Res
 }
 
 /// Ask where to save `name`, then copy `source` there. `Ok(false)` on cancel.
-async fn save_copy_via_dialog(
+pub(crate) async fn save_copy_via_dialog(
     app: &AppHandle,
     source: PathBuf,
     name: String,

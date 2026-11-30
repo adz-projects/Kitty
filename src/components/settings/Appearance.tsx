@@ -11,9 +11,23 @@ export function Appearance() {
     builtins: ['light', 'dark'],
     user: [],
   });
+  const [importError, setImportError] = useState<string | null>(null);
+  const android = isAndroid();
 
   const loadThemes = () => void ipc.listThemes().then(setThemes);
   useEffect(loadThemes, []);
+
+  const importTheme = async () => {
+    setImportError(null);
+    try {
+      const name = await ipc.importUserTheme();
+      if (!name) return;
+      await ipc.listThemes().then(setThemes);
+      update({ theme: name });
+    } catch (e) {
+      setImportError(String(e));
+    }
+  };
 
   if (!draft) return <p className="muted">Loading…</p>;
 
@@ -50,25 +64,28 @@ export function Appearance() {
               </optgroup>
             )}
           </select>
-          {/* Both act on the themes folder — Android has no accessible
-              filesystem to drop a custom theme .css into in the first
-              place, so neither button does anything useful there. */}
-          {!isAndroid() && (
+          {android ? (
+            <>
+              <button onClick={() => void importTheme()}>Import theme (.css)…</button>
+              <button onClick={loadThemes}>Refresh</button>
+            </>
+          ) : (
             <>
               <button onClick={() => void ipc.openThemesFolder()}>Open themes folder</button>
               <button onClick={loadThemes}>Refresh</button>
             </>
           )}
         </div>
-        {/* Android has no accessible themes folder to drop a .css file into
-            (see the button-hiding comment above), so this hint would just be
-            confusing there. */}
-        {!isAndroid() && (
-          <small className="muted">
-            Drop a <code>.css</code> file of custom properties into the themes folder — see
-            themes/README.md for the contract.
+        {importError && (
+          <small className="error" role="alert">
+            {importError}
           </small>
         )}
+        <small className="muted">
+          {android
+            ? 'Import a .css file of custom properties (themes/README.md) to add it to this list.'
+            : 'Drop a .css file of custom properties into the themes folder — see themes/README.md for the contract.'}
+        </small>
       </label>
 
       <label className="field">

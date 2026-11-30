@@ -382,6 +382,10 @@ pub struct Config {
     /// (`config::providers::learning`). Both platforms.
     #[serde(default)]
     pub memory_learning_model: crate::config::providers::LearningModelSetting,
+    /// Which model chat compaction and titles run on
+    /// (`config::providers::summarizer`). Both platforms.
+    #[serde(default)]
+    pub summarizer_model: crate::config::providers::SummarizerModelSetting,
     /// BigTiny context-window/compaction budget settings, relayed as
     /// `BIGTINY_TOKEN_MANAGEMENT__*` env vars at spawn (same mechanism and
     /// rationale as `summarizer` above). `#[serde(default)]` covers loading
@@ -528,6 +532,7 @@ impl Default for Config {
             decider: DeciderSettings::default(),
             overnight: OvernightSettings::default(),
             memory_learning_model: Default::default(),
+            summarizer_model: Default::default(),
             token_management: TokenManagementSettings::default(),
             memory: MemorySettings::default(),
         }
@@ -608,7 +613,10 @@ fn default_ap_embedding_model() -> String {
 // `.litertlm` generative summarizer), not GGUFs. Names kept for churn reasons;
 // the values match `src/lib/curated_models.ts` and what `bigtiny_env` resolves.
 pub const DEFAULT_EMBEDDING_GGUF: &str = "embeddinggemma-2-text-270m.litertlm";
-pub const DEFAULT_SUMMARIZER_GGUF: &str = "gemma-4-E2B-it.litertlm";
+/// LFM3 1.7B (Liquid AI), which replaced Gemma 4 E2B: smaller, a 32K window,
+/// and valid JSON under constrained decoding where Gemma's compaction replies
+/// did not parse (docs/SUMMARIZER_LFM3_PLAN.md).
+pub const DEFAULT_SUMMARIZER_GGUF: &str = "LFM3-1.7B_int8_32k_fp16.litertlm";
 
 /// The previous default, EmbeddingGemma 1 (`.tflite`). Its mixed-precision
 /// build gave vectors that barely separated topics
@@ -805,13 +813,13 @@ pub fn load() -> Result<Config, ConfigError> {
         Ok(text) => {
             let config: Config = serde_json::from_str(&text)?;
             Ok(migrate_provider_model_lists(
-                migrate_theme_default_to_light(migrate_model_tags_to_gguf(
+                migrate_theme_default_to_light(migrate_summarizer_choice(migrate_model_tags_to_gguf(
                     migrate_kitty_wasm_enabled(migrate_kitty_web_enabled(
                         migrate_kitty_split_enabled(migrate_replacement_mcp_enabled(
                             migrate_bigtiny_launch_command(migrate_hotkeys(config, &text)),
                         )),
                     )),
-                )),
+                ))),
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
@@ -1265,8 +1273,25 @@ fn migrate_model_tags_to_gguf(mut config: Config) -> Config {
     if LEGACY_SUMMARIZER_TAGS.contains(&sum)
         || sum.ends_with(".gguf")
         || sum == "LFM2.5-1.2B-Instruct-Q4_K_M"
+        // Gemma 4 E2B, the previous default: moves to LFM3. Until LFM3 is
+        // downloaded, `models::summarizer_model_ready` keeps using Gemma.
+        || sum.eq_ignore_ascii_case(crate::models::LEGACY_SUMMARIZER_FILE)
     {
         config.summarizer.model = DEFAULT_SUMMARIZER_GGUF.to_string();
+    }
+    config
+}
+
+/// `summarizer.enabled` used to be the local/provider switch for compaction.
+/// The choice is now `summarizer_model`, and `enabled` stays on (it only
+/// allows the local model to load). A user who had switched the local
+/// summarizer off keeps their choice as "the chat's own model".
+fn migrate_summarizer_choice(mut config: Config) -> Config {
+    if !config.summarizer.enabled {
+        if config.summarizer_model == crate::config::providers::SummarizerModelSetting::Local {
+            config.summarizer_model = crate::config::providers::SummarizerModelSetting::Chat;
+        }
+        config.summarizer.enabled = true;
     }
     config
 }
@@ -1836,6 +1861,39 @@ mod tests {
         assert_eq!(
             migrated.adaptive_pathway_embedding_model,
             DEFAULT_EMBEDDING_GGUF
+        );
+    }
+
+    /// Gemma 4 E2B, the previous summarizer default, moves to LFM3; a user
+    /// who had the local summarizer off keeps the chat's own model.
+    #[test]
+    fn the_gemma_summarizer_moves_to_lfm3_and_an_off_switch_becomes_the_chat_model() {
+        let old = Config {
+            summarizer: SummarizerSettings {
+                enabled: true,
+                model: "gemma-4-E2B-it.litertlm".into(),
+            },
+            ..Config::default()
+        };
+        let m = migrate_summarizer_choice(migrate_model_tags_to_gguf(old));
+        assert_eq!(m.summarizer.model, DEFAULT_SUMMARIZER_GGUF);
+        assert_eq!(
+            m.summarizer_model,
+            crate::config::providers::SummarizerModelSetting::Local
+        );
+
+        let off = Config {
+            summarizer: SummarizerSettings {
+                enabled: false,
+                model: DEFAULT_SUMMARIZER_GGUF.into(),
+            },
+            ..Config::default()
+        };
+        let m = migrate_summarizer_choice(off);
+        assert!(m.summarizer.enabled);
+        assert_eq!(
+            m.summarizer_model,
+            crate::config::providers::SummarizerModelSetting::Chat
         );
     }
 

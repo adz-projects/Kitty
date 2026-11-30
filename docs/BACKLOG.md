@@ -127,21 +127,19 @@ Nothing open.
   path being functional is not the same as being offline, and bundling still
   needs the extract-to-app-storage step described above.
 
-- **Compaction model swap: MiniCPM5-2B-LiteRT considered, declined (2026-09-19).**
-  Evaluated replacing the Windows summarizer model `gemma-4-E2B-it.litertlm`
-  (repo `litert-community/gemma-4-E2B-it-litert-lm`, `curated_models.ts` /
-  `DEFAULT_SUMMARIZER_GGUF`) with `mlboydaisuke/MiniCPM5-2B-LiteRT`. Declined:
-  it is a **hybrid-reasoning** model that emits a `<think>` block before every
-  answer unless given `ThinkingConfig(enable_thinking=false)` (which the
-  summarizer loader does not set, and which needs `litert-lm-rust` ≥ 0.16) — a
-  poor fit for a deterministic JSON-summarization slot, and its int4 variant is
-  documented to frequently not close its reasoning within a 3584-token budget.
-  Size is not a win either: int8 ≈ 2.6 GB vs Gemma's 2.59 GB (int4 is 1.55 GB
-  but is the problematic variant). The only upside is its Apache-2.0/ungated
-  license vs Gemma's gate, which is not worth the behavioral risk for a slot
-  that already works. If revisited: swap the `curated_models.ts` entry + a
-  `LEGACY_SUMMARIZER_TAGS`-style migration for `DEFAULT_SUMMARIZER_GGUF`, and
-  add `ThinkingConfig(enable_thinking=false)` to the summarizer loader.
+- **`litert-lm-rust` stays only as the source of `libLiteRt.dll`.** The
+  summarizer moved to the LiteRT-LM runtime the embedder uses (1.3.0), so
+  nothing calls the crate; its build script is still what downloads
+  `libLiteRt.dll` and its WebGPU pieces for the `.tflite` embedder
+  (EmbeddingGemma 1, kept for installs that have not downloaded
+  EmbeddingGemma 2). Drop the crate, its `build.rs` import-library fix and
+  those DLLs when the `.tflite` path retires.
+
+- **Gemma 4 E2B is not offered as a choice beside LFM3.** The plan
+  (`docs/SUMMARIZER_LFM3_PLAN.md`, part 5) kept it selectable for a release;
+  the head-to-head showed its compaction replies unusable (0 of 9 parsed), so
+  an install that has it uses it only until LFM3 is downloaded, and Settings
+  offers to remove it once LFM3 is in use.
 
 - **`lean_read_image` on a non-vision provider (item 5 follow-up, 2026-09-19).**
   The new `lean_read_image` tool is advertised to every session regardless of

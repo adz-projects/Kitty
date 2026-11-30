@@ -6,10 +6,10 @@
 //!   cross-platform half. Runs everywhere via `edgefirst-tflite` loading the
 //!   real `libLiteRt.{dll,so}` at runtime (`Library::from_path`), tokenizing
 //!   with the pure-Rust `tokenizers` crate. Feature `litert-embed`.
-//! - `summarizer` — generative compaction on Windows only, via LiteRT-LM
-//!   (`gemma-4-E2B-it.litertlm`). Feature `litert-engine` (adds `litert-lm-rust`,
-//!   Windows-only). Android offloads compaction to the remote chat model, so no
-//!   generative model runs on the phone. (Landed in a later step.)
+//! - `summarizer` — generative compaction, titles and memory learning, via
+//!   LiteRT-LM's conversation API (`lm_generator`), on the same runtime library
+//!   as `lm_embedder`. Kitty configures it on Windows; Android summarizes with
+//!   the chat's (or a chosen provider's) model.
 //!
 //! The native runtime library is **not** built from source (unlike llama.cpp):
 //! it is a prebuilt shipped beside the daemon (Windows) or in the APK `jniLibs`
@@ -96,10 +96,13 @@ pub mod lm_embedder;
 #[cfg(feature = "litert-embed")]
 pub use lm_embedder::LiteRtLmEmbedder;
 
-// Generative summarizer: LiteRT-LM, Windows-only (the crate is a Windows-only
-// optional dep enabled by `litert-engine`).
-#[cfg(all(windows, feature = "litert-engine"))]
+// Generative summarizer: LiteRT-LM text generation on the same runtime as
+// `lm_embedder` (`lm_generator`). Kitty configures it on Windows only.
+#[cfg(feature = "litert-embed")]
+pub mod lm_generator;
+
+#[cfg(feature = "litert-embed")]
 pub mod summarizer;
 
-#[cfg(all(windows, feature = "litert-engine"))]
+#[cfg(feature = "litert-embed")]
 pub use summarizer::LiteRtSummarizer;

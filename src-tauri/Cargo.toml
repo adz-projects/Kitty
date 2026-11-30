@@ -1,6 +1,6 @@
 [package]
 name = "kitty"
-version = "1.2.10"
+version = "1.3.0"
 description = "Hotkey-summoned floating overlay chat client backed by BigTiny"
 authors = ["Adam Zolkover"]
 edition = "2021"
@@ -15,7 +15,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-notification = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -98,6 +97,7 @@ winreg = "0.52"
 # out of that target's graph entirely is what stops the mock coming back.
 keyring = { version = "3", features = ["windows-native"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
 # No OS-wide hotkey concept on mobile; the overlay-summon path this drives is
 # desktop-only (docs/ANDROID.md D9/D23).
 tauri-plugin-global-shortcut = "2"

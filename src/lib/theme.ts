@@ -26,6 +26,21 @@ export function resolveThemeStyle(style?: string | null): ThemeStyle {
   return 'classic';
 }
 
+export function clampFontScale(scale: number): number {
+  if (!Number.isFinite(scale)) return 1;
+  return Math.min(2, Math.max(0.75, scale));
+}
+
+function syncAndroidFontScale() {
+  if (!isAndroid()) return;
+  void ipc
+    .getFontScale()
+    .then((scale) => {
+      document.documentElement.style.setProperty('--font-scale', String(clampFontScale(scale)));
+    })
+    .catch(() => {});
+}
+
 /** `theme: "system"` follows the OS (D16): `light` under
     `prefers-color-scheme: light`, `dark` under dark. Not a third stylesheet —
     it resolves to one of the two built-ins, so a user theme keeps behaving
@@ -149,6 +164,7 @@ export function initTheme() {
   ensureStyle('app-theme').textContent = BUILTIN_STYLES.classic[initialMode];
   setRootThemeAttrs(initialMode, 'classic');
   void applyFromConfig();
+  syncAndroidFontScale();
   void onThemeChanged(() => void applyFromConfig());
   // Follow the OS while `theme: "system"` is active. `applyFromConfig`
   // re-reads the config and re-resolves, so this is a no-op for a user on a
@@ -157,5 +173,11 @@ export function initTheme() {
     window
       .matchMedia('(prefers-color-scheme: dark)')
       .addEventListener('change', () => void applyFromConfig());
+  }
+  if (isAndroid() && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) syncAndroidFontScale();
+    });
+    window.addEventListener('focus', syncAndroidFontScale);
   }
 }

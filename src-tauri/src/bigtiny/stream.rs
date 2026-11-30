@@ -213,16 +213,6 @@ struct TurnOutcome {
 /// equivalent (`commands::models`'s `foreground::Session`); the difference is
 /// scope — this spans a turn, not a multi-GB transfer.
 mod foreground {
-    #[cfg(target_os = "android")]
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Turns currently holding the foreground service. The service is one
-    /// instance shared by every turn, so it starts on 0→1 and stops on 1→0:
-    /// the first of two overlapping turns to finish must not stop it under the
-    /// other.
-    #[cfg(target_os = "android")]
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-
     /// Holds the turn foreground service for its lifetime, so every exit path
     /// out of the streaming task (success, error, panic) releases it without
     /// anyone having to remember to.
@@ -231,12 +221,7 @@ mod foreground {
     impl TurnSession {
         pub fn start() -> Self {
             #[cfg(target_os = "android")]
-            if ACTIVE.fetch_add(1, Ordering::SeqCst) == 0 {
-                // `turn_service::start` asks for the notification permission
-                // itself, once and off this thread: the turn must not wait on
-                // the permission dialog.
-                crate::android::turn_service::start();
-            }
+            crate::android::turn_service::acquire();
             TurnSession
         }
     }
@@ -244,9 +229,7 @@ mod foreground {
     impl Drop for TurnSession {
         fn drop(&mut self) {
             #[cfg(target_os = "android")]
-            if ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
-                crate::android::turn_service::stop();
-            }
+            crate::android::turn_service::release();
         }
     }
 }

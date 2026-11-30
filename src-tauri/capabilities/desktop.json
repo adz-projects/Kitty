@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop",
+  "description": "Desktop-only permissions: tauri-plugin-notification is not linked on Android, which notifies through android/notify.rs.",
+  "platforms": ["windows"],
+  "windows": ["*"],
+  "permissions": ["notification:default"]
+}

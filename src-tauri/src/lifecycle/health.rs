@@ -11,10 +11,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::embedding::{refresh_embedding_status, set_embedding_status, EmbeddingModelStatus};
 use crate::state::{AppState, StackStatus};
 
-/// How often a down engine is re-attached to (desktop). Long enough that a
+/// How often a down engine is re-attached to. Long enough that a
 /// daemon still coming back from a restart is not raced, short enough that a
 /// crash is recovered from without the user doing anything.
-#[cfg(not(target_os = "android"))]
 const REATTACH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Payload for the `stack://status` event.
@@ -43,7 +42,6 @@ pub fn spawn_health_loop(app: AppHandle) {
         // What was last published, detail included: a changed reason for the
         // same `BackendDown` is news to the user too.
         let mut published: Option<(StackStatus, Option<String>)> = None;
-        #[cfg(not(target_os = "android"))]
         let mut last_reattach: Option<std::time::Instant> = None;
         // ~30s cadence (every 6th 5s tick): catches the pathway embedding
         // model being deleted out-of-band.
@@ -103,6 +101,7 @@ pub fn spawn_health_loop(app: AppHandle) {
                             super::app_events::apply_approval_policy(&app2).await;
                             super::overnight::apply_overnight(&app2).await;
                             super::overnight::apply_learning_model(&app2).await;
+                            super::overnight::apply_summarizer_model(&app2).await;
                         });
                     }
                 }
@@ -120,9 +119,8 @@ pub fn spawn_health_loop(app: AppHandle) {
 
             // A daemon that crashed, was restarted by another app, or moved
             // to another port is found again here, without the user having
-            // to press anything. `attach_daemon` attaches if a daemon is up
-            // and spawns one if not.
-            #[cfg(not(target_os = "android"))]
+            // to press anything. `attach_daemon` restarts the embedded engine on
+            // Android, or attaches/spawns on desktop.
             if computed == StackStatus::BackendDown
                 && reattach_due(&app, last_reattach.map(|t| t.elapsed()))
             {
@@ -189,18 +187,23 @@ fn status_detail(app: &AppHandle, status: StackStatus) -> Option<String> {
         .clone()
 }
 
-/// Whether the health loop should try to find the engine again now.
+/// Whether the health loop should try to find or restart the engine now.
 ///
 /// Not during the startup sequence (which is attaching already) or a restart
-/// Kitty itself is running, and not more often than [`REATTACH_INTERVAL`].
-#[cfg(not(target_os = "android"))]
+/// Kitty itself is running, not while backgrounded on Android (Doze can pause
+/// the process momentarily without an outage), and not more often than
+/// [`REATTACH_INTERVAL`].
 fn reattach_due(app: &AppHandle, since_last: Option<Duration>) -> bool {
     let state = app.state::<AppState>();
     let started = *state.startup_phase.lock().unwrap() == crate::state::StartupPhase::Ready;
     let busy = state
         .restart_in_progress
         .load(std::sync::atomic::Ordering::SeqCst);
-    started && !busy && since_last.map_or(true, |d| d >= REATTACH_INTERVAL)
+    #[cfg(target_os = "android")]
+    let foreground_ok = state.foreground.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(target_os = "android"))]
+    let foreground_ok = true;
+    started && foreground_ok && !busy && since_last.map_or(true, |d| d >= REATTACH_INTERVAL)
 }
 
 /// Whether the engine answers. `/api/health` is a real protocol-level probe

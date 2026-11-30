@@ -36,6 +36,11 @@
 -keep class com.kitty.app.SecretStore { *; }
 -keep class com.kitty.app.SecretArgs { *; }
 -keep class com.kitty.app.DownloadNoticeArgs { *; }
+-keep class com.kitty.app.ScheduleWakeWorker {
+  public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class com.kitty.app.ApprovalActionReceiver { *; }
+-keep class com.kitty.app.KittyTileService { *; }
 
 # Belt-and-braces for any future plugin/arg class: keep every @Command method
 # and every field of an @InvokeArg / @TauriPlugin class, whatever it's named.

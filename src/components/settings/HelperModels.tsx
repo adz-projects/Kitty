@@ -6,6 +6,7 @@ import { TrashIcon } from '@/components/icons/TrashIcon';
 import type { DownloadProgress, LocalModel } from '@/lib/types';
 import { DecisionModel } from './DecisionModel';
 import { LearningModel } from './LearningModel';
+import { SummarizerModel } from './SummarizerModel';
 import { useMemoryStatus } from '@/hooks/useMemoryStatus';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 
@@ -336,6 +337,9 @@ export function HelperModels() {
           {free < LOW_SPACE_BYTES && ' — that may not be enough for another model.'}
         </p>
       )}
+
+      {/* Which model summarizes long chats and writes titles (both platforms). */}
+      <SummarizerModel />
 
       {/* Which model the memory engines learn with: only while one is on. */}
       {memoryOn && <LearningModel />}

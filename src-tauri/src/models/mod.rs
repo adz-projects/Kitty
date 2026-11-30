@@ -155,6 +155,63 @@ pub fn embedding_model_ready(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// The local summarizer before LFM3. An install that has it keeps using it
+/// until LFM3 is downloaded ([`summarizer_model_ready`]).
+pub const LEGACY_SUMMARIZER_FILE: &str = "gemma-4-E2B-it.litertlm";
+
+/// A download held to one exact file: a repo revision and the file's hash.
+/// For a model from a repo one person maintains, so a later upload under the
+/// same name never reaches users unchecked.
+pub struct PinnedModel {
+    pub repo: &'static str,
+    pub file: &'static str,
+    pub rev: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+}
+
+/// Every pinned model. `commands::download_model` applies the pin whatever
+/// the webview asks for.
+pub const PINNED_MODELS: &[PinnedModel] = &[PinnedModel {
+    // LFM3 1.7B (Liquid AI), converted to LiteRT-LM by one individual from
+    // `LiquidAI/LFM3-1.7B`. LFM Open License v1.0.
+    repo: "maruel/LFM3-1.7B-LiteRT-INT8-32K",
+    file: "LFM3-1.7B_int8_32k_fp16.litertlm",
+    rev: "dcc46e2491394dc6b1780fd5ad60b97c4c7f58f4",
+    sha256: "695e33f821cde8e01d9ecc90edb0273e2a4db7ff40037066d2ea57da373b80a8",
+    size: 1_787_337_904,
+}];
+
+/// The pin for `repo`/`file`, if it has one.
+pub fn pinned(repo: &str, file: &str) -> Option<&'static PinnedModel> {
+    PINNED_MODELS
+        .iter()
+        .find(|p| p.repo.eq_ignore_ascii_case(repo.trim_matches('/')) && p.file == file)
+}
+
+/// The summarizer model the engine should load for the configured `name`:
+/// that file when it is on disk; else, only when `name` is the default
+/// (LFM3, which the migration moved Gemma installs to), the previous
+/// default (Gemma 4 E2B) if that is on disk, so summarizing stays local
+/// across the upgrade until the new model is downloaded. `None`: no local
+/// summarizer; the chat's (or the chosen) model summarizes.
+pub fn summarizer_model_ready(name: &str) -> Option<PathBuf> {
+    resolve(name).or_else(|| {
+        if !name
+            .trim()
+            .eq_ignore_ascii_case(crate::config::DEFAULT_SUMMARIZER_GGUF)
+        {
+            return None;
+        }
+        let fallback = resolve(LEGACY_SUMMARIZER_FILE)?;
+        tracing::info!(
+            configured = %name,
+            "summarizer model not downloaded yet; using Gemma 4 E2B meanwhile"
+        );
+        Some(fallback)
+    })
+}
+
 /// [`resolve_in`] against the app's models directory.
 pub fn resolve(name: &str) -> Option<PathBuf> {
     match crate::config::models_dir() {

@@ -53,13 +53,16 @@ MANIFEST = BINARIES_DIR / "manifest.json"
 # "LiteRT runtime"). `litert-lm-rust`'s build script downloads them into its
 # own build-script output (`target/release/build/litert-lm-rust-*/out/
 # prebuilt/`), and a daemon build stages them from there.
+#
+# Only the LiteRT runtime for the `.tflite` embedder (EmbeddingGemma 1, kept
+# for installs that have not moved to EmbeddingGemma 2) and its GPU pieces.
+# The summarizer's old `litert-lm.dll` and `libGemmaModelConstraintProvider.dll`
+# are no longer shipped: the summarizer runs on the LiteRT-LM runtime below.
 LITERT_DLLS = [
     "libLiteRt.dll",
     "libLiteRtWebGpuAccelerator.dll",
     "libLiteRtTopKWebGpuSampler.dll",
     "libwebgpu_dawn.dll",
-    "libGemmaModelConstraintProvider.dll",
-    "litert-lm.dll",
 ]
 
 # The LiteRT-LM runtime with the embedding API (EmbeddingGemma 2's `.litertlm`
@@ -79,6 +82,14 @@ LITERT_LM_EMBED_WHEEL = {
     "sha256": "9c5856fbf6dc47fdd29d472b7e0b82e071671e95e02a8cb9fd651a8c8c156367",
     "member": "litert_lm/litert-lm.dll",
     "dest": "litert-lm-embed.dll",
+    # The DirectX shader compilers the runtime's GPU (WebGPU on D3D12)
+    # backend loads by bare name from beside the daemon. Without them the
+    # summarizer's GPU engine fails to build and it runs on the CPU, about
+    # five times slower.
+    "extra": {
+        "litert_lm/dxcompiler.dll": "dxcompiler.dll",
+        "litert_lm/dxil.dll": "dxil.dll",
+    },
 }
 
 # name -> {dir, exe, features}. `exe` is the Cargo [[bin]] name and also the
@@ -262,7 +273,14 @@ def stage_litert_lm_embed() -> None:
     spec = LITERT_LM_EMBED_WHEEL
     dest = RESOURCES_DIR / spec["dest"]
     stamp = RESOURCES_DIR / (spec["dest"] + ".source")
-    if dest.exists() and not is_lfs_pointer(dest) and stamp.exists() and stamp.read_text().strip() == spec["sha256"]:
+    extras = [RESOURCES_DIR / d for d in spec.get("extra", {}).values()]
+    if (
+        dest.exists()
+        and not is_lfs_pointer(dest)
+        and all(e.exists() and not is_lfs_pointer(e) for e in extras)
+        and stamp.exists()
+        and stamp.read_text().strip() == spec["sha256"]
+    ):
         print(f"-> {dest} (up to date)")
         return
     print(f"fetching {spec['url']}")
@@ -273,7 +291,10 @@ def stage_litert_lm_embed() -> None:
         raise SystemExit(f"litert-lm-api wheel hash mismatch: got {got}, pinned {spec['sha256']}")
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         dest.write_bytes(z.read(spec["member"]))
-    stamp.write_text(spec["sha256"] + "\n")
+        for member, name in spec.get("extra", {}).items():
+            (RESOURCES_DIR / name).write_bytes(z.read(member))
+            print(f"-> {RESOURCES_DIR / name}")
+    stamp.write_text(spec["sha256"] + "\n", newline="\n")
     print(f"-> {dest}")
 
 

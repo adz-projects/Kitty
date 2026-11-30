@@ -8,8 +8,6 @@ import { isAndroid } from '@/lib/platform';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import type { EngineInfo, LogEntry, MemoryStats, RestartBlocker } from '@/lib/types';
 
-type SummarizerStatus = Awaited<ReturnType<typeof ipc.getSummarizerStatus>>;
-
 // How often to re-fetch the error log while its disclosure is open — there's
 // no push event for new entries (kept simple, matching this being a
 // diagnostic-only view rather than a live-critical one), so a short poll
@@ -50,18 +48,14 @@ export function Advanced() {
   // Who started the engine, and so whose settings it is running with (#61).
   const [engine, setEngine] = useState<EngineInfo | null>(null);
   const [blockedBy, setBlockedBy] = useState<RestartBlocker[]>([]);
-  // Which summarizer compaction actually uses (#71).
-  const [summarizer, setSummarizer] = useState<SummarizerStatus | null>(null);
   const [logCopied, setLogCopied] = useState(false);
   const [handoffReset, setHandoffReset] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
   useEffect(() => {
     void ipc
       .getEngineInfo()
       .then(setEngine)
-      .catch(() => {});
-    void ipc
-      .getSummarizerStatus()
-      .then(setSummarizer)
       .catch(() => {});
   }, [saved]);
 
@@ -105,6 +99,20 @@ export function Advanced() {
       await ipc.saveLogFile(path);
     } catch (e) {
       setLogError(String(e));
+    }
+  };
+  const exportBackup = async () => {
+    setBackingUp(true);
+    setBackupMessage(null);
+    try {
+      const savedOk = await ipc.exportDataBackup();
+      if (savedOk) {
+        setBackupMessage('Backup saved.');
+      }
+    } catch (e) {
+      setBackupMessage(`Couldn't export backup: ${String(e)}`);
+    } finally {
+      setBackingUp(false);
     }
   };
   const runRepairAction = async (label: string, fn: () => Promise<void>) => {
@@ -187,41 +195,16 @@ export function Advanced() {
                 the model&apos;s context window.
               </p>
             </div>
-            {/* Desktop only: Android always summarizes with the chat's own
-                provider, since no generative model runs on the phone. */}
-            {!android && (
-              <label className="field">
-                <span>Summarize with</span>
-                <select
-                  value={draft.summarizer.enabled ? 'local' : 'provider'}
-                  onChange={(e) =>
-                    update({
-                      summarizer: { ...draft.summarizer, enabled: e.target.value === 'local' },
-                    })
-                  }
-                >
-                  <option value="local">The local model (private, no API cost)</option>
-                  <option value="provider">The chat&apos;s own provider</option>
-                </select>
-              </label>
-            )}
-            {!android && draft.summarizer.enabled && summarizer && !summarizer.model_installed && (
-              <p className="muted" style={{ margin: 0 }}>
-                The local summarizer isn&apos;t downloaded, so the chat&apos;s provider summarizes
-                until it is.{' '}
-                <button
-                  className="link"
-                  onClick={() => goto('settings', { section: 'local_models' })}
-                >
-                  Download it in Helper models
-                </button>
-              </p>
-            )}
-            {!android && summarizer && summarizer.effective === 'local' && (
-              <p className="muted" style={{ margin: 0 }}>
-                Using {summarizer.model}.
-              </p>
-            )}
+            <p className="muted" style={{ margin: 0 }}>
+              Which model summarizes is chosen in{' '}
+              <button
+                className="link"
+                onClick={() => goto('settings', { section: 'local_models' })}
+              >
+                Helper models
+              </button>
+              .
+            </p>
 
             <button
               type="button"
@@ -354,8 +337,8 @@ export function Advanced() {
             </p>
             {android ? (
               <p className="muted" style={{ margin: 0 }}>
-                The engine runs inside Kitty on this phone; settings above apply the next time Kitty
-                starts.
+                The engine runs inside Kitty on this phone; engine settings above apply after the
+                engine restarts.
               </p>
             ) : (
               engine &&
@@ -368,9 +351,7 @@ export function Advanced() {
               )
             )}
             <div className="row">
-              {!android && (
-                <button onClick={() => void restartEngine(false)}>Restart engine now</button>
-              )}
+              <button onClick={() => void restartEngine(false)}>Restart engine now</button>
               {!android && blockedBy.length > 0 && (
                 <button className="danger" onClick={() => void restartEngine(true)}>
                   Restart anyway
@@ -439,17 +420,31 @@ export function Advanced() {
             <button onClick={() => void copyLog()} disabled={logEntries.length === 0}>
               {logCopied ? 'Copied' : 'Copy'}
             </button>
-            {!android && (
-              <button onClick={() => void saveLog()} disabled={logEntries.length === 0}>
-                Save…
-              </button>
-            )}
+            <button onClick={() => void saveLog()} disabled={logEntries.length === 0}>
+              Save…
+            </button>
             <button onClick={() => void clearLog()} disabled={logEntries.length === 0}>
               Clear
             </button>
           </div>
         </div>
       )}
+
+      <div className="field">
+        <div className="settings-subhead">
+          <h2>Data backup</h2>
+          <p className="muted">
+            Export your settings, custom themes, chats, and Adaptive Pathway beliefs as a{' '}
+            <code>.zip</code> archive. API keys are kept separate and never included.
+          </p>
+        </div>
+        <div className="row">
+          <button disabled={backingUp} onClick={() => void exportBackup()}>
+            {backingUp ? 'Exporting…' : 'Export backup (.zip)'}
+          </button>
+        </div>
+        {backupMessage && <p className="muted">{backupMessage}</p>}
+      </div>
 
       {draft?.handoff_gate_choice && (
         <div className="field">

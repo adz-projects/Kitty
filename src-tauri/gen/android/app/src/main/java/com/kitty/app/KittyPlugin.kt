@@ -6,17 +6,29 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
+import androidx.activity.result.ActivityResult
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowInsetsControllerCompat
-import java.io.File
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -26,6 +38,9 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 @InvokeArg
 class SecretArgs {
@@ -67,6 +82,8 @@ class NotifyArgs {
     var channel: String? = null
     /** The chat it is about; tapping opens it. */
     var sessionId: String? = null
+    /** Pending approval action id; when set on `approval`, attaches Allow/Deny buttons. */
+    var actionId: String? = null
 }
 
 @InvokeArg
@@ -74,16 +91,35 @@ class SystemBarsArgs {
     var light: Boolean = false
 }
 
+@InvokeArg
+class ScheduleWakeArgs {
+    /** Epoch ms of the next enabled schedule, or <= 0 to cancel. */
+    var nextFireEpochMs: Long = 0
+    var taskName: String? = null
+}
+
+@InvokeArg
+class FileActionArgs {
+    lateinit var path: String
+    var mimeType: String? = null
+}
+
+@InvokeArg
+class ShareTextArgs {
+    lateinit var text: String
+    var title: String? = null
+}
+
+@InvokeArg
+class SpeakArgs {
+    lateinit var text: String
+}
+
 /**
  * The Android-native surface Kitty's Rust core cannot reach on its own:
- * hardware-backed secret storage, the download and agent-turn foreground
- * services, and posting system notifications (the Tauri notification plugin is
- * disabled on Android — its onNewIntent force-closes the app under singleTask).
- *
- * Registered from Rust as a Tauri Android plugin (`crate::android`), which is
- * why this lives in the app module rather than in a separate Gradle library —
- * it is one app's glue, not a reusable plugin, and `find_class` resolves it
- * through the activity's own classloader either way.
+ * hardware-backed secret storage, foreground services, notifications (with inline
+ * approval actions), WorkManager schedule wakes, FileProvider open/share, camera
+ * capture, Android Photo Picker, voice input, and Text-to-Speech.
  *
  * Every command is reachable only from Rust. `capabilities/default.json`
  * grants the webview nothing here, so no JS — including anything a model
@@ -95,6 +131,11 @@ class SystemBarsArgs {
     ]
 )
 class KittyPlugin(private val activity: Activity) : Plugin(activity) {
+
+    private var pendingCameraPath: String? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingSpeakText: String? = null
 
     // --- Secrets ---------------------------------------------------------
 
@@ -148,25 +189,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
 
     // --- Attachments -----------------------------------------------------
 
-    /**
-     * Copy a `content://` attachment into a real directory, and report the
-     * name the user actually knows it by.
-     *
-     * The document picker (`ACTION_OPEN_DOCUMENT`, behind Tauri's dialog
-     * plugin) hands back a `content://` URI, not a path. Rust cannot
-     * `File::open` one — there is no file there — so an attached document
-     * reached the model as an opaque URI it had no tool for. Worse, deriving a
-     * display name from the URI's last segment produces the provider's
-     * internal id (`msf%3A1000000123`), which is what the user saw on the
-     * attachment chip.
-     *
-     * Both answers live behind the ContentResolver, so both are taken here in
-     * one pass: `OpenableColumns.DISPLAY_NAME` for the name, and
-     * `openInputStream` for the bytes.
-     *
-     * Resolves `{ name, path }` — the copy's final basename (which may be
-     * de-duplicated) and its absolute path.
-     */
     @Command
     fun copyContentUri(invoke: Invoke) {
         val args = invoke.parseArgs(CopyContentUriArgs::class.java)
@@ -188,16 +210,11 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }.start()
     }
 
-    /** The copy itself, shared with the share intake below. Null when the
-     *  provider would not open a stream. */
+    /** The copy itself, shared with the share intake and photo picker below.
+     *  Null when the provider would not open a stream. */
     private fun copyUriInto(uri: Uri, dir: File): File? {
         val resolver = activity.contentResolver
 
-        // The provider is the only thing that knows the human name. A
-        // provider is allowed to answer nothing, so fall back to a
-        // generic name with an extension derived from the MIME type —
-        // the readers dispatch on extension, so losing that would break
-        // the handoff even when the copy itself succeeded.
         var displayName: String? = null
         try {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -217,8 +234,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 .getExtensionFromMimeType(resolver.getType(uri))
             name = if (ext.isNullOrEmpty()) "attachment" else "attachment.$ext"
         }
-        // Strip anything that could escape the destination directory or
-        // name a device on the host: the provider controls this string.
         name = name.map {
             if (it.isISOControl() || it in "\\/:*?\"<>|") "_" else it
         }.joinToString("")
@@ -226,9 +241,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
 
         dir.mkdirs()
 
-        // Same de-duplication rule as the desktop copy path
-        // (`commands::file::copy_file_into_chat_folder_blocking`): never
-        // overwrite, and keep the readable name.
         val stem = name.substringBeforeLast('.', name)
         val ext = name.substringAfterLast('.', "")
         var dest = File(dir, name)
@@ -244,27 +256,17 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         return dest
     }
 
-    // --- Incoming intents (A2) --------------------------------------------
+    // --- Incoming intents (A2 / Shortcuts / Quick Settings Tile) ---------
 
-    /**
-     * What Android handed the app from outside — a share (A3) or a tapped
-     * notification (A4) — queued for Rust to collect with
-     * [takePendingIntents]. Rust asks rather than being told because the
-     * webview may not be listening yet: a share can be what launched the app.
-     *
-     * Deliberately in this plugin rather than Tauri's notification plugin,
-     * whose own `onNewIntent` crashes the app (see `lib.rs`).
-     */
     private val pendingIntents = mutableListOf<JSObject>()
-    /** Shares whose files are still being copied, so a poll can wait. */
     private var copying = 0
     private var webView: WebView? = null
 
     override fun load(webView: WebView) {
         super.load(webView)
         this.webView = webView
+        activeInstance = this
         pruneSharedCache()
-        // A cold start: the intent that launched the activity.
         capture(activity.intent)
     }
 
@@ -279,31 +281,43 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** Delete stale incoming-share staging directories older than 1 hour so
-     *  shared attachments do not accumulate in cacheDir across launches. */
+    /** Delete stale incoming-share & camera staging files older than 1 hour. */
     private fun pruneSharedCache() {
         Thread {
-            try {
-                val sharedRoot = File(activity.cacheDir, "shared")
-                val entries = sharedRoot.listFiles() ?: return@Thread
-                val cutoff = System.currentTimeMillis() - 3_600_000L
-                for (entry in entries) {
-                    if (entry.lastModified() < cutoff) {
-                        entry.deleteRecursively()
+            val cutoff = System.currentTimeMillis() - 3_600_000L
+            for (folderName in listOf("shared", "camera")) {
+                try {
+                    val root = File(activity.cacheDir, folderName)
+                    val entries = root.listFiles() ?: continue
+                    for (entry in entries) {
+                        if (entry.lastModified() < cutoff) {
+                            entry.deleteRecursively()
+                        }
                     }
+                } catch (_: Exception) {
+                    // Best-effort cache cleanup.
                 }
-            } catch (_: Exception) {
-                // Best-effort cache cleanup.
             }
         }.start()
     }
 
     private fun capture(intent: Intent?) {
         if (intent == null || intent.getBooleanExtra(EXTRA_CONSUMED, false)) return
-        // The activity keeps its launch intent: never read the same one twice.
         intent.putExtra(EXTRA_CONSUMED, true)
         when (intent.action) {
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> captureShare(intent)
+            ACTION_NEW_CHAT -> {
+                val item = JSObject().put("kind", "new_chat")
+                synchronized(pendingIntents) { pendingIntents.add(item) }
+                notifyWebViewIncoming()
+            }
+            ACTION_DEEP_RESEARCH -> {
+                val item = JSObject()
+                    .put("kind", "new_chat")
+                    .put("prefill", "/deepresearch ")
+                synchronized(pendingIntents) { pendingIntents.add(item) }
+                notifyWebViewIncoming()
+            }
             else -> {
                 val sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: return
                 val item = JSObject().put("kind", "open_chat").put("sessionId", sessionId)
@@ -313,9 +327,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** Copy a share's files out of the sending app now, while the read grant
-     *  that came with the intent still holds — off the main thread, since a
-     *  shared video must not freeze the UI. */
     private fun captureShare(intent: Intent) {
         val uris = sharedUris(intent)
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -369,8 +380,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         return out
     }
 
-    /** Resolves `{ intents: [...], copying: Boolean }` and empties the
-     *  queue. `copying` says a share is still arriving: ask again shortly. */
     @Command
     fun takePendingIntents(invoke: Invoke) {
         val list = JSArray()
@@ -383,34 +392,277 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("intents", list).put("copying", busy))
     }
 
+    // --- FileProvider Open & Share ----------------------------------------
+
+    private fun contentUriForPath(path: String): Uri {
+        val file = File(path)
+        if (!file.exists()) {
+            throw IllegalArgumentException("file does not exist: ${file.name}")
+        }
+        return FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+    }
+
+    private fun resolveMimeType(file: File, explicitMime: String?): String {
+        val candidate = explicitMime?.trim().orEmpty()
+        if (candidate.isNotEmpty() && candidate != "application/octet-stream") {
+            return candidate
+        }
+        val ext = file.extension.lowercase(Locale.ROOT)
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+            when (ext) {
+                "md", "markdown", "chatml", "log", "jsonl", "ts", "tsx", "rs", "py", "json" ->
+                    return "text/plain"
+            }
+        }
+        return candidate.ifEmpty { "*/*" }
+    }
+
+    @Command
+    fun openFile(invoke: Invoke) {
+        val args = invoke.parseArgs(FileActionArgs::class.java)
+        try {
+            val file = File(args.path)
+            val uri = contentUriForPath(args.path)
+            val mime = resolveMimeType(file, args.mimeType)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Open with"))
+            invoke.resolve()
+        } catch (_: ActivityNotFoundException) {
+            invoke.reject("No app on this device can open this file.")
+        } catch (e: Exception) {
+            invoke.reject("could not open the file: ${e.message}", e)
+        }
+    }
+
+    @Command
+    fun shareFile(invoke: Invoke) {
+        val args = invoke.parseArgs(FileActionArgs::class.java)
+        try {
+            val file = File(args.path)
+            val uri = contentUriForPath(args.path)
+            val mime = resolveMimeType(file, args.mimeType)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, file.name))
+            invoke.resolve()
+        } catch (e: Exception) {
+            invoke.reject("could not share the file: ${e.message}", e)
+        }
+    }
+
+    @Command
+    fun shareText(invoke: Invoke) {
+        val args = invoke.parseArgs(ShareTextArgs::class.java)
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, args.text)
+                args.title?.takeIf { it.isNotBlank() }?.let {
+                    putExtra(Intent.EXTRA_SUBJECT, it)
+                }
+            }
+            activity.startActivity(Intent.createChooser(intent, args.title ?: "Share"))
+            invoke.resolve()
+        } catch (e: Exception) {
+            invoke.reject("could not share text: ${e.message}", e)
+        }
+    }
+
+    // --- Camera Capture & Photo Picker -----------------------------------
+
+    @Command
+    fun capturePhoto(invoke: Invoke) {
+        try {
+            val dir = File(activity.cacheDir, "camera").apply { mkdirs() }
+            val photoFile = File(dir, "photo-${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(
+                activity,
+                "${activity.packageName}.fileprovider",
+                photoFile
+            )
+            pendingCameraPath = photoFile.absolutePath
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(invoke, intent, "onCameraResult")
+        } catch (_: ActivityNotFoundException) {
+            pendingCameraPath = null
+            invoke.reject("No camera app is available on this device.")
+        } catch (e: Exception) {
+            pendingCameraPath = null
+            invoke.reject("could not start the camera: ${e.message}", e)
+        }
+    }
+
+    @ActivityCallback
+    fun onCameraResult(invoke: Invoke, result: ActivityResult) {
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        if (result.resultCode == Activity.RESULT_OK && path != null && File(path).length() > 0L) {
+            invoke.resolve(JSObject().put("path", path))
+        } else {
+            if (path != null) {
+                try {
+                    File(path).delete()
+                } catch (_: Exception) {
+                }
+            }
+            invoke.resolve(JSObject().put("path", null))
+        }
+    }
+
+    @Command
+    fun pickMedia(invoke: Invoke) {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 33) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 10)
+                }
+            } else {
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+            }
+            startActivityForResult(invoke, intent, "onMediaPicked")
+        } catch (e: Exception) {
+            invoke.reject("could not open photo picker: ${e.message}", e)
+        }
+    }
+
+    @ActivityCallback
+    fun onMediaPicked(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
+            invoke.resolve(JSObject().put("paths", JSArray()))
+            return
+        }
+        val data = result.data!!
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) {
+            invoke.resolve(JSObject().put("paths", JSArray()))
+            return
+        }
+        Thread {
+            try {
+                val paths = JSArray()
+                val dir = File(activity.cacheDir, "shared/media-${System.currentTimeMillis()}")
+                for (uri in uris) {
+                    val copied = copyUriInto(uri, dir)
+                    if (copied != null) paths.put(copied.absolutePath)
+                }
+                invoke.resolve(JSObject().put("paths", paths))
+            } catch (e: Exception) {
+                invoke.reject("could not import selected photos: ${e.message}", e)
+            }
+        }.start()
+    }
+
+    // --- Voice Input & Text-to-Speech ------------------------------------
+
+    @Command
+    fun startVoiceInput(invoke: Invoke) {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your message")
+            }
+            startActivityForResult(invoke, intent, "onVoiceResult")
+        } catch (_: ActivityNotFoundException) {
+            invoke.reject("No speech recognizer is available on this device.")
+        } catch (e: Exception) {
+            invoke.reject("could not start voice input: ${e.message}", e)
+        }
+    }
+
+    @ActivityCallback
+    fun onVoiceResult(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.resolve(JSObject().put("text", null))
+            return
+        }
+        val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+        val text = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        invoke.resolve(JSObject().put("text", text))
+    }
+
+    @Command
+    fun speakText(invoke: Invoke) {
+        val args = invoke.parseArgs(SpeakArgs::class.java)
+        val text = args.text.trim()
+        if (text.isEmpty()) {
+            invoke.resolve()
+            return
+        }
+        if (tts == null) {
+            pendingSpeakText = text
+            tts = TextToSpeech(activity.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    tts?.language = Locale.getDefault()
+                    val queued = pendingSpeakText
+                    pendingSpeakText = null
+                    if (!queued.isNullOrEmpty()) {
+                        speakChunked(queued)
+                    }
+                }
+            }
+            invoke.resolve()
+            return
+        }
+        if (!ttsReady) {
+            pendingSpeakText = text
+            invoke.resolve()
+            return
+        }
+        speakChunked(text)
+        invoke.resolve()
+    }
+
+    @Command
+    fun stopSpeaking(invoke: Invoke) {
+        pendingSpeakText = null
+        tts?.stop()
+        invoke.resolve()
+    }
+
+    private fun speakChunked(text: String) {
+        val engine = tts ?: return
+        val maxLen = 3500
+        var offset = 0
+        var index = 0
+        while (offset < text.length) {
+            val end = (offset + maxLen).coerceAtMost(text.length)
+            val chunk = text.substring(offset, end)
+            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            engine.speak(chunk, mode, null, "kitty-tts-$index")
+            offset = end
+            index++
+        }
+    }
+
     // --- Saving out through the Storage Access Framework ------------------
 
-    /**
-     * Write a document the user picked, and report how many bytes landed.
-     *
-     * This is the only way anything leaves Kitty on Android. The chat folder
-     * is inside the app's private data directory, so a file the model wrote is
-     * invisible to every other app until it is copied out through a URI the
-     * user granted. Rust cannot do that copy: `content://` is not a path, and
-     * `java.io.File`/`std::fs` cannot open one.
-     *
-     * Takes both URI kinds because the two save flows produce different ones.
-     * ACTION_CREATE_DOCUMENT (the save dialog) returns a *document* URI that
-     * already exists and is written directly. ACTION_OPEN_DOCUMENT_TREE (the
-     * folder picker, used by the bulk chat export) returns a *tree* URI, which
-     * names a directory and cannot be written at all — a document has to be
-     * created inside it first, via DocumentsContract. Appending "/name.jsonl"
-     * to a tree URI, which is what a filesystem-shaped API invites, produces a
-     * string that is not a valid URI of either kind.
-     *
-     * `sourcePath` streams instead of taking base64, because an artifact can
-     * be a 40 MB PDF and base64 through the JSON bridge would mean holding it
-     * three times over.
-     *
-     * The byte count is returned rather than assumed. A provider can accept a
-     * write and commit nothing — Google Drive uploads asynchronously after the
-     * stream closes — so the caller verifies rather than trusting `Ok`.
-     */
     @Command
     fun writeDocument(invoke: Invoke) {
         val args = invoke.parseArgs(WriteDocumentArgs::class.java)
@@ -419,9 +671,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 val resolver = activity.contentResolver
                 val picked = Uri.parse(args.uri)
 
-                // A tree URI names a directory: create the document first. The
-                // `isTreeUri` check is what tells the two apart -- a caller cannot
-                // be trusted to know which dialog produced the URI it was handed.
                 val target = if (DocumentsContract.isTreeUri(picked)) {
                     val name = args.fileName
                         ?: run {
@@ -432,10 +681,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                         picked,
                         DocumentsContract.getTreeDocumentId(picked)
                     )
-                    // The provider owns the final name: it de-duplicates against
-                    // what is already there (`report.jsonl` -> `report (1).jsonl`)
-                    // and may adjust the extension to match the MIME type. Which
-                    // is why nothing here assumes the name it asked for.
                     DocumentsContract.createDocument(
                         resolver,
                         parent,
@@ -449,9 +694,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                     picked
                 }
 
-                // Mode "w", not "wt". Truncation is meaningless on a document that
-                // was just created, and several providers -- Drive among them --
-                // reject or silently mishandle the "t" flag.
                 val written = resolver.openOutputStream(target, "w")?.use { output ->
                     val src = args.sourcePath
                     if (src != null) {
@@ -459,7 +701,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                     } else {
                         val bytes = Base64.decode(args.contentBase64 ?: "", Base64.DEFAULT)
                         output.write(bytes)
-                        // `copyTo` reports its own count; this branch has to.
                         bytes.size.toLong()
                     }.also { output.flush() }
                 } ?: run {
@@ -476,6 +717,35 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject("could not save the file: ${e.message}", e)
             }
         }.start()
+    }
+
+    // --- WorkManager Schedule Wake ----------------------------------------
+
+    @Command
+    fun syncScheduleWake(invoke: Invoke) {
+        val args = invoke.parseArgs(ScheduleWakeArgs::class.java)
+        try {
+            val wm = WorkManager.getInstance(activity.applicationContext)
+            if (args.nextFireEpochMs <= 0L) {
+                wm.cancelUniqueWork(WORK_SCHEDULE_WAKE)
+                invoke.resolve()
+                return
+            }
+            val delayMs = (args.nextFireEpochMs - System.currentTimeMillis()).coerceAtLeast(5_000L)
+            val request = OneTimeWorkRequestBuilder<ScheduleWakeWorker>()
+                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .setInputData(workDataOf("taskName" to (args.taskName ?: "")))
+                .build()
+            wm.enqueueUniqueWork(WORK_SCHEDULE_WAKE, ExistingWorkPolicy.REPLACE, request)
+            invoke.resolve()
+        } catch (e: Exception) {
+            invoke.reject("could not schedule background wake: ${e.message}", e)
+        }
     }
 
     // --- System bars theme contrast --------------------------------------
@@ -495,6 +765,13 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    @Command
+    fun getFontScale(invoke: Invoke) {
+        val raw = activity.resources.configuration.fontScale
+        val scale = if (raw.isFinite()) raw.coerceIn(0.75f, 2.0f) else 1.0f
+        invoke.resolve(JSObject().put("scale", scale.toDouble()))
+    }
+
     // --- Download foreground service -------------------------------------
 
     @Command
@@ -509,8 +786,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
             )
             invoke.resolve()
         } catch (e: Exception) {
-            // A failed foreground-service start must not fail the download —
-            // it only means the transfer is now at the mercy of Doze.
             invoke.reject("could not start the download service: ${e.message}", e)
         }
     }
@@ -525,10 +800,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** Ask for POST_NOTIFICATIONS (required from Android 13 for the download
-     *  notification to be visible). Resolves `{ granted }` either way —
-     *  a refusal is a normal answer, not an error: the service still runs, the
-     *  user just does not see its progress. */
     @Command
     fun requestNotificationPermission(invoke: Invoke) {
         if (getPermissionState("notifications") == app.tauri.PermissionState.GRANTED) {
@@ -546,18 +817,12 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
 
     // --- Turn foreground service ----------------------------------------
 
-    /** Start (or no-op if already running) the agent-turn foreground service,
-     *  which holds the process alive so an in-progress turn keeps running while
-     *  Kitty is backgrounded. Bracketed from Rust around the turn's SSE stream
-     *  (`bigtiny::stream`). */
     @Command
     fun startTurnNotice(invoke: Invoke) {
         try {
             TurnService.start(activity)
             invoke.resolve()
         } catch (e: Exception) {
-            // A failed foreground-service start must not fail the turn — it only
-            // means the turn is now at the mercy of Doze if backgrounded.
             invoke.reject("could not start the turn service: ${e.message}", e)
         }
     }
@@ -572,22 +837,14 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // --- One-shot notifications -----------------------------------------
+    // --- One-shot notifications & inline approvals ----------------------
 
-    /** Post a dismissable system notification (tap opens the app). This is the
-     *  Android backend for `notifications::emit_notification` — the Tauri
-     *  notification plugin is disabled here (its onNewIntent force-closes the
-     *  app under singleTask), so Rust posts through this instead. Best-effort:
-     *  a missing permission or a failed post is a degradation, not an error. */
     @Command
     fun postNotification(invoke: Invoke) {
         val args = invoke.parseArgs(NotifyArgs::class.java)
         try {
             val channel = ensureChannels(args.channel)
             val id = nextAlertId()
-            // Tapping opens the chat it is about (#75), through [capture]. A
-            // distinct request code per notification, or Android would reuse
-            // one PendingIntent — and one chat — for all of them.
             val open = Intent(activity, MainActivity::class.java)
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             args.sessionId?.let { open.putExtra(EXTRA_SESSION_ID, it) }
@@ -597,29 +854,75 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 open,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            val notification = Notification.Builder(activity, channel)
+            val bodyText = args.body ?: ""
+            val builder = Notification.Builder(activity, channel)
                 .setContentTitle(args.title ?: "Kitty")
-                .setContentText(args.body ?: "")
+                .setContentText(bodyText)
+                .setStyle(Notification.BigTextStyle().bigText(bodyText))
                 .setSmallIcon(R.drawable.ic_stat_activity)
                 .setContentIntent(tapToOpen)
                 .setAutoCancel(true)
-                .build()
+
+            val actionId = args.actionId?.takeIf { it.isNotBlank() }
+            if (args.channel == "approval" && actionId != null) {
+                val allowPending = approvalActionPendingIntent(
+                    id * 2,
+                    id,
+                    actionId,
+                    args.sessionId,
+                    "allow"
+                )
+                val denyPending = approvalActionPendingIntent(
+                    id * 2 + 1,
+                    id,
+                    actionId,
+                    args.sessionId,
+                    "reject"
+                )
+                builder.addAction(Notification.Action.Builder(null, "Allow", allowPending).build())
+                builder.addAction(Notification.Action.Builder(null, "Deny", denyPending).build())
+            }
+
             val manager =
                 activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // A fresh id each post so a new toast doesn't silently replace an
-            // unread one; the low ceiling keeps ids from growing unbounded.
-            manager.notify(id, notification)
+            manager.notify(id, builder.build())
             invoke.resolve()
         } catch (e: Exception) {
             invoke.reject("could not post a notification: ${e.message}", e)
         }
     }
 
-    /**
-     * One channel per kind of notice (#75), so the system Settings app — which
-     * owns these toggles on Android — can silence finished replies while
-     * keeping approvals loud. Returns the channel id for `kind`.
-     */
+    private fun approvalActionPendingIntent(
+        requestCode: Int,
+        notificationId: Int,
+        actionId: String,
+        sessionId: String?,
+        decision: String
+    ): PendingIntent {
+        val intent = Intent(activity, ApprovalActionReceiver::class.java).apply {
+            putExtra(ApprovalActionReceiver.EXTRA_ACTION_ID, actionId)
+            putExtra(ApprovalActionReceiver.EXTRA_SESSION_ID, sessionId ?: "")
+            putExtra(ApprovalActionReceiver.EXTRA_DECISION, decision)
+            putExtra(ApprovalActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        return PendingIntent.getBroadcast(
+            activity,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    @Command
+    fun takePendingApprovalDecisions(invoke: Invoke) {
+        val list = JSArray()
+        synchronized(pendingApprovalDecisions) {
+            pendingApprovalDecisions.forEach { list.put(it) }
+            pendingApprovalDecisions.clear()
+        }
+        invoke.resolve(JSObject().put("decisions", list))
+    }
+
     private fun ensureChannels(kind: String?): String {
         val manager =
             activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -628,7 +931,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 NotificationChannel(id, name, importance).apply { description = what }
             manager.createNotificationChannels(
                 listOf(
-                    // HIGH: a turn is paused until someone answers.
                     make(
                         CHANNEL_APPROVAL, "Approvals needed",
                         NotificationManager.IMPORTANCE_HIGH,
@@ -651,7 +953,6 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                     ),
                 )
             )
-            // The single channel everything used to share.
             manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
         }
         return when (kind) {
@@ -663,13 +964,14 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun nextAlertId(): Int {
-        // 4300..4399 — disjoint from the foreground services' fixed ids
-        // (4201 downloads, 4202 turns).
         alertSeq = (alertSeq + 1) % 100
         return 4300 + alertSeq
     }
 
     companion object {
+        const val ACTION_NEW_CHAT = "com.kitty.app.ACTION_NEW_CHAT"
+        const val ACTION_DEEP_RESEARCH = "com.kitty.app.ACTION_DEEP_RESEARCH"
+        private const val WORK_SCHEDULE_WAKE = "kitty_schedule_wake"
         private const val LEGACY_CHANNEL_ID = "kitty_alerts"
         private const val CHANNEL_APPROVAL = "kitty_approval"
         private const val CHANNEL_FINISHED = "kitty_finished"
@@ -678,5 +980,21 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         private const val EXTRA_SESSION_ID = "com.kitty.app.SESSION_ID"
         private const val EXTRA_CONSUMED = "com.kitty.app.CONSUMED"
         private var alertSeq = 0
+
+        @Volatile
+        private var activeInstance: KittyPlugin? = null
+        private val pendingApprovalDecisions = mutableListOf<JSObject>()
+
+        fun isAppAlive(): Boolean = activeInstance != null
+
+        fun enqueueApprovalDecision(actionId: String, sessionId: String?, decision: String) {
+            val item = JSObject()
+                .put("actionId", actionId)
+                .put("sessionId", sessionId ?: "")
+                .put("decision", decision)
+            synchronized(pendingApprovalDecisions) {
+                pendingApprovalDecisions.add(item)
+            }
+        }
     }
 }

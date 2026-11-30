@@ -102,14 +102,43 @@ function OutputCard({ output }: { output: OutputRef }) {
       </div>
       <div className="output-card-actions">
         {android ? (
-          !output.isDir && (
-            <button
-              type="button"
-              className="link"
-              onClick={() => void act(ipc.downloadFile(output.path), 'download it')}
-            >
-              Download
-            </button>
+          output.isDir ? (
+            <>
+              <button type="button" className="link" onClick={() => setOpen(true)}>
+                Browse
+              </button>
+              <button
+                type="button"
+                className="link"
+                onClick={() => void act(ipc.downloadDirectoryZip(output.path), 'download ZIP')}
+              >
+                Download ZIP
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="link"
+                onClick={() => void act(ipc.openPath(output.path), 'open it')}
+              >
+                Open
+              </button>
+              <button
+                type="button"
+                className="link"
+                onClick={() => void act(ipc.shareFile(output.path), 'share it')}
+              >
+                Share
+              </button>
+              <button
+                type="button"
+                className="link"
+                onClick={() => void act(ipc.downloadFile(output.path), 'download it')}
+              >
+                Download
+              </button>
+            </>
           )
         ) : hasPane ? (
           <button type="button" className="link" onClick={() => setOpen(true)}>

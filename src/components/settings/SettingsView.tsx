@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { useRouteStore } from '@/stores/routeStore';
 import { isAndroid } from '@/lib/platform';
@@ -57,15 +57,7 @@ function buildGroups(): { label: string; sections: string[] }[] {
     },
     {
       label: 'Automation & extensions',
-      // Specialists (agent delegation) is desktop-only — forced off on Android
-      // at the daemon MCP layer (`bigtiny/mcp.rs`), so its pane would be a dead
-      // toggle. Same for Memorabilia in Advanced below.
-      sections: [
-        'mcp_servers',
-        'tool_permissions',
-        'scheduled_tasks',
-        ...(isAndroid() ? [] : ['specialists']),
-      ],
+      sections: ['mcp_servers', 'tool_permissions', 'scheduled_tasks', 'specialists'],
     },
     {
       label: 'Advanced',
@@ -90,6 +82,35 @@ export function SettingsView() {
   );
   const [highlight, setHighlight] = useState<string | null>(routedHighlight);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const [navFade, setNavFade] = useState<'none' | 'left' | 'right' | 'both'>('none');
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const syncFade = () => {
+      const overflow = nav.scrollWidth - nav.clientWidth;
+      if (overflow <= 2) {
+        setNavFade('none');
+        return;
+      }
+      const atLeft = nav.scrollLeft <= 2;
+      const atRight = nav.scrollLeft >= overflow - 2;
+      setNavFade(atLeft ? 'right' : atRight ? 'left' : 'both');
+    };
+    syncFade();
+    nav.addEventListener('scroll', syncFade, { passive: true });
+    window.addEventListener('resize', syncFade);
+    return () => {
+      nav.removeEventListener('scroll', syncFade);
+      window.removeEventListener('resize', syncFade);
+    };
+  }, []);
+
+  useEffect(() => {
+    const activeBtn = navRef.current?.querySelector<HTMLButtonElement>('button.active');
+    activeBtn?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }, [section]);
 
   useEffect(() => {
     void ipc.getConfigRecoveryNotice().then((msg) => {
@@ -118,7 +139,7 @@ export function SettingsView() {
           </button>
         </div>
       )}
-      <nav className="settings-nav">
+      <nav ref={navRef} className="settings-nav" data-nav-fade={navFade}>
         {/* The mark doubles as the way out. Settings used to be its own
             window, so closing it was the window chrome's job; as a route it
             still needs an escape hatch or a desktop user is stranded with no

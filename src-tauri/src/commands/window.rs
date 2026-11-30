@@ -152,7 +152,7 @@ pub fn get_engine_info(state: tauri::State<'_, AppState>) -> Result<EngineInfo, 
     Ok(EngineInfo {
         spawned_by_us: handle.spawned_by_us,
         daemon_version: handle.daemon_version.clone(),
-        can_restart: !cfg!(target_os = "android"),
+        can_restart: true,
     })
 }
 
@@ -190,15 +190,7 @@ pub async fn restart_backend(
     app: AppHandle,
     force: Option<bool>,
 ) -> Result<lifecycle::engine_restart::RestartOutcome, String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (&app, force);
-        Err("Engine settings apply the next time Kitty starts.".to_string())
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        lifecycle::engine_restart::restart_now(&app, force.unwrap_or(false)).await
-    }
+    lifecycle::engine_restart::restart_now(&app, force.unwrap_or(false)).await
 }
 
 /// Sync Android system status/navigation bar icon contrast with Kitty's active
@@ -214,4 +206,20 @@ pub async fn set_system_bars_appearance(light: bool) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     let _ = light;
     Ok(())
+}
+
+/// Read Android's system accessibility text scale (`fontScale`) so CSS `--font-scale`
+/// tracks Settings → Display size & text. Returns `1.0` on desktop.
+#[tauri::command]
+pub async fn get_font_scale() -> Result<f32, String> {
+    #[cfg(target_os = "android")]
+    {
+        tokio::task::spawn_blocking(crate::android::system_bars::font_scale)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(1.0)
+    }
 }

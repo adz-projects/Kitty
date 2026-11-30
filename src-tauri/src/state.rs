@@ -96,9 +96,7 @@ pub struct AppState {
     /// for, so a model that will not load is not restarted for forever.
     pub memory_restart_for: Mutex<Option<bool>>,
     /// Set while Kitty is restarting or re-attaching to the engine, so the
-    /// health loop does not start a second attach alongside it. Desktop
-    /// only: Android's engine lives in the app and is never restarted.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    /// health loop does not start a second attach alongside it.
     pub restart_in_progress: AtomicBool,
     /// Whether a load-time engine setting changed since the daemon spawned,
     /// and whether applying it is waiting on an in-flight generation
@@ -318,4 +316,10 @@ pub struct DaemonHandle {
     pub instance_id: Option<String>,
     /// The daemon's own version, from its handshake.
     pub daemon_version: Option<String>,
+    /// Graceful shutdown trigger for the in-process embedded daemon (Android).
+    #[cfg(target_os = "android")]
+    pub shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Join handle for the in-process embedded daemon task (Android).
+    #[cfg(target_os = "android")]
+    pub task: Option<tauri::async_runtime::JoinHandle<()>>,
 }

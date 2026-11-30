@@ -377,17 +377,12 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
         )
     };
 
-    // Memorabilia and Specialists are desktop-only. On Android, force both
-    // in-process MCP rows off so the model is never offered their tools and no
-    // failing card is registered — the rows stay *registered* below (the drift
-    // tests require their presence), only `enabled` flips. Memorabilia's engine
-    // is kept off there by `lifecycle::memory` as well; specialists has no
-    // other switch, so this row is its only one. The
-    // `let _` consumes the config values so they aren't flagged unused here.
+    // Memorabilia stays disabled and excluded on Android (`lifecycle::memory`
+    // also keeps its engine off). Specialists work normally on Android.
     #[cfg(target_os = "android")]
-    let (memorabilia_enabled, specialists_enabled) = {
-        let _ = (memorabilia_enabled, specialists_enabled);
-        (false, false)
+    let memorabilia_enabled = {
+        let _ = memorabilia_enabled;
+        false
     };
 
     // The behavioral-memory engine is linked directly into the BigTiny
@@ -548,6 +543,11 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             env: HashMap::new(),
             headers: HashMap::new(),
             timeout_s: Some(60),
+            enabled: true,
+        },
+    )
+    .await;
+
     // `schedule` is `/schedule`'s server
     // (`BigTinyV2/daemon/src/schedule_draft/`): `propose_schedule`
     // (always-ask). In-process and always on: the daemon withholds it from
@@ -565,11 +565,6 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             env: HashMap::new(),
             headers: HashMap::new(),
             timeout_s: Some(60),
-            enabled: true,
-        },
-    )
-    .await;
-
             enabled: true,
         },
     )
@@ -993,12 +988,12 @@ mod tests {
         "kitty-tools",
         "kitty-web",
         "kitty-wasm",
-        "schedule",
         "pathway",
         "memorabilia",
         "specialists",
         "research",
         "tidy",
+        "schedule",
     ];
 
     #[test]

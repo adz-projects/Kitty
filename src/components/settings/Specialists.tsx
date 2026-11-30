@@ -314,7 +314,7 @@ export function Specialists() {
                 {s.builtin && <span className="muted"> · built-in</span>}
                 {!s.enabled && <span className="muted"> · off</span>}
               </div>
-              <div className="muted" style={{ fontSize: 13 }}>
+              <div className="muted" style={{ fontSize: 'var(--fs-xs-plus)' }}>
                 {s.description}
               </div>
             </div>

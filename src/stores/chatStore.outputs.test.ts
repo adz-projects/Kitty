@@ -35,6 +35,7 @@ vi.mock('@/lib/ipc', () => {
     'onReasoningDelta',
     'onSessionDeleted',
     'onSessionsCleared',
+    'onTidyDone',
     'onSessionTitle',
     'onSubagentStatus',
     'onToolCall',

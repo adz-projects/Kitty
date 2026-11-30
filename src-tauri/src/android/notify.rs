@@ -12,7 +12,7 @@
 //! just means the user doesn't see a toast, which is a degradation and not an
 //! error — every caller is already best-effort.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::handle;
 
@@ -23,12 +23,35 @@ struct NotifyArgs<'a> {
     body: &'a str,
     channel: &'a str,
     session_id: Option<&'a str>,
+    action_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalDecision {
+    pub action_id: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub session_id: String,
+    pub decision: String,
+}
+
+#[derive(Deserialize)]
+struct PendingDecisionsReply {
+    #[serde(default)]
+    decisions: Vec<PendingApprovalDecision>,
 }
 
 /// Post `title`/`body` on `channel` (`approval`, `finished`, `failed`,
-/// `degraded`). No-op (logged at debug) if the native plugin isn't
-/// registered or the JVM round-trip fails.
-pub fn post(channel: &str, title: &str, body: &str, session_id: Option<&str>) {
+/// `degraded`). When `action_id` is `Some(..)` on `approval`, inline Allow/Deny
+/// buttons are attached to the notification.
+pub fn post(
+    channel: &str,
+    title: &str,
+    body: &str,
+    session_id: Option<&str>,
+    action_id: Option<&str>,
+) {
     let Ok(h) = handle() else { return };
     if let Err(e) = h.run_mobile_plugin::<serde_json::Value>(
         "postNotification",
@@ -37,8 +60,17 @@ pub fn post(channel: &str, title: &str, body: &str, session_id: Option<&str>) {
             body,
             channel,
             session_id,
+            action_id,
         },
     ) {
         tracing::debug!("could not post an Android notification: {e}");
     }
+}
+
+/// Collect any inline "Allow" / "Deny" actions tapped on approval notifications.
+pub fn take_pending_approval_decisions() -> Result<Vec<PendingApprovalDecision>, String> {
+    handle()?
+        .run_mobile_plugin::<PendingDecisionsReply>("takePendingApprovalDecisions", ())
+        .map(|r| r.decisions)
+        .map_err(|e| format!("could not read approval notification actions: {e}"))
 }

@@ -10,8 +10,8 @@ describe('showSpecialistsToggle', () => {
     expect(showSpecialistsToggle(false, false)).toBe(false);
   });
 
-  it('hides on Android, which has no specialists', () => {
-    expect(showSpecialistsToggle(true, true)).toBe(false);
+  it('shows on Android while specialists are enabled in Settings', () => {
+    expect(showSpecialistsToggle(true, true)).toBe(true);
     expect(showSpecialistsToggle(true, false)).toBe(false);
   });
 });

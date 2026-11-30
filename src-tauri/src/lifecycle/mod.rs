@@ -329,18 +329,20 @@ pub(crate) async fn install_handle(app: &AppHandle, handle: crate::state::Daemon
     // upgrade's uninstall removes).
     overnight::apply_overnight(app).await;
     overnight::apply_learning_model(app).await;
+    overnight::apply_summarizer_model(app).await;
     if let Err(e) = overnight::sync_wake_task(app).await {
         tracing::warn!("overnight: wake-up task not in step with Settings: {e}");
     }
     // Tasks an older Kitty scheduled itself move to the engine, once.
     crate::commands::migrate_config_tasks(app).await;
+    crate::commands::sync_android_schedule_wake(app).await;
     // Approvals and background runs for every chat, on screen or not.
     app_events::ensure_running(app);
 }
 
-/// Find the engine again (desktop): attach to the daemon that is up now, or
-/// start one if none is. Records why on failure, for the status detail.
-#[cfg(not(target_os = "android"))]
+/// Find or restart the engine: desktop attaches to (or spawns) the shared
+/// V2 daemon; Android stops any prior embedded instance and starts a fresh
+/// in-process one. Records why on failure, for the status detail.
 pub(crate) async fn attach_daemon(app: &AppHandle) -> Result<(), String> {
     let snap = {
         let state = app.state::<AppState>();
@@ -349,7 +351,15 @@ pub(crate) async fn attach_daemon(app: &AppHandle) -> Result<(), String> {
     };
     let (tokenizer_path, litert_lib_dir) =
         crate::lifecycle::bigtiny_env::locate_litert_resources(app);
-    match bigtiny_v2::locate(&snap, &tokenizer_path, Some(litert_lib_dir.as_str())).await {
+    #[cfg(target_os = "android")]
+    let result = {
+        let _ = &litert_lib_dir;
+        bigtiny_embedded::stop_current(app).await;
+        bigtiny_embedded::start(&snap, &tokenizer_path).await
+    };
+    #[cfg(not(target_os = "android"))]
+    let result = bigtiny_v2::locate(&snap, &tokenizer_path, Some(litert_lib_dir.as_str())).await;
+    match result {
         Ok(handle) => {
             install_handle(app, handle).await;
             crate::lifecycle::engine_restart::check_engine_version(app);
@@ -364,7 +374,6 @@ pub(crate) async fn attach_daemon(app: &AppHandle) -> Result<(), String> {
 
 /// The health loop's recovery path: [`attach_daemon`], unless a restart or
 /// another re-attach is already doing it.
-#[cfg(not(target_os = "android"))]
 pub(crate) async fn reattach(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state
@@ -388,7 +397,8 @@ pub(crate) async fn reattach(app: &AppHandle) {
         .store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Kill child processes we spawned. Called on app exit.
+/// Kill child processes we spawned (and stop any embedded daemon on Android).
+/// Called on app exit.
 ///
 /// Note: this only runs on a *graceful* exit (Tauri's `RunEvent::Exit`, wired
 /// in `lib.rs`). It does NOT run when the process is terminated directly at
@@ -400,14 +410,10 @@ pub(crate) async fn reattach(app: &AppHandle) {
 pub fn shutdown(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mut bigtiny = state.bigtiny.lock().unwrap();
-    // On desktop `owned` is now always false: the daemon is a shared machine
-    // resource and another app may be mid-turn, so Kitty exiting must not end
-    // it. `kill_if_owned` therefore does nothing for BigTiny here, and is kept
-    // for the Android in-process host and any other child this app spawns.
-    // The daemon decides its own lifetime through its idle-exit timer.
-    //
-    // No pidfile to remove either: Kitty no longer tracks a daemon PID,
-    // because it no longer claims the right to kill one.
+    #[cfg(target_os = "android")]
+    if let Some(tx) = bigtiny.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
     bigtiny.process.kill_if_owned();
     drop(bigtiny);
     tracing::info!("stack shut down");

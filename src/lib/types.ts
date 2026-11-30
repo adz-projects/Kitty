@@ -140,6 +140,10 @@ export interface OvernightSettings {
   idle_micro?: boolean;
 }
 
+/** Which model chat compaction and titles run on (`config::providers::summarizer`). */
+export type SummarizerModelSetting =
+  { kind: 'local' } | { kind: 'chat' } | { kind: 'provider'; provider_id: string; model: string };
+
 /** Which model the memory engines learn with (`config::providers::learning`). */
 export type LearningModelSetting =
   { kind: 'auto' } | { kind: 'chat' } | { kind: 'provider'; provider_id: string; model: string };

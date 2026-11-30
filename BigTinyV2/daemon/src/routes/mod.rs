@@ -9,6 +9,7 @@ pub mod health;
 pub mod hitl;
 pub mod jobs;
 pub mod learning_model;
+pub mod summarizer_model;
 pub mod local;
 pub mod mcp;
 pub mod memorabilia;
@@ -137,6 +138,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(learning_model::get)
                 .put(learning_model::put)
                 .delete(learning_model::clear),
+        )
+        .route(
+            "/api/apps/me/summarizer-model",
+            get(summarizer_model::get)
+                .put(summarizer_model::put)
+                .delete(summarizer_model::clear),
         )
         .route("/api/apps/me/overnight/run", post(overnight::run_now))
         .route(

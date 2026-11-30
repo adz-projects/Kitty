@@ -53,7 +53,7 @@ const KEY_FILE_NAME: &str = "encryption.key";
 #[cfg(windows)]
 const SEALED_KEY_FILE_NAME: &str = "encryption.key.dpapi";
 
-static CIPHER: OnceCell<Aes256Gcm> = OnceCell::new();
+static CIPHER: OnceCell<([u8; KEY_LEN], Aes256Gcm)> = OnceCell::new();
 
 /// Resolve the encryption key (env var, then key file) and initialize the
 /// process-global cipher. Must be called before `lib.rs::run()` does
@@ -61,18 +61,40 @@ static CIPHER: OnceCell<Aes256Gcm> = OnceCell::new();
 /// A failure here (malformed env value, or a key file that can't be read or
 /// written) is a hard startup error rather than a silent fallback to
 /// running unencrypted.
+///
+/// Idempotent when called again in the same process with the exact same
+/// 32-byte key (required for embedded in-process daemon restarts on Android);
+/// calling again with a different key is an error.
 pub fn init(data_dir: &Path, env_key: Option<&str>) -> Result<(), DaemonError> {
     let key_bytes = match env_key {
         Some(hex) => decode_hex_key(hex)
             .map_err(|e| DaemonError::Crypto(format!("BIGTINY_ENCRYPTION_KEY: {e}")))?,
         None => load_or_create_key_file(data_dir)?,
     };
+    init_with_key_bytes(key_bytes)
+}
+
+fn init_with_key_bytes(key_bytes: [u8; KEY_LEN]) -> Result<(), DaemonError> {
+    if let Some((existing_key, _)) = CIPHER.get() {
+        return if *existing_key == key_bytes {
+            Ok(())
+        } else {
+            Err(DaemonError::Crypto(
+                "crypto::init called with a different key".to_string(),
+            ))
+        };
+    }
     let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
     let cipher = Aes256Gcm::new(key);
-    CIPHER
-        .set(cipher)
-        .map_err(|_| DaemonError::Crypto("crypto::init called more than once".to_string()))?;
-    Ok(())
+    match CIPHER.set((key_bytes, cipher)) {
+        Ok(()) => Ok(()),
+        Err(_) => match CIPHER.get() {
+            Some((existing_key, _)) if *existing_key == key_bytes => Ok(()),
+            _ => Err(DaemonError::Crypto(
+                "crypto::init called with a different key".to_string(),
+            )),
+        },
+    }
 }
 
 /// The process-global cipher, initialized via `init` on the real daemon's
@@ -83,13 +105,18 @@ pub fn init(data_dir: &Path, env_key: Option<&str>) -> Result<(), DaemonError> {
 /// correctness within one process is all they need, not a specific known
 /// key or persistence across runs.
 fn cipher() -> &'static Aes256Gcm {
-    CIPHER.get_or_init(|| {
-        tracing::warn!(
-            "crypto::init was never called — using an ephemeral in-memory key \
-             (expected in tests; a bug if seen from the real daemon binary)"
-        );
-        Aes256Gcm::new(&Aes256Gcm::generate_key(&mut OsRng))
-    })
+    &CIPHER
+        .get_or_init(|| {
+            tracing::warn!(
+                "crypto::init was never called — using an ephemeral in-memory key \
+                 (expected in tests; a bug if seen from the real daemon binary)"
+            );
+            let mut key_bytes = [0u8; KEY_LEN];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes);
+            let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+            (key_bytes, cipher)
+        })
+        .1
 }
 
 fn decode_hex_key(hex: &str) -> Result<[u8; KEY_LEN], String> {
@@ -455,7 +482,39 @@ mod tests {
         // and deterministic regardless of run order.
         let key = [7u8; KEY_LEN];
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-        let _ = CIPHER.set(cipher);
+        let _ = CIPHER.set((key, cipher));
+    }
+
+    #[test]
+    fn reinit_with_same_key_succeeds_and_different_key_fails() {
+        let cell: OnceCell<([u8; KEY_LEN], Aes256Gcm)> = OnceCell::new();
+        let k1 = [1u8; KEY_LEN];
+        let k2 = [2u8; KEY_LEN];
+        let check = |key_bytes: [u8; KEY_LEN]| -> Result<(), DaemonError> {
+            if let Some((existing, _)) = cell.get() {
+                return if *existing == key_bytes {
+                    Ok(())
+                } else {
+                    Err(DaemonError::Crypto(
+                        "crypto::init called with a different key".to_string(),
+                    ))
+                };
+            }
+            let c = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+            let _ = cell.set((key_bytes, c));
+            Ok(())
+        };
+        assert!(check(k1).is_ok());
+        assert!(check(k1).is_ok(), "idempotent same-key init must succeed");
+        assert!(check(k2).is_err(), "different-key reinit must error");
+        // Also exercise the module-level helper against the test key.
+        init_test_cipher();
+        if let Some((active, _)) = CIPHER.get() {
+            assert!(init_with_key_bytes(*active).is_ok());
+            let mut wrong = *active;
+            wrong[0] ^= 0xFF;
+            assert!(init_with_key_bytes(wrong).is_err());
+        }
     }
 
     fn temp_data_dir(tag: &str) -> PathBuf {

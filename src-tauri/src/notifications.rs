@@ -117,18 +117,40 @@ pub fn notify_if_hidden(
     body: &str,
     session_id: Option<&str>,
 ) {
+    notify_impl(app, event, title, body, session_id, None);
+}
+
+/// Like [`notify_if_hidden`], for tool approvals on Android that can attach
+/// inline "Allow" / "Deny" buttons for `action_id`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn notify_approval_if_hidden(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    session_id: &str,
+    action_id: &str,
+) {
+    notify_impl(
+        app,
+        Event::ApprovalNeeded,
+        title,
+        body,
+        Some(session_id),
+        Some(action_id),
+    );
+}
+
+fn notify_impl(
+    app: &AppHandle,
+    event: Event,
+    title: &str,
+    body: &str,
+    session_id: Option<&str>,
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))] action_id: Option<&str>,
+) {
     if relevant_window_focused(app, session_id) {
         return;
     }
-    // On Android a "stack degraded" reading while the app is backgrounded is
-    // almost always the OS suspending or throttling the whole app process (the
-    // daemon runs *in* that process, so the loopback health probe fails) — not
-    // a real outage, and it clears the moment the app is resumed. Surfacing it
-    // as a system notification every time the user switches away is pure noise,
-    // and the "Open Kitty to fix it" copy is a desktop affordance anyway. The
-    // in-app `stack://status` banner still updates, so a genuine problem is
-    // still visible on return. Desktop keeps this notification (CLAUDE.md
-    // Phase 3), where a backgrounded window doesn't suspend the backend.
     #[cfg(target_os = "android")]
     if matches!(event, Event::StackDegraded) {
         return;
@@ -142,10 +164,10 @@ pub fn notify_if_hidden(
         return;
     }
 
-    // Android: its own channel per event, and a tap opens the chat it is
-    // about (`KittyPlugin.postNotification` → `take_incoming`).
+    // Android: its own channel per event, tap opens the chat, and approvals
+    // carry inline Allow / Deny actions (`KittyPlugin.postNotification`).
     #[cfg(target_os = "android")]
-    crate::android::notify::post(event.channel(), title, body, session_id);
+    crate::android::notify::post(event.channel(), title, body, session_id, action_id);
     #[cfg(not(target_os = "android"))]
     emit_notification(app, title, body, session_id);
 }

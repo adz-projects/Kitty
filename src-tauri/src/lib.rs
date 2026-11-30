@@ -35,6 +35,7 @@ mod uninstall;
 mod util;
 mod windows;
 mod wizard;
+mod zip_writer;
 
 use tauri::RunEvent;
 use tracing_subscriber::prelude::*;
@@ -201,9 +202,9 @@ pub fn run() {
             commands::get_tidy,
             commands::tidy_allow_reading,
             commands::tidy_apply,
-            commands::cancel_research,
             commands::preview_schedule,
             commands::schedule_apply,
+            commands::cancel_research,
             commands::list_allow_rules,
             commands::revoke_allow_rule,
             commands::fetch_full_tool_result,
@@ -215,6 +216,7 @@ pub fn run() {
             commands::branch_to_provider,
             commands::move_chat_folders,
             commands::export_chatml,
+            commands::export_data_backup,
             commands::attach_session_stream,
             commands::run_scheduled_task_now,
             commands::scheduled_task_runs,
@@ -227,6 +229,7 @@ pub fn run() {
             commands::window_ready,
             commands::restart_backend,
             commands::set_system_bars_appearance,
+            commands::get_font_scale,
             commands::new_session,
             commands::bind_window_session,
             commands::set_app_foreground,
@@ -265,6 +268,8 @@ pub fn run() {
             commands::list_specialist_runs,
             commands::get_debate_panel,
             commands::get_memory_learning_model,
+            commands::get_summarizer_model,
+            commands::set_summarizer_model,
             commands::set_memory_learning_model,
             commands::set_debate_panel,
             commands::list_scheduled_tasks,
@@ -285,6 +290,14 @@ pub fn run() {
             commands::reveal_path,
             commands::download_file,
             commands::download_text,
+            commands::download_directory_zip,
+            commands::share_file,
+            commands::share_text,
+            commands::capture_photo,
+            commands::pick_media,
+            commands::start_voice_input,
+            commands::speak_text,
+            commands::stop_speaking,
             commands::list_directory,
             commands::outputs_snapshot,
             commands::list_providers,
@@ -319,6 +332,7 @@ pub fn run() {
             commands::get_route_target,
             commands::list_themes,
             commands::read_user_theme,
+            commands::import_user_theme,
             commands::open_themes_folder,
             commands::validate_setup,
             commands::open_wizard,

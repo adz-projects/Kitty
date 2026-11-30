@@ -1,21 +1,27 @@
-//! LiteRT-LM generative summarizer (Windows only) — the replacement for the
-//! llama.cpp `local::LocalSummarizer`. Implements the same
+//! LiteRT-LM generative summarizer: compaction, chat titles and (on `Auto`)
+//! memory learning, run on the computer. Implements the
 //! [`adaptive_pathway::traits::StructuredChat`] seam the summarizer chain's
-//! local leg used, so compaction and pathway extraction are unchanged above it.
+//! local leg uses, so everything above it is unchanged.
 //!
-//! Windows-only by design: Android offloads compaction to the remote chat model
-//! (the chain's `session_model` fallback), so no generative model runs on the
-//! phone. Gated `all(windows, feature = "litert-engine")`.
+//! Runs on the LiteRT-LM runtime the engine already ships for embeddings,
+//! through [`super::lm_generator`]. Kitty configures it on Windows only
+//! (Android summarizes with the chat's model), but nothing here is
+//! Windows-specific.
 //!
-//! Same actor-thread rationale as the embedder ([`super::embedder`]):
-//! `litert_lm_rust::Engine`/`Conversation` are non-`Send` and the `Conversation`
-//! borrows the `Engine`, so the whole chain lives on one dedicated thread and
-//! requests arrive over a channel. The (multi-second) model load happens on
-//! that thread when the first request arrives, not at spawn, and the engine is
-//! dropped again after [`IDLE_UNLOAD`] without a request: compaction is
-//! occasional, and the model is the size of a small LLM in RAM or VRAM. Each
-//! request runs on a fresh conversation for stateless extraction.
+//! **Per-model settings ([`ModelProfile`]).** A model's needs belong to the
+//! model, not to the slot: LFM3 is a hybrid reasoning model that must have
+//! thinking off and does best with schema-constrained JSON; Gemma 4 E2B runs
+//! as it always has. A future swap is one row in [`profile_for`].
+//!
+//! **Why an actor thread.** The engine is a raw C handle with no documented
+//! thread-safety, so it lives on one dedicated OS thread and requests arrive
+//! over a channel. The (multi-second) model load happens there when the first
+//! request arrives, not at spawn, and the engine is dropped again after
+//! [`IDLE_UNLOAD`] without a request: summarizing is occasional, and the model
+//! is the size of a small LLM in RAM or VRAM. Each request runs on a fresh
+//! conversation.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -26,12 +32,14 @@ use serde_json::Value;
 
 use adaptive_pathway::traits::StructuredChat;
 
+use super::lm_generator::{Engine, GenOptions};
 use crate::agent::json_extract::{extract_json, extract_truncated_json};
 
-/// One extraction request: the fully-rendered prompt, and a channel for the raw
-/// model text (or an error string).
+/// One request: the fully rendered prompt, the schema to constrain to (when
+/// the model's profile asks for it), and a channel for the raw reply.
 struct Req {
     prompt: String,
+    schema: String,
     reply: mpsc::Sender<Result<String, String>>,
     /// Set when the caller stopped waiting (its task was aborted or timed
     /// out). The actor skips a request whose caller is gone instead of
@@ -43,7 +51,8 @@ struct Req {
 /// a compaction chunk is allowed to be (a 14k-token prompt fails at the
 /// default and at 8,192, and succeeds at 16,384 and 32,768, measured on
 /// gemma-4-E2B-it), so it is set explicitly. Compaction sizes its chunks to
-/// this when the local summarizer is present.
+/// this when the local summarizer is present. LFM3's bundle is built for
+/// exactly this window.
 pub const LOCAL_WINDOW_TOKENS: i32 = 32_768;
 
 /// The window assumed when the engine could only be built at LiteRT-LM's
@@ -59,6 +68,47 @@ const IDLE_UNLOAD: Duration = Duration::from_secs(5 * 60);
 /// The longest a caller waits for one answer, queue time included. The chain
 /// has its own overall deadline; this bounds the blocking-pool thread too.
 const REPLY_WAIT: Duration = Duration::from_secs(600);
+
+/// How one model is run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelProfile {
+    /// `Some(false)`: turn a hybrid model's thinking off.
+    pub thinking: Option<bool>,
+    /// Constrain the reply to the caller's JSON schema (llguidance).
+    pub constrained: bool,
+    /// Upper bound on a reply, in tokens.
+    pub max_output_tokens: i32,
+    /// Backends to try, in order.
+    pub backends: &'static [&'static str],
+}
+
+/// The profile for the model at `model_path`, by its file name.
+///
+/// - LFM3: thinking off (it thinks by default and its scratchpad otherwise
+///   fills the reply), constrained JSON (unconstrained, one reply in four
+///   failed on a trailing comma; constrained, the format holds).
+/// - Anything else (Gemma 4 E2B): as before the runtime move.
+pub fn profile_for(model_path: &str) -> ModelProfile {
+    let name = Path::new(model_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.starts_with("lfm") {
+        ModelProfile {
+            thinking: Some(false),
+            constrained: true,
+            max_output_tokens: 4096,
+            backends: &["gpu", "cpu"],
+        }
+    } else {
+        ModelProfile {
+            thinking: None,
+            constrained: false,
+            max_output_tokens: 4096,
+            backends: &["gpu", "cpu"],
+        }
+    }
+}
 
 /// Marks the request cancelled when the waiting caller goes away, by any path.
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -76,10 +126,13 @@ pub struct LiteRtSummarizer {
 }
 
 impl LiteRtSummarizer {
-    /// Spawn the actor thread for the `.litertlm` at `model_path`. Empty path =
-    /// unavailable (the chain then skips straight to the router fallback).
-    pub fn spawn(model_path: impl Into<String>) -> Self {
-        let model_path = model_path.into();
+    /// Spawn the actor thread for the `.litertlm` at `model_path`, run by the
+    /// LiteRT-LM library at `lib_path`. An empty model path is unavailable
+    /// (the chain then skips straight to the provider fallback); a library or
+    /// model that fails to load answers every request with an error, which
+    /// the chain also falls back on.
+    pub fn spawn(lib_path: impl Into<String>, model_path: impl Into<String>) -> Self {
+        let (lib_path, model_path) = (lib_path.into(), model_path.into());
         if model_path.trim().is_empty() {
             let (tx, _rx) = mpsc::channel();
             return Self {
@@ -90,7 +143,7 @@ impl LiteRtSummarizer {
         let (tx, rx) = mpsc::channel::<Req>();
         thread::Builder::new()
             .name("litert-summarizer".into())
-            .spawn(move || actor(model_path, rx))
+            .spawn(move || actor(lib_path, model_path, rx))
             .expect("spawn litert-summarizer thread");
         Self {
             tx: Mutex::new(tx),
@@ -118,6 +171,7 @@ impl StructuredChat for LiteRtSummarizer {
             .map_err(|_| "litert summarizer lock poisoned".to_string())?
             .send(Req {
                 prompt,
+                schema: schema.to_string(),
                 reply: rtx,
                 cancelled,
             })
@@ -163,10 +217,9 @@ fn render_prompt(messages: &[Value], schema: &Value) -> String {
 
 /// Actor thread: load the engine on the first request, answer requests on
 /// fresh conversations, and drop the engine after [`IDLE_UNLOAD`] of quiet.
-fn actor(model_path: String, rx: mpsc::Receiver<Req>) {
-    use litert_lm_rust::Message;
-
-    let mut engine: Option<(litert_lm_rust::Engine, i32)> = None;
+fn actor(lib_path: String, model_path: String, rx: mpsc::Receiver<Req>) {
+    let profile = profile_for(&model_path);
+    let mut engine: Option<(Engine, i32)> = None;
     loop {
         let req = if engine.is_some() {
             match rx.recv_timeout(IDLE_UNLOAD) {
@@ -188,7 +241,7 @@ fn actor(model_path: String, rx: mpsc::Receiver<Req>) {
             continue;
         }
         if engine.is_none() {
-            match load_engine(&model_path) {
+            match load_engine(&lib_path, &model_path, &profile) {
                 Ok(e) => engine = Some(e),
                 Err(e) => {
                     // Answered, not retried in a loop: the next request tries
@@ -199,93 +252,97 @@ fn actor(model_path: String, rx: mpsc::Receiver<Req>) {
                 }
             }
         }
-        let Some((eng, window)) = engine.as_ref() else { continue };
+        let Some((eng, window)) = engine.as_ref() else {
+            continue;
+        };
         // A prompt the window cannot hold fails inside LiteRT-LM after the
         // prefill has been paid for; checked here first with the model's own
         // tokenizer, it fails at once and the chain moves to the provider.
-        if let Ok(tokens) = eng.tokenize(&req.prompt) {
-            let need = tokens.len() as i32 + LOCAL_REPLY_RESERVE;
+        if let Ok(tokens) = eng.count_tokens(&req.prompt) {
+            let need = tokens as i32 + LOCAL_REPLY_RESERVE;
             if need > *window {
                 let _ = req.reply.send(Err(format!(
-                    "prompt of {} tokens does not fit the local model's {window}-token window",
-                    tokens.len()
+                    "prompt of {tokens} tokens does not fit the local model's {window}-token window"
                 )));
                 continue;
             }
         }
-        let result = (|| -> Result<String, String> {
-            let mut conv = eng
-                .create_conversation(Default::default())
-                .map_err(|e| format!("conversation: {e}"))?;
-            let reply = conv
-                .send_message(Message::user(req.prompt.clone()))
-                .map_err(|e| format!("generate: {e}"))?;
-            Ok(reply_text(&reply))
-        })();
+        let opts = GenOptions {
+            max_output_tokens: profile.max_output_tokens,
+            thinking: profile.thinking,
+            json_schema: profile.constrained.then(|| closed_schema(&req.schema)),
+        };
+        let started = std::time::Instant::now();
+        let result = eng.generate(&req.prompt, &opts);
+        tracing::debug!(
+            ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "litert summarizer pass"
+        );
         let _ = req.reply.send(result);
     }
 }
 
-/// Build the engine, GPU first with a CPU fallback. The generative
-/// extraction/compaction pass is the slow path (it drove memorabilia's
-/// structured-extraction timeouts), so run it on the GPU when the machine has
-/// one. `enable_speculative_decoding` and `gpu_wait_for_weight_uploads` are
-/// the crate's recommended GPU settings.
+/// `schema` (JSON text) with every object that lists its `properties` closed
+/// (`additionalProperties: false`) unless it says otherwise.
 ///
-/// Returns the engine and the window it was built with: [`LOCAL_WINDOW_TOKENS`]
-/// when that size could be built, else LiteRT-LM's default (assumed
-/// [`DEFAULT_WINDOW_TOKENS`]).
-fn load_engine(model_path: &str) -> Result<(litert_lm_rust::Engine, i32), String> {
-    use litert_lm_rust::{Backend, Engine};
-    let build = |backend: Backend, window: Option<i32>| {
-        let gpu = backend == Backend::Gpu;
-        let mut b = Engine::builder(model_path).backend(backend);
-        if gpu {
-            b = b.enable_speculative_decoding(true).gpu_wait_for_weight_uploads(true);
-        }
-        if let Some(w) = window {
-            b = b.max_num_tokens(w);
-        }
-        b.build()
-    };
-    let attempts = [
-        (Backend::Gpu, Some(LOCAL_WINDOW_TOKENS)),
-        (Backend::Cpu, Some(LOCAL_WINDOW_TOKENS)),
-        (Backend::Gpu, None),
-        (Backend::Cpu, None),
-    ];
-    let mut last = String::new();
-    for (backend, window) in attempts {
-        match build(backend.clone(), window) {
-            Ok(e) => {
-                let w = window.unwrap_or(DEFAULT_WINDOW_TOKENS);
-                tracing::info!(model = %model_path, backend = backend.as_str(), window = w, "litert summarizer ready");
-                return Ok((e, w));
+/// Under constrained decoding an open object lets the grammar accept another
+/// key after the last real one, so a small model keeps going (invented keys,
+/// numbers, its own reasoning in a key) until the output cap, instead of
+/// closing the object. Seen with LFM3 on llguidance. A map such as
+/// `active_artifacts` declares its own `additionalProperties` and is left
+/// alone.
+fn closed_schema(schema: &str) -> String {
+    fn close(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                if map.contains_key("properties") && !map.contains_key("additionalProperties") {
+                    map.insert("additionalProperties".into(), Value::Bool(false));
+                }
+                for child in map.values_mut() {
+                    close(child);
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    "litert summarizer: could not build on {} (window {window:?}) for {model_path}: {e}",
-                    backend.as_str()
-                );
-                last = e.to_string();
+            Value::Array(items) => items.iter_mut().for_each(close),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(schema) {
+        Ok(mut v) => {
+            close(&mut v);
+            v.to_string()
+        }
+        Err(_) => schema.to_string(),
+    }
+}
+
+/// Build the engine on each of the profile's backends in turn, at
+/// [`LOCAL_WINDOW_TOKENS`] first and then at the runtime's default window.
+/// Returns the engine and the window it was built with.
+fn load_engine(
+    lib_path: &str,
+    model_path: &str,
+    profile: &ModelProfile,
+) -> Result<(Engine, i32), String> {
+    let mut last = String::new();
+    for window in [Some(LOCAL_WINDOW_TOKENS), None] {
+        for backend in profile.backends {
+            match Engine::open(lib_path, model_path, backend, window, None) {
+                Ok(e) => {
+                    let w = window.unwrap_or(DEFAULT_WINDOW_TOKENS);
+                    tracing::info!(model = %model_path, backend, window = w, "litert summarizer ready");
+                    return Ok((e, w));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "litert summarizer: could not build on {backend} (window {window:?}) for {model_path}: {e}"
+                    );
+                    last = e;
+                }
             }
         }
     }
     Err(last)
-}
-
-/// Pull plain text out of a LiteRT-LM reply, whose `content` is either a bare
-/// string or an array of `{type, text}` parts.
-fn reply_text(m: &litert_lm_rust::Message) -> String {
-    match &m.content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join(""),
-        other => other.as_str().unwrap_or_default().to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -305,34 +362,88 @@ mod tests {
 
     #[test]
     fn an_empty_model_path_is_unavailable() {
-        let s = LiteRtSummarizer::spawn("");
+        let s = LiteRtSummarizer::spawn("litert-lm-embed.dll", "");
         assert!(!s.is_available());
+    }
+
+    #[test]
+    fn constrained_schemas_close_their_objects_but_not_maps() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "art": {"type": "object", "additionalProperties": {"type": "string"}},
+                "ids": {"type": "object", "properties": {"paths": {"type": "array"}}}
+            }
+        });
+        let closed: Value = serde_json::from_str(&closed_schema(&schema.to_string())).unwrap();
+        assert_eq!(closed["additionalProperties"], json!(false));
+        assert_eq!(
+            closed["properties"]["ids"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            closed["properties"]["art"]["additionalProperties"],
+            json!({"type": "string"})
+        );
+        assert_eq!(closed_schema("not json"), "not json");
+    }
+
+    #[test]
+    fn lfm3_runs_with_thinking_off_and_constrained_json() {
+        let p = profile_for("C:/models/LFM3-1.7B_int8_32k_fp16.litertlm");
+        assert_eq!(p.thinking, Some(false));
+        assert!(p.constrained);
+        let g = profile_for("C:/models/gemma-4-E2B-it.litertlm");
+        assert_eq!(g.thinking, None);
+        assert!(!g.constrained);
+    }
+
+    /// A runtime that is not there answers with an error, so the chain falls
+    /// back, rather than hanging the caller.
+    #[tokio::test]
+    async fn a_missing_runtime_answers_an_error() {
+        let s = LiteRtSummarizer::spawn("no-such-litert-lm", "model.litertlm");
+        let r = s
+            .structured_chat(
+                vec![json!({"role": "user", "content": "hi"})],
+                &json!({"type": "object"}),
+            )
+            .await;
+        assert!(r.unwrap_err().contains("engine unavailable"));
     }
 }
 
-/// Measures LiteRT-LM's behaviour with the real model. Opt-in: set
-/// `KITTY_TEST_LITERTLM` to a `.litertlm` path and run with `--ignored`.
+/// Measures the real runtime and model. Opt-in: set `KITTY_LITERT_LM_EMBED_LIB`
+/// to the LiteRT-LM library and `KITTY_TEST_LITERTLM` to a `.litertlm`, and
+/// run with `--ignored`.
 #[cfg(test)]
 mod live_model {
-    use litert_lm_rust::{Backend, Engine, Message};
+    use adaptive_pathway::traits::StructuredChat;
+    use serde_json::json;
+
+    fn env() -> Option<(String, String)> {
+        Some((
+            std::env::var("KITTY_LITERT_LM_EMBED_LIB").ok()?,
+            std::env::var("KITTY_TEST_LITERTLM").ok()?,
+        ))
+    }
 
     /// The actor refuses a prompt its window cannot hold, quickly, and still
     /// answers one that fits.
     #[tokio::test]
     #[ignore]
     async fn an_overlong_prompt_is_refused_before_generation() {
-        use adaptive_pathway::traits::StructuredChat;
-        let Ok(path) = std::env::var("KITTY_TEST_LITERTLM") else { return };
-        let s = super::LiteRtSummarizer::spawn(path);
-        let schema = serde_json::json!({"type": "object", "properties": {"answer": {"type": "string"}}});
-        let small = vec![serde_json::json!({"role": "user", "content": "Reply {\"answer\": \"yes\"}."})];
+        let Some((lib, path)) = env() else { return };
+        let s = super::LiteRtSummarizer::spawn(lib, path);
+        let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+        let small = vec![json!({"role": "user", "content": "Reply with the answer yes."})];
         let ok = s.structured_chat(small, &schema).await;
         eprintln!("small: {ok:?}");
         assert!(ok.is_ok());
         let huge = "The quick brown fox jumps over the lazy dog. ".repeat(4000);
         let started = std::time::Instant::now();
         let err = s
-            .structured_chat(vec![serde_json::json!({"role": "user", "content": huge})], &schema)
+            .structured_chat(vec![json!({"role": "user", "content": huge})], &schema)
             .await
             .unwrap_err();
         eprintln!("huge: {err} in {:?}", started.elapsed());
@@ -340,25 +451,29 @@ mod live_model {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
-    #[test]
+    /// Schema limits hold under constrained decoding: a string capped by
+    /// `maxLength` and an array capped by `maxItems` stay inside them even
+    /// when the prompt asks for far more.
+    #[tokio::test]
     #[ignore]
-    fn probe_window_and_overlong_input() {
-        let Ok(path) = std::env::var("KITTY_TEST_LITERTLM") else { return };
-        for cap in [None, Some(8192), Some(16384), Some(32768)] {
-            let mut b = Engine::builder(&path).backend(Backend::Cpu);
-            if let Some(c) = cap {
-                b = b.max_num_tokens(c);
-            }
-            match b.build() {
-                Ok(engine) => {
-                    let long = "The quick brown fox jumps over the lazy dog. ".repeat(1400);
-                    let n = engine.tokenize(&long).map(|t| t.len()).unwrap_or(0);
-                    let mut conv = engine.create_conversation(Default::default()).unwrap();
-                    let r = conv.send_message(Message::user(format!("{long}\nHow many foxes? One word.")));
-                    eprintln!("cap {cap:?}: built; prompt {n} tokens -> {:?}", r.map(|m| super::reply_text(&m)).map_err(|e| e.to_string()));
-                }
-                Err(e) => eprintln!("cap {cap:?}: build failed: {e}"),
-            }
-        }
+    async fn constrained_decoding_honours_schema_limits() {
+        let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+        let Some((lib, path)) = env() else { return };
+        let started = std::time::Instant::now();
+        let s = super::LiteRtSummarizer::spawn(lib, path);
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "story": {"type": "string", "maxLength": 120},
+                "names": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 20}}
+            },
+            "required": ["story", "names"]
+        });
+        let ask = vec![json!({"role": "user", "content":
+            "Write a 500-word story in `story` and list 15 character names in `names`."})];
+        let v = s.structured_chat(ask, &schema).await.expect("reply");
+        eprintln!("{v} in {:?}", started.elapsed());
+        assert!(v["story"].as_str().unwrap().chars().count() <= 120);
+        assert!(v["names"].as_array().unwrap().len() <= 3);
     }
 }

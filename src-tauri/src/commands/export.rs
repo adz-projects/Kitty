@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 /// One exported conversation: the ChatML text and its sidecar.
 #[derive(Debug, PartialEq)]
@@ -221,10 +221,20 @@ fn meta_path(chatml: &Path) -> PathBuf {
     chatml.with_extension("meta.json")
 }
 
-/// Export chats as ChatML. One chat and a `.chatml` destination: written
-/// there (with its `.meta.json` beside it). Otherwise `dest` is a folder and
-/// each chat is written into it under its title. `keep` ("Export from here")
-/// applies only to a single chat. Returns the `.chatml` paths written.
+/// True when `dest` points to a single file (`.chatml` path or non-tree SAF
+/// document URI) rather than a folder/tree URI for multi-file export.
+fn is_single_file_dest(session_count: usize, dest: &str) -> bool {
+    session_count == 1
+        && (dest.to_ascii_lowercase().ends_with(".chatml")
+            || (dest.starts_with("content://") && !dest.contains("/tree/")))
+}
+
+/// Export chats as ChatML. One chat and a single-file destination: written
+/// there (with its `.meta.json` beside it on filesystem paths). Otherwise
+/// `dest` is a folder (or Android SAF tree URI) and each chat's `.chatml` and
+/// `.meta.json` are written into it under its title. `keep` ("Export from
+/// here") applies only to a single chat. Returns the `.chatml` paths/URIs
+/// written.
 #[tauri::command]
 pub async fn export_chatml(
     app: AppHandle,
@@ -233,7 +243,7 @@ pub async fn export_chatml(
     dest: String,
 ) -> Result<Vec<String>, String> {
     let client = crate::bigtiny::client::ensure_client(&app)?;
-    let single_file = session_ids.len() == 1 && dest.to_ascii_lowercase().ends_with(".chatml");
+    let single_file = is_single_file_dest(session_ids.len(), &dest);
     let mut written = Vec::new();
     let mut used = std::collections::HashSet::new();
     for id in &session_ids {
@@ -261,17 +271,56 @@ pub async fn export_chatml(
             if single_file { keep } else { None },
         )?;
 
+        let meta = serde_json::to_string_pretty(&export.meta).map_err(|e| e.to_string())?;
+        let mut stem = file_stem(&title);
+        if !single_file && !used.insert(stem.clone()) {
+            stem = format!("{stem}-{}", &id[..id.len().min(8)]);
+            used.insert(stem.clone());
+        }
+
+        #[cfg(target_os = "android")]
+        if crate::android::documents::is_content_uri(&dest) {
+            let dest_uri = dest.clone();
+            let chatml_bytes = export.chatml.into_bytes();
+            let meta_bytes = meta.into_bytes();
+            let chatml_name = format!("{stem}.chatml");
+            let meta_name = format!("{stem}.meta.json");
+            let written_uri = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                if single_file {
+                    let res = crate::android::documents::write_bytes(
+                        &dest_uri,
+                        None,
+                        Some("text/plain"),
+                        &chatml_bytes,
+                    )?;
+                    Ok(res.uri)
+                } else {
+                    let res = crate::android::documents::write_bytes(
+                        &dest_uri,
+                        Some(&chatml_name),
+                        Some("text/plain"),
+                        &chatml_bytes,
+                    )?;
+                    crate::android::documents::write_bytes(
+                        &dest_uri,
+                        Some(&meta_name),
+                        Some("application/json"),
+                        &meta_bytes,
+                    )?;
+                    Ok(res.uri)
+                }
+            })
+            .await
+            .map_err(|e| format!("chat export task panicked: {e}"))??;
+            written.push(written_uri);
+            continue;
+        }
+
         let path = if single_file {
             PathBuf::from(&dest)
         } else {
-            let mut stem = file_stem(&title);
-            if !used.insert(stem.clone()) {
-                stem = format!("{stem}-{}", &id[..id.len().min(8)]);
-                used.insert(stem.clone());
-            }
             Path::new(&dest).join(format!("{stem}.chatml"))
         };
-        let meta = serde_json::to_string_pretty(&export.meta).map_err(|e| e.to_string())?;
         let (p1, p2) = (path.clone(), meta_path(&path));
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             if let Some(parent) = p1.parent() {
@@ -286,6 +335,95 @@ pub async fn export_chatml(
         written.push(path.to_string_lossy().into_owned());
     }
     Ok(written)
+}
+
+/// Export an explicit backup ZIP containing `config.json`, custom `.css`
+/// themes, ChatML exports of stored chats, and Adaptive Pathway beliefs (no
+/// API keys or secrets). Works on every platform — important on Android where
+/// OS Auto Backup is disabled (`allowBackup="false"`).
+#[tauri::command]
+pub async fn export_data_backup(app: AppHandle) -> Result<bool, String> {
+    let mut zip = crate::zip_writer::ZipBuilder::new();
+
+    if let Ok(cfg_dir) = crate::config::config_dir() {
+        let cfg_path = cfg_dir.join("config.json");
+        if let Ok(bytes) = std::fs::read(&cfg_path) {
+            zip.add_bytes("config.json", &bytes)?;
+        }
+    }
+
+    if let Ok(themes_dir) = crate::config::themes_dir() {
+        if themes_dir.is_dir() {
+            let _ = zip.add_directory_recursive(&themes_dir, "themes", 16 * 1024 * 1024);
+        }
+    }
+
+    if let Ok(client) = crate::bigtiny::client::ensure_client(&app) {
+        if let Ok(beliefs) = crate::bigtiny::pathway::list_beliefs(&client).await {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&beliefs) {
+                zip.add_bytes("pathway-beliefs.json", &bytes)?;
+            }
+        }
+        if let Ok((sessions, _total)) = crate::bigtiny::sessions::list_page(&app, 0, 500).await {
+            let mut used = std::collections::HashSet::new();
+            for s in sessions {
+                let Some(id) = s
+                    .get("sessionId")
+                    .or_else(|| s.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let title = s
+                    .get("title")
+                    .or_else(|| s.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("New Chat");
+                let Ok(history) = client
+                    .get_json_long(&format!("/api/chat/{id}/history?limit=10000"))
+                    .await
+                else {
+                    continue;
+                };
+                let rows = history.as_array().cloned().unwrap_or_default();
+                let metadata = crate::bigtiny::sessions::metadata(&client, id).await;
+                if let Ok(export) = build(id, title, &metadata, &rows, None) {
+                    let mut stem = file_stem(title);
+                    if !used.insert(stem.clone()) {
+                        stem = format!("{stem}-{}", &id[..id.len().min(8)]);
+                        used.insert(stem.clone());
+                    }
+                    zip.add_bytes(&format!("chats/{stem}.chatml"), export.chatml.as_bytes())?;
+                    if let Ok(meta_bytes) = serde_json::to_vec_pretty(&export.meta) {
+                        zip.add_bytes(&format!("chats/{stem}.meta.json"), &meta_bytes)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    let zip_name = format!("kitty-backup-{date}.zip");
+    let stage_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("no cache directory to stage the backup in: {e}"))?
+        .join("exports");
+    let staged = stage_dir.join(format!("{zip_name}.{}", std::process::id()));
+
+    {
+        let staged_clone = staged.clone();
+        tokio::task::spawn_blocking(move || zip.write_to_file(&staged_clone))
+            .await
+            .map_err(|e| format!("backup task panicked: {e}"))??;
+    }
+
+    let outcome = crate::commands::file::save_copy_via_dialog(&app, staged.clone(), zip_name).await;
+    if let Err(e) = std::fs::remove_file(&staged) {
+        tracing::warn!("could not remove staged backup {}: {e}", staged.display());
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -377,5 +515,19 @@ mod tests {
             meta_path(Path::new("x/chat.chatml")),
             PathBuf::from("x/chat.meta.json")
         );
+    }
+
+    #[test]
+    fn single_file_dest_distinguishes_saf_documents_from_trees() {
+        assert!(is_single_file_dest(1, "C:/out/chat.chatml"));
+        assert!(is_single_file_dest(
+            1,
+            "content://com.android.externalstorage.documents/document/123"
+        ));
+        assert!(!is_single_file_dest(
+            1,
+            "content://com.android.externalstorage.documents/tree/primary%3ADownload"
+        ));
+        assert!(!is_single_file_dest(2, "C:/out/folder"));
     }
 }

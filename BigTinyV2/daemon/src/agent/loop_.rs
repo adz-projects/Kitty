@@ -1336,8 +1336,9 @@ async fn summarizer_title(
         "required": ["title"],
     });
 
+    let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
     let result = summarizer
-        .structured_chat_for_session(provider_id, model, prompt, &schema)
+        .structured_chat_summarize(&choice, provider_id, model, prompt, &schema, true)
         .await
         .ok()?;
     let title = result.get("title")?.as_str()?.trim();

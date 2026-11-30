@@ -7,6 +7,11 @@ import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import type { EngineRestartState, RestartBlocker } from '@/lib/types';
 import type { V1Data, V1ImportSummary } from '@/lib/ipc';
 import { useSessionStore } from '@/stores/sessionStore';
+import { CURATED_MODELS } from '@/lib/curated_models';
+
+/** Set once the user has answered the LFM3 offer, so it is made once. */
+const SUMMARIZER_OFFER_KEY = 'kitty.summarizer-lfm3-offer';
+const LEGACY_SUMMARIZER = 'gemma-4-E2B-it.litertlm';
 
 /** What an import brought across, in a sentence. Pure. */
 export function importSummaryText(s: V1ImportSummary): string {
@@ -30,9 +35,8 @@ export function listNames(names: string[]): string {
 }
 
 /** What the restart banner says, or null when there is nothing to say. Pure. */
-export function restartMessage(state: EngineRestartState, android: boolean): string | null {
+export function restartMessage(state: EngineRestartState): string | null {
   if (!state.reload_required && !state.restart_pending) return null;
-  if (android) return 'A settings change takes effect the next time Kitty starts.';
   const others = unique(state.blocked_by);
   if (state.engine_update) {
     const [running, bundled] = state.engine_update;
@@ -79,6 +83,23 @@ export function HubBanners() {
       .then(setV1)
       .catch(() => {});
   }, []);
+  // Still summarizing with Gemma 4 E2B: offer LFM3 once (desktop).
+  const [offerLfm3, setOfferLfm3] = useState(false);
+  useEffect(() => {
+    if (android || localStorage.getItem(SUMMARIZER_OFFER_KEY)) return;
+    void ipc
+      .getSummarizerStatus()
+      .then((s) => setOfferLfm3(s.local_file?.toLowerCase() === LEGACY_SUMMARIZER.toLowerCase()))
+      .catch(() => {});
+  }, [android]);
+  const answerLfm3 = (download: boolean) => {
+    localStorage.setItem(SUMMARIZER_OFFER_KEY, download ? 'downloaded' : 'declined');
+    setOfferLfm3(false);
+    if (!download) return;
+    const lfm3 = CURATED_MODELS.find((m) => m.file.startsWith('LFM3'));
+    if (lfm3) void ipc.downloadModel(lfm3.repo, lfm3.file).catch(() => {});
+    goto('settings', { section: 'local_models' });
+  };
   const importV1 = async () => {
     setImporting(true);
     try {
@@ -138,11 +159,29 @@ export function HubBanners() {
     }
   };
 
-  const message = restart ? restartMessage(restart, android) : null;
+  const message = restart ? restartMessage(restart) : null;
   const blocked = (restart?.blocked_by.length ?? 0) > 0;
 
   return (
     <>
+      {offerLfm3 && (
+        <Banner
+          tone="ok"
+          actions={
+            <>
+              <button className="link" onClick={() => answerLfm3(true)}>
+                Download (1.8 GB)
+              </button>
+              <button className="link" onClick={() => answerLfm3(false)}>
+                Not now
+              </button>
+            </>
+          }
+        >
+          A smaller, more reliable summarizer is available: LFM3 replaces Gemma 4 E2B for folding
+          long chats and writing titles. Gemma keeps working until it is downloaded.
+        </Banner>
+      )}
       {v1 && (
         <Banner
           tone="warn"
@@ -184,7 +223,7 @@ export function HubBanners() {
         <Banner
           tone="warn"
           actions={
-            android ? undefined : blocked ? (
+            blocked ? (
               <button className="link" disabled={restarting} onClick={() => void restartNow(true)}>
                 Restart anyway
               </button>

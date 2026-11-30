@@ -128,12 +128,13 @@ pub fn daemon_env(
     let mut env: Vec<(String, String)> = vec![
         ("BIGTINY_SECRET".into(), secret.to_string()),
         ("BIGTINY_ENCRYPTION_KEY".into(), encryption_key.to_string()),
-        // The local summarizer only when it was chosen *and* its model is on
-        // disk; otherwise compaction uses the chat's own provider.
-        (
-            "BIGTINY_SUMMARIZER__ENABLED".into(),
-            b(summarizer.enabled && crate::models::resolve(&summarizer.model).is_some()),
-        ),
+        // Compaction itself, always on. This used to carry "the local model
+        // is chosen and on disk", but the engine reads it as "compact at
+        // all": without a local model (Android, or before the download)
+        // compaction never ran, rather than running on the chat's provider.
+        // Whether a local leg exists is the model path below; which model an
+        // app summarizes with is its own choice (`/api/apps/me/summarizer-model`).
+        ("BIGTINY_SUMMARIZER__ENABLED".into(), b(true)),
         // Delegate limits. Env rather than a live route because the denylist is
         // a spend guard, and one a running daemon could be talked out of over
         // HTTP would be a weaker one — a change takes effect on the next start,
@@ -200,7 +201,7 @@ pub fn daemon_env(
     // whatever model it is given, so a path sent with the switch off kept the
     // model resident (RAM or VRAM) for nothing.
     let summarizer_litertlm = if summarizer.enabled {
-        crate::models::resolve(&summarizer.model)
+        crate::models::summarizer_model_ready(&summarizer.model)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     } else {
@@ -214,10 +215,10 @@ pub fn daemon_env(
     } else {
         "libLiteRt.dll"
     };
-    // A `.litertlm` embedding bundle (EmbeddingGemma 2) runs through the
-    // LiteRT-LM embedding runtime, shipped under its own name because the
-    // summarizer's `litert-lm.dll` is an older, incompatible C API. Bare
-    // filename, resolved like `lib_name` above.
+    // The LiteRT-LM runtime: EmbeddingGemma 2's `.litertlm` bundle and the
+    // local summarizer both run on it. Shipped under its own name (an older,
+    // incompatible `litert-lm.dll` used to sit beside it). Bare filename,
+    // resolved like `lib_name` above.
     let embed_lib_name = if cfg!(target_os = "android") {
         "liblitert-lm.so"
     } else {
@@ -362,21 +363,21 @@ mod tests {
         }
     }
 
-    /// The local summarizer is on only when chosen *and* its model is on
-    /// disk; otherwise compaction uses the chat's provider rather than a
-    /// summarizer slot with no model in it.
+    /// Compaction is always on; without the local model on disk there is
+    /// simply no local leg (no model path), and the chat's provider (or the
+    /// app's chosen model) summarizes.
     #[test]
-    fn the_local_summarizer_needs_its_model() {
+    fn compaction_stays_on_without_the_local_model() {
         let mut chosen = snap();
         chosen.summarizer.enabled = true; // `snap()`'s model does not exist
+        let e = daemon_env("", "", &chosen, "");
         assert_eq!(
-            env_of(
-                &daemon_env("", "", &chosen, ""),
-                "BIGTINY_SUMMARIZER__ENABLED"
-            )
-            .as_deref(),
-            Some("false")
+            env_of(&e, "BIGTINY_SUMMARIZER__ENABLED").as_deref(),
+            Some("true")
         );
+        assert!(env_of(&e, "BIGTINY_LITERT__SUMMARIZER_MODEL_PATH")
+            .unwrap_or_default()
+            .is_empty());
     }
 
     /// The memory toggles are applied live, per app, and never set the

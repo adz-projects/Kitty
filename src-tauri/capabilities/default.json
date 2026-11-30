@@ -18,7 +18,6 @@
     "opener:default",
     "dialog:default",
     "dialog:allow-open",
-    "dialog:allow-save",
-    "notification:default"
+    "dialog:allow-save"
   ]
 }

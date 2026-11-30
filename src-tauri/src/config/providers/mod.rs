@@ -19,6 +19,7 @@ mod keyring;
 pub mod learning;
 mod network;
 pub mod setups;
+pub mod summarizer;
 
 pub use connection::{test_connection, test_connection_with_key};
 pub use keyring::{
@@ -32,6 +33,7 @@ pub use keyring::V1_ENCRYPTION_KEY_ACCOUNT;
 pub use learning::{LearningModelSetting, LEARNING_CARD_ID};
 pub use network::{catalog_window_applies, is_hosted_endpoint, network_tier_for, NetworkTier};
 pub use setups::{migrate_to_setups, repoint_setups, Setup};
+pub use summarizer::{SummarizerModelSetting, SUMMARIZER_CARD_ID};
 
 use std::collections::BTreeMap;
 

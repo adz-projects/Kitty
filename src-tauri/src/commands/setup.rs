@@ -79,8 +79,8 @@ pub async fn validate_setup(app: AppHandle) -> Result<SetupValidation, String> {
             || (cfg.memorabilia_enabled && memory.memorabilia_supported);
         let memory_ok = !wants_memory || memory.model_installed;
         let summarizer_ok = cfg!(target_os = "android")
-            || !cfg.summarizer.enabled
-            || crate::models::resolve(&cfg.summarizer.model).is_some();
+            || cfg.summarizer_model != crate::config::providers::SummarizerModelSetting::Local
+            || crate::models::summarizer_model_ready(&cfg.summarizer.model).is_some();
         (
             active,
             cfg.adaptive_pathway_enabled,

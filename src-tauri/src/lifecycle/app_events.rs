@@ -121,6 +121,10 @@ fn handle(app: &AppHandle, event: SSEEvent) {
         SSEEventType::ScheduleRun => schedule_run(app, &event),
         // A deep research run moved on: phase, wave, counts, coverage.
         SSEEventType::ResearchProgress => {
+            track_research_foreground(
+                event.research_id.as_deref(),
+                event.content.as_deref(),
+            );
             let _ = app.emit(
                 "research://progress",
                 json!({
@@ -161,6 +165,10 @@ fn handle(app: &AppHandle, event: SSEEvent) {
 /// a run that failed, or had to skip tools nobody approved in time, is
 /// worth a notification (decision: failures only), opening the run's chat.
 fn schedule_run(app: &AppHandle, event: &SSEEvent) {
+    track_schedule_foreground(
+        event.session_id.as_deref().or(event.tool_name.as_deref()),
+        event.content.as_deref(),
+    );
     let _ = app.emit("scheduled_tasks://changed", ());
     let name = event.tool_name.as_deref().unwrap_or("A scheduled task");
     let (title, body) = match event.content.as_deref() {
@@ -346,13 +354,16 @@ fn bring_to_attention(app: &AppHandle, pending: &PendingApproval) {
     } else {
         "Approval needed"
     };
-    crate::notifications::notify_if_hidden(
+    let body = format_approval_body(&pending.tool_name, &pending.tool_args);
+    crate::notifications::notify_approval_if_hidden(
         app,
-        crate::notifications::Event::ApprovalNeeded,
         title,
-        &format!("Kitty wants to run {}", pending.tool_name),
-        Some(&pending.session_id),
+        &body,
+        &pending.session_id,
+        &pending.action_id,
     );
+    #[cfg(target_os = "android")]
+    ensure_approval_action_watcher(app);
     #[cfg(desktop)]
     if !crate::windows::any_kitty_window_visible(app) {
         let app2 = app.clone();
@@ -361,6 +372,149 @@ fn bring_to_attention(app: &AppHandle, pending: &PendingApproval) {
             crate::windows::focus_or_open_session(&app2, &sid).await;
         });
     }
+}
+
+fn format_approval_body(tool_name: &str, tool_args: &Value) -> String {
+    let detail = tool_args
+        .as_object()
+        .and_then(|map| {
+            ["command", "path", "url", "query"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::trim))
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| {
+            let trimmed: String = s.chars().take(140).collect();
+            if s.chars().count() > 140 {
+                format!("{trimmed}…")
+            } else {
+                trimmed
+            }
+        });
+    match detail {
+        Some(d) => format!("Kitty wants to run {tool_name}\n{d}"),
+        None => format!("Kitty wants to run {tool_name}"),
+    }
+}
+
+fn active_research_set() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn active_schedule_set() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_terminal_research_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done" | "completed" | "failed" | "cancelled" | "canceled" | "error"
+    )
+}
+
+fn is_terminal_schedule_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "failed"
+            | "denied_by_timeout"
+            | "completed_with_denied_tools"
+            | "cancelled"
+            | "canceled"
+    )
+}
+
+fn track_research_foreground(research_id: Option<&str>, status: Option<&str>) {
+    let (Some(id), Some(status)) = (research_id, status) else {
+        return;
+    };
+    if id.is_empty() {
+        return;
+    }
+    let mut set = active_research_set().lock().unwrap();
+    if is_terminal_research_status(status) {
+        if set.remove(id) {
+            #[cfg(target_os = "android")]
+            crate::android::turn_service::release();
+        }
+    } else if set.insert(id.to_string()) {
+        #[cfg(target_os = "android")]
+        crate::android::turn_service::acquire();
+    }
+}
+
+fn track_schedule_foreground(key: Option<&str>, status: Option<&str>) {
+    let (Some(key), Some(status)) = (key, status) else {
+        return;
+    };
+    if key.is_empty() {
+        return;
+    }
+    let mut set = active_schedule_set().lock().unwrap();
+    if is_terminal_schedule_status(status) {
+        if set.remove(key) {
+            #[cfg(target_os = "android")]
+            crate::android::turn_service::release();
+        }
+    } else if matches!(status.trim().to_ascii_lowercase().as_str(), "running" | "started")
+        && set.insert(key.to_string())
+    {
+        #[cfg(target_os = "android")]
+        crate::android::turn_service::acquire();
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn clear_background_guards() {
+    active_research_set().lock().unwrap().clear();
+    active_schedule_set().lock().unwrap().clear();
+    #[cfg(target_os = "android")]
+    crate::android::turn_service::reset_all();
+}
+
+#[cfg(target_os = "android")]
+fn ensure_approval_action_watcher(app: &AppHandle) {
+    use std::sync::atomic::AtomicBool;
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let decisions = tokio::task::spawn_blocking(
+                crate::android::notify::take_pending_approval_decisions,
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            for d in decisions {
+                if let Err(e) =
+                    crate::bigtiny::stream::answer_approval(&app, &d.action_id, &d.decision, None)
+                        .await
+                {
+                    tracing::debug!(
+                        action_id = %d.action_id,
+                        "notification approval action ignored: {e}"
+                    );
+                }
+            }
+            let empty = app
+                .state::<AppState>()
+                .pending_approvals
+                .lock()
+                .unwrap()
+                .is_empty();
+            if empty {
+                WATCHING.store(false, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
 }
 
 /// An approval was answered (anywhere) or ran out of time.

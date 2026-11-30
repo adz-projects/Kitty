@@ -11,7 +11,7 @@ export function DoneStep({ onBack }: { onBack: () => void }) {
   const [finishing, setFinishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const memory = useMemoryStatus();
-  const [summarizer, setSummarizer] = useState<'local' | 'provider' | null>(null);
+  const [summarizer, setSummarizer] = useState<'local' | 'chat' | 'provider' | null>(null);
   useEffect(() => {
     if (isAndroid()) return;
     void ipc
@@ -74,7 +74,9 @@ export function DoneStep({ onBack }: { onBack: () => void }) {
               : memory.pathway_active || memory.memorabilia_active
                 ? 'On, on this device'
                 : memory.model_installed
-                  ? 'Off (turn it on in Settings)'
+                  ? memory.engine_has_embeddings
+                    ? 'Off (turn it on in Settings)'
+                    : 'Activating memory…'
                   : 'Off until the memory model is downloaded'}
           </span>
         </div>
@@ -86,7 +88,9 @@ export function DoneStep({ onBack }: { onBack: () => void }) {
                 ? '…'
                 : summarizer === 'local'
                   ? 'On this computer'
-                  : 'By your chat provider'}
+                  : summarizer === 'provider'
+                    ? 'By the model you chose'
+                    : 'By your chat provider'}
             </span>
           </div>
         )}

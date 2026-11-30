@@ -265,44 +265,46 @@ export function ScheduledTasks() {
         Instructions Kitty carries out later, once or on a repeating schedule. Each run starts a new
         chat,{' '}
         {isAndroid()
-          ? 'while Kitty is running — if Android has closed Kitty, a task that fell due runs as soon as you open it again.'
+          ? 'while Kitty is running, with a background reminder when one is due while closed so opening Kitty runs it right away.'
           : "with or without Kitty's window open."}
       </p>
       {error && <div className="chat-error">{error}</div>}
       {tasks.length === 0 && !error && <p className="muted">No scheduled tasks yet.</p>}
       <div className="ext-list">
         {tasks.map((t) => (
-          <div className="row" key={t.id} style={{ alignItems: 'center' }}>
-            <label className="check" style={{ marginRight: 4 }}>
-              <input type="checkbox" checked={t.enabled} onChange={() => void toggleEnabled(t)} />
-            </label>
-            <div style={{ flex: 1 }}>
-              <div>{t.name}</div>
-              <div className="muted" style={{ fontSize: 13 }}>
-                {scheduleSummary(t)}
+          <div className="row sched-task-row" key={t.id} style={{ alignItems: 'center' }}>
+            <div className="sched-task-main">
+              <label className="check" style={{ marginRight: 4 }}>
+                <input type="checkbox" checked={t.enabled} onChange={() => void toggleEnabled(t)} />
+              </label>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="sched-task-title">{t.name}</div>
+                <div className="muted sched-task-meta">{scheduleSummary(t)}</div>
+                {t.last_run_at && (
+                  <div
+                    className={`${t.last_status === 'failed' ? 'error' : 'muted'} sched-task-meta`}
+                  >
+                    Last run {relativeTime(t.last_run_at, Date.now())}:{' '}
+                    {lastRunLabel(t.last_status)}
+                    {t.last_session_id && (
+                      <>
+                        {' · '}
+                        <button className="link" onClick={() => openRun(t.last_session_id!)}>
+                          Open chat
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
-              {t.last_run_at && (
-                <div
-                  className={t.last_status === 'failed' ? 'error' : 'muted'}
-                  style={{ fontSize: 13 }}
-                >
-                  Last run {relativeTime(t.last_run_at, Date.now())}: {lastRunLabel(t.last_status)}
-                  {t.last_session_id && (
-                    <>
-                      {' · '}
-                      <button className="link" onClick={() => openRun(t.last_session_id!)}>
-                        Open chat
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
             </div>
-            <button disabled={running === t.id} onClick={() => void runNow(t)}>
-              {running === t.id ? 'Starting…' : 'Run now'}
-            </button>
-            <button onClick={() => openEdit(t)}>Edit</button>
-            <button onClick={() => void remove(t)}>Delete</button>
+            <div className="sched-task-actions">
+              <button disabled={running === t.id} onClick={() => void runNow(t)}>
+                {running === t.id ? 'Starting…' : 'Run now'}
+              </button>
+              <button onClick={() => openEdit(t)}>Edit</button>
+              <button onClick={() => void remove(t)}>Delete</button>
+            </div>
           </div>
         ))}
       </div>

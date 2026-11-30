@@ -26,7 +26,6 @@ describe('untrustedWarning', () => {
   });
 });
 
-
 const msg = (role: 'user' | 'assistant', superseded = false): Message => ({
   id: Math.random().toString(),
   role,

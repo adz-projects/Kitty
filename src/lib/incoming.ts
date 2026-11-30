@@ -8,7 +8,8 @@ import { useRouteStore } from '@/stores/routeStore';
 
 export type Incoming =
   | { kind: 'share'; text: string; subject: string; paths: string[]; failed: number }
-  | { kind: 'open_chat'; session_id: string };
+  | { kind: 'open_chat'; session_id: string }
+  | { kind: 'new_chat'; prefill?: string | null };
 
 /** The composer text a share brings: its subject and text, without
     repeating one inside the other. Pure. */
@@ -29,6 +30,10 @@ export async function handleIncoming(item: Incoming): Promise<void> {
     return;
   }
   await chat.newSession();
+  if (item.kind === 'new_chat') {
+    if (item.prefill) useChatStore.getState().setComposerPrefill(item.prefill);
+    return;
+  }
   if (item.paths.length > 0) await useChatStore.getState().addDroppedPaths(item.paths);
   const text = shareText(item);
   if (text) useChatStore.getState().setComposerPrefill(text);
@@ -46,16 +51,22 @@ let draining = false;
 export async function drainIncoming(): Promise<void> {
   if (draining) return;
   draining = true;
+  let showedCopying = false;
   try {
     for (let attempt = 0; attempt < 40; attempt++) {
       const batch = await ipc.takeIncoming();
       for (const item of batch.intents as Incoming[]) await handleIncoming(item);
       if (!batch.copying) break;
+      if (!showedCopying) {
+        showedCopying = true;
+        useChatStore.setState({ incomingCopying: true });
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
   } catch (e) {
     console.warn('takeIncoming failed', e);
   } finally {
+    if (showedCopying) useChatStore.setState({ incomingCopying: false });
     draining = false;
   }
 }

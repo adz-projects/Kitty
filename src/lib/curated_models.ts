@@ -48,13 +48,19 @@ export const curatedModelsFor = (android: boolean): CuratedModel[] =>
 
 export const CURATED_MODELS: CuratedModel[] = [
   {
-    repo: 'litert-community/gemma-4-E2B-it-litert-lm',
-    file: 'gemma-4-E2B-it.litertlm',
-    label: 'Gemma 4 · E2B Instruct (LiteRT-LM)',
-    blurb: 'Windows only. Runs compaction and summarising locally on the desktop.',
-    size_gb: 2.59,
+    // LFM3 1.7B (Liquid AI) as a LiteRT-LM bundle with a 32K window. Replaced
+    // Gemma 4 E2B, whose compaction replies did not parse
+    // (docs/SUMMARIZER_LFM3_PLAN.md). The Rust side pins the download to one
+    // revision and hash (`models::PINNED_MODELS`): one person maintains the
+    // conversion.
+    repo: 'maruel/LFM3-1.7B-LiteRT-INT8-32K',
+    file: 'LFM3-1.7B_int8_32k_fp16.litertlm',
+    label: 'LFM3 · 1.7B (LiteRT-LM)',
+    blurb:
+      'Windows only. Summarizes long chats and writes chat titles on this computer. LFM Open License v1.0: free for personal use and for organizations under $10M a year in revenue.',
+    size_gb: 1.79,
     role: 'chat',
-    desktopOnly: true, // Android offloads compaction to the remote chat model.
+    desktopOnly: true, // Android summarizes with the chat's (or a chosen) model.
   },
   {
     // EmbeddingGemma 2, text-only, as a LiteRT-LM bundle (model + tokenizer in

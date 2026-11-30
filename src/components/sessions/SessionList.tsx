@@ -114,6 +114,7 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectionBusy, setSelectionBusy] = useState(false);
   const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [pressingId, setPressingId] = useState<string | null>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancelLongPress = () => {
@@ -121,6 +122,7 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
       clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
+    setPressingId(null);
   };
 
   const toggleSelected = (sessionId: string) => {
@@ -163,6 +165,29 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
       setSelectionError(String(e));
     } finally {
       setSelectionBusy(false);
+    }
+  };
+
+  /** Bulk move: reassign every selected chat to `folder` (null =
+      Uncategorized), creating it first when `create` is set. Goes through
+      ipc directly rather than the store's `assignFolder` so a failure reaches
+      the selection bar and the folder map is refetched once, not per chat. */
+  const [movingSelected, setMovingSelected] = useState(false);
+  const [moveNewFolder, setMoveNewFolder] = useState('');
+  const moveSelected = async (folder: string | null, create = false) => {
+    if (selectedIds.size === 0) return;
+    setMovingSelected(false);
+    setSelectionBusy(true);
+    setSelectionError(null);
+    try {
+      if (create && folder && !folders.includes(folder)) await ipc.createFolder(folder);
+      for (const id of selectedIds) await ipc.assignSessionFolder(id, folder);
+      exitSelectionMode();
+    } catch (e) {
+      setSelectionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSelectionBusy(false);
+      void refreshFolders();
     }
   };
 
@@ -383,10 +408,17 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
     // toggle immediately, not require another long-press.
     if (isAndroid() && !selectionMode) {
       cancelLongPress();
+      setPressingId(sessionId);
       longPressTimer.current = setTimeout(() => {
         longPressTimer.current = null;
         if (dragState.current?.sessionId === sessionId && !dragState.current.dragging) {
           dragState.current.longPressFired = true;
+          setPressingId(null);
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(15);
+          }
+          setSelectionMode(true);
+          setSelectedIds(new Set([sessionId]));
         }
       }, LONG_PRESS_MS);
     }
@@ -414,6 +446,7 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
   // the store's `query` — which drives the actual re-filter/re-render of
   // the whole (potentially long) session list — only follows 150ms after
   // the user stops typing.
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchInput, setSearchInput] = useState(query);
   useEffect(() => setSearchInput(query), [query]);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -421,6 +454,12 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
     setSearchInput(value);
     if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => setQuery(value), 150);
+  };
+  const clearSearch = () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    setSearchInput('');
+    setQuery('');
+    searchInputRef.current?.focus();
   };
   useEffect(
     () => () => {
@@ -437,13 +476,26 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
 
   const search = (
     <div className="session-search">
-      <input
-        type="search"
-        enterKeyHint="search"
-        value={searchInput}
-        placeholder="Search chats"
-        onChange={(e) => onSearchChange(e.target.value)}
-      />
+      <div className="session-search-field">
+        <input
+          ref={searchInputRef}
+          type="search"
+          enterKeyHint="search"
+          value={searchInput}
+          placeholder="Search chats"
+          onChange={(e) => onSearchChange(e.target.value)}
+        />
+        {searchInput && (
+          <button
+            type="button"
+            className="session-search-clear"
+            aria-label="Clear search"
+            onClick={clearSearch}
+          >
+            ×
+          </button>
+        )}
+      </div>
       {/* On desktop when search is portaled into the title bar, Refresh lives
           in the sidebar toolbar beside Select so the titlebar stays clean. */}
       {!searchSlot && (
@@ -454,71 +506,94 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
     </div>
   );
 
-  return (
-    <aside className="session-list">
-      {/* Desktop: the search box lives in the window's title bar, above this
-          list. Elsewhere it heads the list. */}
-      {searchSlot ? createPortal(search, searchSlot) : search}
-      <div className="session-list-head">
-        {/* Desktop primary creation row: New chat sits beside New folder right
-            above the chat list it populates. */}
-        {!isAndroid() && (
-          <div className="session-primary-actions">
+  const listHead = (
+    <div className="session-list-head">
+      {/* Desktop primary creation row: New chat sits beside New folder right
+          above the chat list it populates. */}
+      {!isAndroid() && (
+        <div className="session-primary-actions">
+          <button
+            className="primary session-new-chat"
+            onClick={() => void newSession()}
+            title="New chat"
+            aria-label="New chat"
+          >
+            <NewChatIcon />
+            <span>New chat</span>
+          </button>
+          <button
+            className="session-new-folder"
+            title="New folder"
+            aria-label="New folder"
+            onClick={() => {
+              setNewFolderName('');
+              setCreatingFolder(true);
+            }}
+          >
+            <FolderIcon variant="plus" />
+            <span>Folder</span>
+          </button>
+        </div>
+      )}
+      <div className="session-toolbar">
+        <span className="muted" style={{ fontSize: 'var(--fs-xs-plus)' }}>
+          {query.trim()
+            ? searching
+              ? 'Searching…'
+              : `${total} match${total === 1 ? '' : 'es'}`
+            : `${storeTotal || total} chat${(storeTotal || total) === 1 ? '' : 's'}`}
+        </span>
+        <div className="session-toolbar-actions">
+          {searchSlot && (
             <button
-              className="primary session-new-chat"
-              onClick={() => void newSession()}
-              title="New chat"
-              aria-label="New chat"
+              className="session-refresh-btn"
+              title="Refresh chats"
+              aria-label="Refresh chats"
+              onClick={() => void refresh()}
             >
-              <NewChatIcon />
-              <span>New chat</span>
+              <RefreshIcon />
             </button>
+          )}
+          {isAndroid() && (
             <button
-              className="session-new-folder"
-              title="New folder"
-              aria-label="New folder"
+              className="link session-select-btn"
               onClick={() => {
                 setNewFolderName('');
                 setCreatingFolder(true);
               }}
             >
-              <FolderIcon variant="plus" />
-              <span>Folder</span>
+              + Folder
             </button>
-          </div>
-        )}
-        <div className="session-toolbar">
-          <span className="muted" style={{ fontSize: 13 }}>
-            {query.trim()
-              ? searching
-                ? 'Searching…'
-                : `${total} match${total === 1 ? '' : 'es'}`
-              : `${storeTotal || total} chat${(storeTotal || total) === 1 ? '' : 's'}`}
-          </span>
-          {!isAndroid() && (
-            <div className="session-toolbar-actions">
-              {searchSlot && (
-                <button
-                  className="session-refresh-btn"
-                  title="Refresh chats"
-                  aria-label="Refresh chats"
-                  onClick={() => void refresh()}
-                >
-                  <RefreshIcon />
-                </button>
-              )}
-              {total > 0 && (
-                <button
-                  className="link session-select-btn"
-                  onClick={() => (selectionMode ? exitSelectionMode() : setSelectionMode(true))}
-                >
-                  {selectionMode ? 'Done' : 'Select'}
-                </button>
-              )}
-            </div>
+          )}
+          {total > 0 && (
+            <button
+              className="link session-select-btn"
+              onClick={() => (selectionMode ? exitSelectionMode() : setSelectionMode(true))}
+            >
+              {selectionMode ? 'Done' : 'Select'}
+            </button>
           )}
         </div>
       </div>
+    </div>
+  );
+
+  return (
+    <aside className="session-list">
+      {/* Desktop: the search box lives in the window's title bar, above this
+          list. Elsewhere both search and toolbar stick as one flex header so
+          no fixed `top: 51px` magic offset is needed under system font scaling. */}
+      {searchSlot ? (
+        <>
+          {createPortal(search, searchSlot)}
+          {listHead}
+        </>
+      ) : (
+        <div className="session-list-top">
+          {search}
+          {listHead}
+        </div>
+      )}
 
       {/* `loadError` covers both a failed refresh and a failed delete. It was
           being set by the store and rendered by nobody, which is what made a
@@ -538,16 +613,11 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
       {booting && total === 0 && <StartupSpinner />}
 
       {!booting && loading && total === 0 && <p className="muted session-empty">Loading…</p>}
-      {/* On desktop, an existing-but-empty folder still renders its own
-          (empty) header via FolderGroup below, so this only announces "no
-          sessions" when there's truly nothing, including no folders, to
-          show. Android never renders folder headers at all, so `total === 0`
-          alone is the right check there regardless of `folders.length`. */}
-      {!booting && !loading && total === 0 && (isAndroid() || folders.length === 0) && (
+      {!booting && !loading && total === 0 && folders.length === 0 && (
         <p className="muted session-empty">No sessions.</p>
       )}
 
-      {isAndroid()
+      {isAndroid() && folders.length === 0
         ? flatSessions.map((s) => (
             <SessionRow
               key={s.sessionId}
@@ -555,6 +625,7 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
               folders={folders}
               active={s.sessionId === activeId}
               dragging={s.sessionId === dragId}
+              pressing={s.sessionId === pressingId}
               onStartDrag={startDrag}
               selectionMode={selectionMode}
               selected={selectedIds.has(s.sessionId)}
@@ -569,6 +640,7 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
               activeId={activeId}
               dragOverFolder={dragOverFolder}
               dragId={dragId}
+              pressingId={pressingId}
               onStartDrag={startDrag}
               selectionMode={selectionMode}
               selectedIds={selectedIds}
@@ -588,11 +660,55 @@ export function SessionList({ searchSlot = null }: { searchSlot?: HTMLElement | 
           busy={selectionBusy}
           error={selectionError}
           onDelete={() => void deleteSelected()}
-          // Hidden on Android for now — see SessionSelectionBar's doc
-          // comment on `onExport`.
-          onExport={isAndroid() ? undefined : () => void exportSelected()}
+          onMove={() => {
+            setMoveNewFolder('');
+            setMovingSelected(true);
+          }}
+          onExport={() => void exportSelected()}
           onCancel={exitSelectionMode}
         />
+      )}
+
+      {movingSelected && (
+        <Modal
+          title={`Move ${selectedIds.size} chat${selectedIds.size === 1 ? '' : 's'} to`}
+          onClose={() => setMovingSelected(false)}
+        >
+          <div className="folder-move-list" role="menu">
+            {folders.map((f) => (
+              <button key={f} role="menuitem" onClick={() => void moveSelected(f)}>
+                <FolderIcon /> <span>{f}</span>
+              </button>
+            ))}
+            <button role="menuitem" onClick={() => void moveSelected(null)}>
+              <FolderIcon variant="tray" /> <span>{UNCATEGORIZED}</span>
+            </button>
+          </div>
+          <label className="field">
+            <span>Or a new folder</span>
+            <input
+              value={moveNewFolder}
+              placeholder="Folder name"
+              onChange={(e) => setMoveNewFolder(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && moveNewFolder.trim()) {
+                  e.preventDefault();
+                  void moveSelected(moveNewFolder.trim(), true);
+                }
+              }}
+            />
+          </label>
+          <div className="row">
+            <button
+              className="primary"
+              disabled={!moveNewFolder.trim()}
+              onClick={() => void moveSelected(moveNewFolder.trim(), true)}
+            >
+              Create and move
+            </button>
+            <button onClick={() => setMovingSelected(false)}>Cancel</button>
+          </div>
+        </Modal>
       )}
 
       {creatingFolder && (
@@ -629,6 +745,7 @@ function FolderGroup({
   activeId,
   dragOverFolder,
   dragId,
+  pressingId,
   onStartDrag,
   selectionMode,
   selectedIds,
@@ -639,6 +756,7 @@ function FolderGroup({
   activeId: string | null;
   dragOverFolder: string | null;
   dragId: string | null;
+  pressingId: string | null;
   onStartDrag: (sessionId: string, e: ReactPointerEvent) => void;
   selectionMode: boolean;
   selectedIds: Set<string>;
@@ -723,6 +841,7 @@ function FolderGroup({
               folders={folders}
               active={s.sessionId === activeId}
               dragging={s.sessionId === dragId}
+              pressing={s.sessionId === pressingId}
               onStartDrag={onStartDrag}
               selectionMode={selectionMode}
               selected={selectedIds.has(s.sessionId)}
@@ -796,6 +915,7 @@ function SessionRow({
   folders,
   active,
   dragging,
+  pressing,
   onStartDrag,
   selectionMode,
   selected,
@@ -805,6 +925,7 @@ function SessionRow({
   folders: string[];
   active: boolean;
   dragging: boolean;
+  pressing: boolean;
   onStartDrag: (sessionId: string, e: ReactPointerEvent) => void;
   selectionMode: boolean;
   selected: boolean;
@@ -891,7 +1012,7 @@ function SessionRow({
   return (
     <div
       ref={rowRef}
-      className={`session-item${active ? ' active' : ''}${dragging ? ' dragging' : ''}${resuming ? ' resuming' : ''}${selectionMode ? ' selectable' : ''}${selected ? ' selected' : ''}`}
+      className={`session-item${active ? ' active' : ''}${dragging ? ' dragging' : ''}${pressing ? ' pressing' : ''}${resuming ? ' resuming' : ''}${selectionMode ? ' selectable' : ''}${selected ? ' selected' : ''}`}
       onClick={() => {
         if (didDrag.current) return;
         // In bulk-select mode every tap toggles rather than opening the chat
@@ -943,11 +1064,7 @@ function SessionRow({
       <div className="session-meta muted">
         {resuming ? 'Resuming…' : relativeTime(s.updatedAt, Date.now())}
       </div>
-      {/* Kebab menu (rename, move to folder) is desktop-only on Android
-          (release-fixes item 9) — long-press bulk-select + the bottom action
-          bar is the only way to delete a chat there now, and rename/move
-          were dropped rather than finding them a new home. */}
-      {!isAndroid() && (
+      {!selectionMode && (
         <div className="session-row-actions">
           <SessionKebabMenu
             sessionId={s.sessionId}

@@ -77,9 +77,13 @@ export function ResearchProgressCard({ sessionId }: { sessionId: string | null }
   const workers = activity?.workers ?? [];
   const last = activity?.last_activity_ms ?? null;
   const stalled = isStalled(run, now);
-  const canWatch = !isAndroid();
+  const canWatch = true;
 
-  const watch = (w: ResearchWorker) =>
+  const watch = (w: ResearchWorker) => {
+    if (isAndroid()) {
+      void useChatStore.getState().spectateSession(w.session_id, w.label);
+      return;
+    }
     void ipc
       .openNewChatWindow({
         session_id: w.session_id,
@@ -90,6 +94,7 @@ export function ResearchProgressCard({ sessionId }: { sessionId: string | null }
       .catch(() => {
         // A convenience: the run carries on whether or not it opens.
       });
+  };
 
   return (
     <section className="research-card" aria-label="Deep research progress">

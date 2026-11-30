@@ -182,6 +182,7 @@ pub async fn create_scheduled_task(
     let client = ensure_client(&app)?;
     let created = client.post_json("/api/schedules", &body).await?;
     emit_changed(&app);
+    sync_android_schedule_wake(&app).await;
     Ok(created
         .get("id")
         .and_then(|v| v.as_str())
@@ -219,6 +220,7 @@ pub async fn update_scheduled_task(
         .patch_json(&format!("/api/schedules/{id}"), &body)
         .await?;
     emit_changed(&app);
+    sync_android_schedule_wake(&app).await;
     Ok(())
 }
 
@@ -228,6 +230,7 @@ pub async fn delete_scheduled_task(app: AppHandle, id: String) -> Result<(), Str
         .delete(&format!("/api/schedules/{id}"))
         .await?;
     emit_changed(&app);
+    sync_android_schedule_wake(&app).await;
     Ok(())
 }
 
@@ -244,7 +247,45 @@ pub async fn set_scheduled_task_enabled(
         )
         .await?;
     emit_changed(&app);
+    sync_android_schedule_wake(&app).await;
     Ok(())
+}
+
+/// Sync Android's WorkManager wake trigger with the earliest enabled task's
+/// `next_fire` timestamp. No-op on desktop.
+pub(crate) async fn sync_android_schedule_wake(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    {
+        let Ok(tasks) = list_scheduled_tasks(app.clone()).await else {
+            return;
+        };
+        let next = earliest_enabled_task(&tasks);
+        let _ = tokio::task::spawn_blocking(move || {
+            match next {
+                Some((epoch_ms, name)) => {
+                    crate::android::schedule_wake::sync(Some(epoch_ms), Some(&name));
+                }
+                None => crate::android::schedule_wake::sync(None, None),
+            }
+        })
+        .await;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+}
+
+/// Pure: pick `(next_fire_epoch_ms, task_name)` for the soonest enabled task.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn earliest_enabled_task(tasks: &[TaskView]) -> Option<(i64, String)> {
+    tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| {
+            let raw = t.next_fire.as_deref()?;
+            let dt = DateTime::parse_from_rfc3339(raw).ok()?;
+            Some((dt.timestamp_millis(), t.name.clone()))
+        })
+        .min_by_key(|(ms, _)| *ms)
 }
 
 /// Run a task now. Returns the chat the run happens in, which can be opened

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveThemeName, resolveThemeStyle, SYSTEM_THEME } from './theme';
+import { clampFontScale, resolveThemeName, resolveThemeStyle, SYSTEM_THEME } from './theme';
 
 /** D16: `system` is not a third stylesheet, it resolves to one of the two
     built-ins. Everything else — including a user's own CSS file — must pass
@@ -41,5 +41,15 @@ describe('resolveThemeStyle', () => {
     expect(resolveThemeStyle(undefined)).toBe('classic');
     expect(resolveThemeStyle(null)).toBe('classic');
     expect(resolveThemeStyle('unknown')).toBe('classic');
+  });
+});
+
+describe('clampFontScale', () => {
+  it('clamps extreme or invalid scales safely', () => {
+    expect(clampFontScale(1)).toBe(1);
+    expect(clampFontScale(1.3)).toBe(1.3);
+    expect(clampFontScale(0.2)).toBe(0.75);
+    expect(clampFontScale(5)).toBe(2);
+    expect(clampFontScale(Number.NaN)).toBe(1);
   });
 });

@@ -15,15 +15,23 @@ import { ModelDownloadCard } from './ModelDownloadCard';
  * The embedder is genuinely optional and degrades rather than fails — memory
  * falls back to hash-space embeddings (D4) — which is why Skip is a
  * first-class action, not a disabled button. */
-export function SupportModelsStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => void }) {
+export function SupportModelsStep({
+  onBack,
+  onNext,
+  onSkip,
+}: {
+  onBack?: () => void;
+  onNext: () => void;
+  onSkip: () => void;
+}) {
   const [embedding, setEmbedding] = useState(false);
 
   return (
     <div className="wizard-panel">
       <h1>Download Kitty&apos;s memory model</h1>
       <p className="muted">
-        This runs on your phone and does background work — it doesn&apos;t answer your questions.
-        You&apos;ll connect a provider for that next.
+        This runs on your phone and handles background memory recall — it doesn&apos;t generate chat
+        replies.
       </p>
 
       <h2>Memory</h2>
@@ -38,6 +46,7 @@ export function SupportModelsStep({ onNext, onSkip }: { onNext: () => void; onSk
       )}
 
       <div className="wizard-actions">
+        {onBack && <button onClick={onBack}>Back</button>}
         {embedding ? (
           <button className="primary" onClick={onNext}>
             Continue

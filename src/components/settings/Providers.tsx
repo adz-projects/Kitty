@@ -197,7 +197,7 @@ export function Providers({ highlight }: { highlight: string | null }) {
                   <div className="muted">This provider type is no longer supported.</div>
                 )}
                 {p.provider_type === 'openrouter' && p.has_secret && (
-                  <div className="muted" style={{ fontSize: 14 }}>
+                  <div className="muted" style={{ fontSize: 'var(--fs-sm)' }}>
                     {!credits[p.id] && (
                       <button className="link" onClick={() => void checkCredits(p.id)}>
                         Check credits

@@ -22,6 +22,7 @@ import { AllowedDirsPopover } from '@/components/chat/AllowedDirsPopover';
 import { useApprovalStore } from '@/stores/approvalStore';
 import { Banner } from '@/components/shared/Banner';
 import { BranchProviderDialog } from './BranchToProvider';
+import { useBackDismiss } from '@/hooks/useBackDismiss';
 
 /** The shared chat surface used by both the overlay and the full window
     (CLAUDE.md rule 5).
@@ -78,6 +79,9 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   const compactionNotice = useChatStore((s) => s.compactionNotice);
   const subagents = useChatStore((s) => s.subagents);
   const spectating = useChatStore((s) => s.spectating);
+  const spectateReturn = useChatStore((s) => s.spectateReturn);
+  const exitSpectate = useChatStore((s) => s.exitSpectate);
+  useBackDismiss(isAndroid() && !!spectating && !!spectateReturn, () => void exitSpectate());
   const dismissCompactionNotice = useChatStore((s) => s.dismissCompactionNotice);
   const loopSuspected = useChatStore((s) => s.loopSuspected);
   const dismissLoopWarning = useChatStore((s) => s.dismissLoopWarning);
@@ -88,6 +92,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   const resetWorkingDir = useChatStore((s) => s.resetWorkingDir);
   const isDefaultFolder = useChatStore((s) => s.isDefaultFolder);
   const sessionId = useChatStore((s) => s.sessionId);
+  const incomingCopying = useChatStore((s) => s.incomingCopying);
   const bindEvents = useChatStore((s) => s.bindEvents);
   const refreshProvider = useChatStore((s) => s.refreshProvider);
   const newSession = useChatStore((s) => s.newSession);
@@ -176,6 +181,19 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
             {headerSlot !== undefined && <ChatHeaderControls menu={false} />}
           </div>
         )}
+
+      {spectating && spectateReturn && (
+        <Banner
+          tone="ok"
+          actions={
+            <button type="button" className="link" onClick={() => void exitSpectate()}>
+              Back to chat
+            </button>
+          }
+        >
+          Watching <strong>{spectating}</strong> (read-only).
+        </Banner>
+      )}
 
       {providerOffline && (
         <Banner
@@ -313,6 +331,12 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
         />
       )}
       {branching && <BranchProviderDialog onClose={() => setBranching(false)} />}
+      {incomingCopying && (
+        <div className="conflict-banner" role="status">
+          <span className="status-dot ok" />
+          <span style={{ flex: 1 }}>Copying shared files into chat…</span>
+        </div>
+      )}
       <AttachmentChips />
       <FileChips />
       <ClipboardImageChips />
@@ -364,9 +388,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
         concluded={sessionConcluded}
         sendBlocked={starting}
         spectating={spectating}
-        footerControls={
-          !isAndroid() && headerSlot === undefined ? <ChatHeaderControls /> : undefined
-        }
+        footerControls={headerSlot === undefined ? <ChatHeaderControls /> : undefined}
       />
     </div>
   );

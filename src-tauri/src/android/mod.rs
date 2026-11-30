@@ -24,8 +24,11 @@ pub mod documents;
 pub mod download_service;
 pub mod intents;
 pub mod logcat;
+pub mod media;
 pub mod notify;
+pub mod schedule_wake;
 pub mod secrets;
+pub mod share;
 pub mod system_bars;
 pub mod turn_service;
 

@@ -226,17 +226,25 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
         Arc<dyn adaptive_pathway::traits::StructuredChat + Send + Sync>,
     > = None;
 
-    #[cfg(all(windows, feature = "litert-engine"))]
+    #[cfg(feature = "litert-embed")]
     if config.litert.enabled && !config.litert.summarizer_model_path.trim().is_empty() {
-        let s = litert::LiteRtSummarizer::spawn(config.litert.summarizer_model_path.clone());
+        // The same LiteRT-LM runtime as the embedding bundle.
+        let lib = if config.litert.embed_lib_path.trim().is_empty() {
+            default_litert_lm_embed_lib().to_string()
+        } else {
+            config.litert.embed_lib_path.clone()
+        };
+        let s = litert::LiteRtSummarizer::spawn(lib, config.litert.summarizer_model_path.clone());
         if s.is_available() {
             local_summarizer = Some(Arc::new(s));
         }
     }
 
-    #[cfg(all(windows, feature = "litert-engine"))]
-    let local_window = Some(litert::summarizer::LOCAL_WINDOW_TOKENS);
-    #[cfg(not(all(windows, feature = "litert-engine")))]
+    #[cfg(feature = "litert-embed")]
+    let local_window = local_summarizer
+        .is_some()
+        .then_some(litert::summarizer::LOCAL_WINDOW_TOKENS);
+    #[cfg(not(feature = "litert-embed"))]
     let local_window: Option<i32> = None;
     let summarizer = Arc::new(
         SummarizerChain::new(local_summarizer, router.clone(), config.summarizer.clone())

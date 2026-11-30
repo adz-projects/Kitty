@@ -21,6 +21,10 @@ describe('matchSlashCommands', () => {
     expect(names('/compact')).toEqual(['compact']);
   });
 
+  it('offers /tidy on Android as well as desktop', () => {
+    expect(matchSlashCommands('/t', true).map((c) => c.name)).toEqual(['tidy']);
+  });
+
   it('stops once the command word ends, or for anything else', () => {
     expect(names('/debate ')).toEqual([]);
     expect(names('/debate three personas')).toEqual([]);

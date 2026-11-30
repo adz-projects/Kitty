@@ -1,5 +1,6 @@
 import { TrashIcon } from '@/components/icons/TrashIcon';
 import { ExportIcon } from '@/components/icons/ExportIcon';
+import { FolderIcon } from '@/components/icons/FolderIcon';
 
 /** Bottom action bar shown while the saved-chats list (Android) is in bulk
     selection mode (release-fixes items 8-10, long-press to enter). Sticky to
@@ -10,6 +11,7 @@ export function SessionSelectionBar({
   busy,
   error,
   onDelete,
+  onMove,
   onExport,
   onCancel,
 }: {
@@ -17,6 +19,8 @@ export function SessionSelectionBar({
   busy: boolean;
   error: string | null;
   onDelete: () => void;
+  /** Opens the "Move to folder" picker for the selected chats. */
+  onMove: () => void;
   /** Undefined hides the button entirely — bulk export doesn't actually
       work on Android yet (writeFile there can't resolve a plain folder +
       filename path the way desktop does), so it's hidden rather than
@@ -36,6 +40,14 @@ export function SessionSelectionBar({
           ✕
         </button>
         <span className="muted">{count} selected</span>
+        <button
+          onClick={onMove}
+          disabled={busy || count === 0}
+          title="Move selected chats to a folder"
+          aria-label="Move selected chats to a folder"
+        >
+          <FolderIcon />
+        </button>
         {onExport && (
           <button
             onClick={onExport}

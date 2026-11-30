@@ -8,6 +8,9 @@ import { pastedFileKind, readAsDataUrl } from '@/lib/pasteFiles';
 import { ipc, pickFiles } from '@/lib/ipc';
 import { UploadIcon } from '@/components/icons/UploadIcon';
 import { CameraIcon } from '@/components/icons/CameraIcon';
+import { ImageIcon } from '@/components/icons/ImageIcon';
+import { MicIcon } from '@/components/icons/MicIcon';
+import { usePopoverPosition } from '@/lib/usePopoverPosition';
 import { isAndroid } from '@/lib/platform';
 import { modelAcceptsImages } from '@/lib/vision_models';
 import {
@@ -87,11 +90,19 @@ export function Composer({
   // were dismissed for (Escape), so they stay closed until it changes.
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const {
+    triggerRef: attachTriggerRef,
+    popoverRef: attachPopoverRef,
+    style: attachPopoverStyle,
+  } = usePopoverPosition(attachMenuOpen, () => setAttachMenuOpen(false));
   const slashSuggestions = slashDismissedFor === text ? [] : matchSlashCommands(text, isAndroid());
   const slashOpen = slashSuggestions.length > 0 && !readOnly;
   const slashActive = Math.min(slashIndex, Math.max(0, slashSuggestions.length - 1));
   useEscapeLayer(slashOpen, () => setSlashDismissedFor(text));
   useBackDismiss(slashOpen, () => setSlashDismissedFor(text));
+  useEscapeLayer(attachMenuOpen, () => setAttachMenuOpen(false));
+  useBackDismiss(attachMenuOpen, () => setAttachMenuOpen(false));
   const chooseSlash = (command: SlashCommand) => {
     setText(completeSlashCommand(command));
     setSlashIndex(0);
@@ -165,7 +176,7 @@ ${prefill}`
     const debate = parseDebateCommand(value);
     const critique = parseCritiqueCommand(value);
     const research = parseResearchCommand(value);
-    const tidy = isAndroid() ? null : parseTidyCommand(value);
+    const tidy = parseTidyCommand(value);
     const schedule = parseScheduleCommand(value);
     if (schedule !== null) {
       // `/schedule` alone has nothing to schedule: the hint says what to add.
@@ -269,10 +280,41 @@ ${prefill}`
     }
   };
 
+  const capturePhoto = async () => {
+    try {
+      const path = await ipc.capturePhoto();
+      if (path) await addDroppedPaths([path]);
+    } catch (e) {
+      useChatStore.setState({ error: `The camera failed: ${String(e)}` });
+    }
+  };
+
+  const attachPhotos = async () => {
+    try {
+      const paths = await ipc.pickMedia();
+      if (paths.length) await addDroppedPaths(paths);
+    } catch (e) {
+      useChatStore.setState({ error: `Could not open photos: ${String(e)}` });
+    }
+  };
+
+  const dictateVoice = async () => {
+    try {
+      const spoken = await ipc.startVoiceInput();
+      if (spoken) {
+        setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+        scheduleResize();
+        ref.current?.focus();
+      }
+    } catch (e) {
+      useChatStore.setState({ error: `Voice input failed: ${String(e)}` });
+    }
+  };
+
   const debating = !slashOpen && parseDebateCommand(text) !== null;
   const critiquing = !slashOpen && parseCritiqueCommand(text) !== null;
   const researching = !slashOpen && parseResearchCommand(text) !== null;
-  const tidying = !slashOpen && !isAndroid() && parseTidyCommand(text) !== null;
+  const tidying = !slashOpen && parseTidyCommand(text) !== null;
   const scheduling = !slashOpen && parseScheduleCommand(text) !== null;
 
   return (
@@ -300,8 +342,7 @@ ${prefill}`
       {debating && (
         <div className="composer-hint" role="status">
           Debate: say who the personas are, how many rounds, and what the debate should examine.
-          Attach or link the item under debate.
-          {!isAndroid() && ' The panel is set in Settings → Specialists.'}
+          Attach or link the item under debate. The panel is set in Settings → Specialists.
         </div>
       )}
       {critiquing && (
@@ -401,34 +442,103 @@ ${prefill}`
         />
         <div className="composer-footer">
           <div className="composer-footer-left">
-            <button
-              className="composer-attach"
-              onClick={() => void attachFiles()}
-              title="Attach files"
-              aria-label="Attach files"
-              disabled={readOnly}
-            >
-              <UploadIcon />
-            </button>
-            {/* Region capture is a Win32 GDI screen grab driven by a
-                transparent always-on-top selection window — `commands::screenshot`
-                is `#[cfg(windows)]` and the window it needs cannot exist on
-                Android, so the button could only ever fail.
-                Also hidden when the active model can't see images: the button used
-                to be always-on and answer a click with "the active model doesn't
-                support images", which is a worse way to say the same thing than not
-                offering it. `canAttachImages` honors the provider's manual override,
-                so a vision model the name patterns don't recognize still gets it. */}
-            {!isAndroid() && canAttachImages && (
-              <button
-                className="composer-attach"
-                onClick={() => void captureScreenshot()}
-                title="Capture a screenshot region"
-                aria-label="Capture a screenshot region"
-                disabled={readOnly}
-              >
-                <CameraIcon />
-              </button>
+            {isAndroid() ? (
+              <>
+                <div style={{ position: 'relative' }}>
+                  <button
+                    ref={attachTriggerRef as React.Ref<HTMLButtonElement>}
+                    type="button"
+                    className="composer-attach"
+                    onClick={() => setAttachMenuOpen((o) => !o)}
+                    title="Attach photo or file"
+                    aria-label="Attach photo or file"
+                    aria-haspopup="menu"
+                    aria-expanded={attachMenuOpen}
+                    disabled={readOnly}
+                  >
+                    <UploadIcon />
+                  </button>
+                  {attachMenuOpen && (
+                    <div
+                      ref={attachPopoverRef}
+                      className="mode-popover composer-attach-menu"
+                      role="menu"
+                      style={attachPopoverStyle}
+                    >
+                      {canAttachImages && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              void capturePhoto();
+                            }}
+                          >
+                            <CameraIcon />
+                            <span>Take photo</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setAttachMenuOpen(false);
+                              void attachPhotos();
+                            }}
+                          >
+                            <ImageIcon />
+                            <span>Photos &amp; media</span>
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          void attachFiles();
+                        }}
+                      >
+                        <UploadIcon />
+                        <span>Files &amp; documents</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="composer-attach"
+                  onClick={() => void dictateVoice()}
+                  title="Voice input"
+                  aria-label="Voice input"
+                  disabled={readOnly}
+                >
+                  <MicIcon />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="composer-attach"
+                  onClick={() => void attachFiles()}
+                  title="Attach files"
+                  aria-label="Attach files"
+                  disabled={readOnly}
+                >
+                  <UploadIcon />
+                </button>
+                {canAttachImages && (
+                  <button
+                    className="composer-attach"
+                    onClick={() => void captureScreenshot()}
+                    title="Capture a screenshot region"
+                    aria-label="Capture a screenshot region"
+                    disabled={readOnly}
+                  >
+                    <CameraIcon />
+                  </button>
+                )}
+              </>
             )}
           </div>
           <div className="composer-footer-right">

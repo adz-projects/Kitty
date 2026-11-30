@@ -49,16 +49,16 @@ export function DelegateRunRow({ run }: { run: SpecialistRun }) {
         <span className={`status-dot ${dot}`} />
         <div style={{ flex: 1 }}>
           <div>{run.specialist ?? 'specialist'}</div>
-          <div className="muted" style={{ fontSize: 13 }}>
+          <div className="muted" style={{ fontSize: 'var(--fs-xs-plus)' }}>
             {run.summary ?? run.status}
           </div>
           {run.model && (
-            <div className="muted" style={{ fontSize: 12 }}>
+            <div className="muted" style={{ fontSize: 'var(--fs-xs)' }}>
               Ran on {run.model}
             </div>
           )}
         </div>
-        <span className="muted" style={{ fontSize: 12 }}>
+        <span className="muted" style={{ fontSize: 'var(--fs-xs)' }}>
           {run.started_at ? new Date(run.started_at).toLocaleString() : ''}
         </span>
         <span className="muted delegate-run-caret">{open ? '▾' : '▸'}</span>

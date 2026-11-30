@@ -42,4 +42,11 @@ describe('handleIncoming', () => {
     expect(gotoMock).toHaveBeenCalledWith('chat');
     expect(loadSessionMock).toHaveBeenCalledWith('s1', '');
   });
+
+  it('starts a new chat and applies optional prefill from a launcher shortcut or tile', async () => {
+    newSessionMock.mockClear();
+    await handleIncoming({ kind: 'new_chat', prefill: '/deepresearch ' });
+    expect(gotoMock).toHaveBeenCalledWith('chat');
+    expect(newSessionMock).toHaveBeenCalled();
+  });
 });

@@ -299,6 +299,30 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 )}
               </div>
               <div className="row provider-row-actions">
+                {cards.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="icon-button setup-move-btn"
+                      disabled={i === 0}
+                      onClick={() => void reorder(moved(cards, i, -1))}
+                      title={`Move ${c.name} up`}
+                      aria-label={`Move ${c.name} up`}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button setup-move-btn"
+                      disabled={i === cards.length - 1}
+                      onClick={() => void reorder(moved(cards, i, 1))}
+                      title={`Move ${c.name} down`}
+                      aria-label={`Move ${c.name} down`}
+                    >
+                      ↓
+                    </button>
+                  </>
+                )}
                 <button
                   className="icon-button"
                   onClick={() => setEditing({ ...c.setup })}

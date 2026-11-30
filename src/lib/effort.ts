@@ -4,9 +4,7 @@ import type { EffortOption, EffortSummary, ThinkingEffort } from './types';
     change, so a `current_value` that is no longer offered falls back to the
     first option for display (the store keeps the backend's value untouched). */
 export function selectedEffort(effort: ThinkingEffort): EffortOption | null {
-  return (
-    effort.options.find((o) => o.value === effort.current_value) ?? effort.options[0] ?? null
-  );
+  return effort.options.find((o) => o.value === effort.current_value) ?? effort.options[0] ?? null;
 }
 
 /** The accessible label for one option, e.g. "Reasoning: High (3 of 5)" or

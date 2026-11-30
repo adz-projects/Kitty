@@ -22,8 +22,8 @@ type StepId = 'apikey' | 'configure' | 'embedding' | 'summarizer' | 'support' | 
  * hotkey, neither of which Android has. */
 export function androidSteps(): { id: StepId; label: string }[] {
   return [
-    { id: 'support', label: 'Kitty’s models' },
     { id: 'apikey', label: 'Connect a provider' },
+    { id: 'support', label: 'Kitty’s models' },
     { id: 'done', label: 'Done' },
   ];
 }
@@ -192,8 +192,20 @@ export function WizardView() {
         </div>
       )}
 
-      {current === 'support' && <SupportModelsStep onNext={nextAndMark} onSkip={nextAndMark} />}
-      {current === 'apikey' && <ApiKeyStep onBack={back} onNext={nextAndMark} repair={repair} />}
+      {current === 'support' && (
+        <SupportModelsStep
+          onBack={stepIndex > 0 ? back : undefined}
+          onNext={nextAndMark}
+          onSkip={nextAndMark}
+        />
+      )}
+      {current === 'apikey' && (
+        <ApiKeyStep
+          onBack={isAndroid() && stepIndex === 0 ? undefined : back}
+          onNext={nextAndMark}
+          repair={repair}
+        />
+      )}
       {current === 'configure' && (
         <ConfigureStep cfg={cfg} saveCfg={saveCfg} onBack={back} onNext={nextAndMark} />
       )}

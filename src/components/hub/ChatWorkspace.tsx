@@ -13,7 +13,6 @@ import { StartupSpinner } from '@/components/shared/StartupSpinner';
 import { ChatView } from '@/components/chat/ChatView';
 import { SessionList } from '@/components/sessions/SessionList';
 import { ArtifactsPane } from '@/components/artifacts/ArtifactsPane';
-import { ChatHeaderControls } from '@/components/chat/ChatHeaderControls';
 import { HubBanners } from './HubBanners';
 import { NewChatIcon } from '@/components/icons/NewChatIcon';
 import { SettingsGearIcon } from '@/components/icons/SettingsGearIcon';
@@ -52,6 +51,7 @@ export function ChatWorkspace({
   const unseen = useArtifactsStore((s) => s.unseen);
   const cwd = useChatStore((s) => s.cwd);
   const sessionId = useChatStore((s) => s.sessionId);
+  const title = useChatStore((s) => s.title);
   const artifactCount = useArtifactsStore((s) => listingFor(s, cwd)?.length ?? 0);
   const exportSession = useChatStore((s) => s.exportSession);
   const newSession = useChatStore((s) => s.newSession);
@@ -155,11 +155,27 @@ export function ChatWorkspace({
           Desktop has its own toggle at the end of the row instead. */}
       {android && (
         <button
-          className={unseen ? 'artifacts-unseen' : undefined}
+          className={`main-header-artifacts${unseen ? ' artifacts-unseen' : ''}`}
           onClick={() => setArtifactsOpen(true)}
-          aria-label={unseen ? 'Artifacts — something new' : 'Artifacts'}
+          aria-label={
+            unseen
+              ? 'Artifacts — something new'
+              : artifactCount > 0
+                ? `Artifacts (${artifactCount})`
+                : 'Artifacts'
+          }
         >
-          Artifacts
+          <ArtifactsPanelIcon size={14} />
+          <span>Artifacts</span>
+          {artifactCount > 0 && (
+            <>
+              <span className="titlebar-artifacts-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="titlebar-count">{artifactCount}</span>
+            </>
+          )}
+          {unseen && <span className="titlebar-unseen-dot" aria-hidden="true" />}
         </button>
       )}
       {/* Routes within this hub rather than opening a window: with
@@ -232,7 +248,9 @@ export function ChatWorkspace({
             <button className="menu-button" onClick={() => openDrawer(true)} aria-label="Open menu">
               <MenuIcon />
             </button>
-            <ChatHeaderControls />
+            <span className="main-header-title" title={title ?? 'Kitty'}>
+              {title || 'Kitty'}
+            </span>
             {actions}
           </header>
         ) : (

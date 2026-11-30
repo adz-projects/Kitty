@@ -41,8 +41,8 @@ describe('desktopSteps', () => {
     one real answer. The flow is instead the two things a phone actually
     needs, in order. */
 describe('androidSteps', () => {
-  it('is support models, then a provider, then done', () => {
-    expect(androidSteps().map((s) => s.id)).toEqual(['support', 'apikey', 'done']);
+  it('connects a provider first, then optional support models, then done', () => {
+    expect(androidSteps().map((s) => s.id)).toEqual(['apikey', 'support', 'done']);
   });
 
   it('never offers the retired local-vs-API-key fork', () => {
@@ -58,10 +58,11 @@ describe('androidSteps', () => {
   });
 
   /// The embedding model is not its own step here — it ships alongside the
-  /// summarizer in `support`, which is the whole point of that screen.
+  /// helper download card in `support`, after connecting a provider.
   it('folds the embedding model into the support step', () => {
     expect(androidSteps().some((s) => s.id === 'embedding')).toBe(false);
-    expect(androidSteps()[0].id).toBe('support');
+    expect(androidSteps()[0].id).toBe('apikey');
+    expect(androidSteps()[1].id).toBe('support');
   });
 });
 

@@ -67,8 +67,8 @@ describe('/tidy', () => {
     expect(chatsDeleted(all, [])).toBe(0);
   });
 
-  it('is offered on desktop only', () => {
+  it('is offered on desktop and Android', () => {
     expect(matchSlashCommands('/ti').map((c) => c.name)).toEqual(['tidy']);
-    expect(matchSlashCommands('/ti', true)).toEqual([]);
+    expect(matchSlashCommands('/ti', true).map((c) => c.name)).toEqual(['tidy']);
   });
 });

@@ -24,11 +24,13 @@
 //!    `agent::compaction::run_compaction` treats that as "skip this round,"
 //!    never a failed turn.
 //!
-//! Two call shapes, because the two callers see different context:
-//! - [`SummarizerChain::structured_chat_for_session`] — chat compaction and
-//!   adaptive-pathway's learn passes (turn-end through [`SessionSummarizer`],
-//!   the idle sweep through [`SessionSummarizerFactory`]). Has a session, so
-//!   the fallback leg uses that session's own pinned provider.
+//! Call shapes, because the callers see different context and choices:
+//! - [`SummarizerChain::structured_chat_summarize`] — chat compaction and
+//!   titles, on the app's [`SummarizerModel`]. Has a session, so the fallback
+//!   leg uses that session's own pinned provider.
+//! - [`SummarizerChain::structured_chat_learning`] — adaptive-pathway's learn
+//!   passes (turn-end through [`SessionSummarizer`], the idle sweep through
+//!   [`SessionSummarizerFactory`]), on the app's [`LearningModel`].
 //! - [`SummarizerChain::structured_chat_for_app`] — memorabilia extraction,
 //!   which has an app but no session. The fallback leg uses that app's own
 //!   default provider.
@@ -43,6 +45,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::agent::learning_model::LearningModel;
+use crate::agent::summarizer_model::SummarizerModel;
 
 use adaptive_pathway::traits::StructuredChat;
 
@@ -305,6 +308,61 @@ impl SummarizerChain {
         let provider_id = provider_id
             .ok_or_else(|| "no provider available for the summarizer fallback".to_string())?;
         self.via_router_opts(provider_id, model, messages, schema, preemptible).await
+    }
+
+    /// Chat compaction's and titles' entry point: runs on the app's chosen
+    /// [`SummarizerModel`]. `provider_id`/`model` are the chat's own.
+    ///
+    /// - `Local`: the local model, then the chat's provider (as before).
+    /// - `Chat`: the chat's provider, then the local model if that fails.
+    /// - `Provider`: the chosen provider, then `Local`'s order.
+    pub async fn structured_chat_summarize(
+        &self,
+        choice: &SummarizerModel,
+        provider_id: Option<&str>,
+        model: Option<String>,
+        messages: Vec<Value>,
+        schema: &Value,
+        preemptible: bool,
+    ) -> Result<Value, String> {
+        match choice {
+            SummarizerModel::Local => {
+                self.local_then_provider(provider_id, model, messages, schema, preemptible)
+                    .await
+            }
+            SummarizerModel::Chat => {
+                if let Some(pid) = provider_id {
+                    match self
+                        .via_router_opts(pid, model.clone(), messages.clone(), schema, preemptible)
+                        .await
+                    {
+                        Ok(v) => return Ok(v),
+                        Err(e) => tracing::warn!(
+                            "summarizing on the chat's provider failed ({e}); trying the local model"
+                        ),
+                    }
+                }
+                self.try_local(&messages, schema)
+                    .await
+                    .ok_or_else(|| "the chat's provider failed and no local model answered".into())
+            }
+            SummarizerModel::Provider { provider_id: chosen, model: chosen_model } => {
+                match self
+                    .via_router_opts(chosen, chosen_model.clone(), messages.clone(), schema, preemptible)
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        tracing::warn!(
+                            "summarizing on the chosen model '{chosen}' failed ({e}); \
+                             falling back to the local model / chat provider"
+                        );
+                        self.local_then_provider(provider_id, model, messages, schema, preemptible)
+                            .await
+                    }
+                }
+            }
+        }
     }
 
     /// Memory learning's entry point: runs on the app's chosen

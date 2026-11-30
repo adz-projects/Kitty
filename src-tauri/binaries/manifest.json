@@ -1,6 +1,6 @@
 {
-  "bigtiny": "e506b2c5c19b14a097891fe3fb71065cea355d0fc13031cde63ef0b9fe82ab55",
-  "kitty-tools": "42c1cb274bc9ba4a6eb75583a31fc3a63db47417f71e46083f88e9bc214e24ae",
-  "kitty-wasm": "7756b45ca3b1b6ff4164ee3bd755af71f9e4acb3c96a7eb7cc80bae067e31ee1",
-  "kitty-web": "b468a325beca832a777e1a6e4741004a11f3798d6cc36e895db8b865c40e5286"
+  "bigtiny": "56da1f4276bec274ad8c8d57845f7f5ea436f35f407bcd79c5c6a2db3cccec8e",
+  "kitty-tools": "5525ad81bc5c322cb2ed6cf91f623baeb41a652ba5dd2bda23b9f02aec1189b8",
+  "kitty-wasm": "e17f88bb7b4e144fc81124a23fa94d2e3e56c719cdb42486baf8e4a8b538e8a0",
+  "kitty-web": "c35048bc28f7c24388f5a177effd20327cb013223adbde8a65140341a7044853"
 }

@@ -128,7 +128,10 @@ export function ProviderBadge() {
                     wraps to a hanging indent under the name instead of under
                     the icon (see `.provider-option` in base.css). */}
                 <TrustIcon tier={p.network_tier} isTrusted={p.is_trusted} />
-                <span className="provider-option-name">{p.name}</span>
+                <span className="provider-option-info">
+                  <span className="provider-option-name">{p.name}</span>
+                  <span className="provider-option-meta muted">{setupTitle(p)}</span>
+                </span>
               </button>
             ))}
           {providers.length === 0 && <span className="muted">No models yet</span>}

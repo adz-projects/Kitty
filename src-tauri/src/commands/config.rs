@@ -196,3 +196,106 @@ pub fn open_themes_folder(app: AppHandle) -> Result<(), String> {
         .open_path(dir.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
 }
+
+/// Pick a `.css` file via the native file picker and install it into the
+/// user themes folder (`config::themes_dir()`). Returns the installed filename,
+/// or `None` if the user cancelled.
+#[tauri::command]
+pub async fn import_user_theme(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
+    let mut dialog = app.dialog().file();
+    #[cfg(not(target_os = "android"))]
+    {
+        dialog = dialog.add_filter("CSS theme", &["css"]);
+    }
+    dialog.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx
+        .await
+        .map_err(|_| "theme picker closed unexpectedly".to_string())?
+    else {
+        return Ok(None);
+    };
+
+    let themes_dir = config::themes_dir().map_err(|e| e.to_string())?;
+    let chosen_str = picked.to_string();
+
+    let (staged_path, raw_name) = tokio::task::spawn_blocking(
+        move || -> Result<(std::path::PathBuf, String), String> {
+            #[cfg(target_os = "android")]
+            if crate::android::documents::is_content_uri(&chosen_str) {
+                let stage_dir = config::themes_dir()
+                    .map_err(|e| e.to_string())?
+                    .join(".importing");
+                let copied = crate::android::attachments::copy_into(
+                    &chosen_str,
+                    &stage_dir.to_string_lossy(),
+                )?;
+                return Ok((std::path::PathBuf::from(copied.path), copied.name));
+            }
+            let src = std::path::PathBuf::from(&chosen_str);
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "custom-theme.css".to_string());
+            Ok((src, name))
+        },
+    )
+    .await
+    .map_err(|e| format!("theme import task panicked: {e}"))??;
+
+    let clean_name = normalize_theme_filename(&raw_name);
+    if !raw_name.to_ascii_lowercase().ends_with(".css") {
+        #[cfg(target_os = "android")]
+        if crate::android::documents::is_content_uri(&picked.to_string()) {
+            let _ = std::fs::remove_file(&staged_path);
+        }
+        return Err("Please select a .css theme file.".to_string());
+    }
+
+    let dest = themes_dir.join(&clean_name);
+    let staged_is_temp = staged_path.parent().is_some_and(|p| p.ends_with(".importing"));
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let css = std::fs::read_to_string(&staged_path)
+            .map_err(|e| format!("could not read the chosen CSS file: {e}"))?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, css).map_err(|e| format!("could not save theme: {e}"))?;
+        if staged_is_temp {
+            let _ = std::fs::remove_file(&staged_path);
+            if let Some(parent) = staged_path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("theme write task panicked: {e}"))??;
+
+    let _ = app.emit("theme://changed", ());
+    Ok(Some(clean_name))
+}
+
+fn normalize_theme_filename(raw: &str) -> String {
+    let base: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = base.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "custom-theme.css".to_string()
+    } else if trimmed.to_ascii_lowercase().ends_with(".css") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.css")
+    }
+}

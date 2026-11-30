@@ -122,7 +122,10 @@ state.rs        AppState (managed Tauri state): config, the engine handle,
 
 **Local inference is LiteRT, linked into the engine** (`BigTinyV2/daemon/src/litert/`):
 embeddings for memory on both platforms, and on Windows only the local
-summarizer. There is no local chat, and no Ollama module: `provider_type:
+summarizer (LFM3, `litert/summarizer.rs` over `litert/lm_generator.rs`, on the
+same LiteRT-LM runtime as the embedder). Which model an app summarizes with is
+its own choice (`agent/summarizer_model.rs`, `/api/apps/me/summarizer-model`;
+Kitty's `config/providers/summarizer.rs` and Settings → Helper Models). There is no local chat, and no Ollama module: `provider_type:
 "ollama"` survives only as a *remote* endpoint dialect.
 
 **Hosting.** Desktop attaches to a shared `bigtiny2-daemon.exe`

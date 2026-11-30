@@ -40,21 +40,41 @@ const NO_ENTRIES: FileEntry[] = [];
     same rule every Android bottom sheet follows. */
 export function ArtifactsPane({ onClose }: { onClose: () => void }) {
   const cwd = useChatStore((s) => s.cwd);
-  const entries = useArtifactsStore((s) => listingFor(s, cwd)) ?? NO_ENTRIES;
-  const refresh = useArtifactsStore((s) => s.refresh);
-  // The hub keeps the whole chat workspace mounted (hidden) while the user is
-  // on the Settings/Wizard route — the poll must not keep scanning disk for a
-  // pane nobody can see. (`document.hidden` alone only covers minimization.)
   const view = useRouteStore((s) => s.view);
   const android = isAndroid();
+  const [subpathStack, setSubpathStack] = useState<{ name: string; path: string }[]>([]);
+  const [subEntries, setSubEntries] = useState<FileEntry[]>([]);
+  const currentSub = subpathStack[subpathStack.length - 1] ?? null;
+
+  const entries = useArtifactsStore((s) => listingFor(s, cwd)) ?? NO_ENTRIES;
+  const displayedEntries = currentSub ? subEntries : entries;
+  const refresh = useArtifactsStore((s) => s.refresh);
+
+  useEffect(() => {
+    setSubpathStack([]);
+    setSubEntries([]);
+  }, [cwd]);
+
+  const loadSubdir = useCallback(async (dirPath: string) => {
+    try {
+      setSubEntries(await ipc.listDirectory(dirPath));
+    } catch {
+      setSubEntries([]);
+    }
+  }, []);
 
   useEffect(() => {
     if (!cwd || view !== 'chat') return;
-    void refresh(cwd);
+    if (currentSub) {
+      void loadSubdir(currentSub.path);
+    } else {
+      void refresh(cwd);
+    }
     let lastScan = Date.now();
     const scan = () => {
       lastScan = Date.now();
-      void refresh(cwd);
+      if (currentSub) void loadSubdir(currentSub.path);
+      else void refresh(cwd);
     };
     const id = setInterval(() => {
       // Skip the round-trip while the window is minimized/backgrounded —
@@ -69,10 +89,11 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
       clearInterval(id);
       window.removeEventListener('focus', scan);
     };
-  }, [cwd, view, refresh]);
+  }, [cwd, view, refresh, currentSub, loadSubdir]);
 
   const sheet = android;
   const sheetRef = useRef<HTMLElement>(null);
+  const scrimRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [closing, setClosing] = useState(false);
   const onCloseRef = useRef(onClose);
@@ -117,6 +138,10 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
     el.classList.add('closing');
     el.style.transition = '';
     el.style.transform = '';
+    if (scrimRef.current) {
+      scrimRef.current.style.transition = '';
+      scrimRef.current.style.opacity = '';
+    }
     setClosing(true);
   }, []);
   useEffect(() => {
@@ -154,8 +179,14 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
     onMove: (delta) => {
       const el = sheetRef.current;
       if (!el) return;
+      const clamped = Math.max(0, delta);
       el.style.transition = 'none';
-      el.style.transform = `translateY(${Math.max(0, delta)}px)`;
+      el.style.transform = `translateY(${clamped}px)`;
+      if (scrimRef.current) {
+        const range = Math.max(1, el.offsetHeight * 0.75);
+        scrimRef.current.style.transition = 'none';
+        scrimRef.current.style.opacity = String(Math.max(0, 1 - clamped / range));
+      }
     },
     onEnd: (delta, velocity) => {
       const el = sheetRef.current;
@@ -166,6 +197,10 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
       } else {
         el.style.transition = '';
         el.style.transform = '';
+        if (scrimRef.current) {
+          scrimRef.current.style.transition = '';
+          scrimRef.current.style.opacity = '';
+        }
       }
     },
   });
@@ -181,14 +216,21 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
   };
 
   const lists =
-    entries.length === 0 ? (
-      <p className="muted" style={{ fontSize: 14, padding: '4px 8px' }}>
-        Files you ask Kitty to make will appear here.
+    displayedEntries.length === 0 ? (
+      <p className="muted" style={{ fontSize: 'var(--fs-sm)', padding: '4px 8px' }}>
+        {currentSub ? 'This folder is empty.' : 'Files you ask Kitty to make will appear here.'}
       </p>
     ) : (
       <div className="artifacts-list">
-        {entries.map((e) => (
-          <ArtifactCard key={e.path} entry={e} android={android} />
+        {displayedEntries.map((e) => (
+          <ArtifactCard
+            key={e.path}
+            entry={e}
+            android={android}
+            onEnterDir={(dir) =>
+              setSubpathStack((prev) => [...prev, { name: dir.name, path: dir.path }])
+            }
+          />
         ))}
       </div>
     );
@@ -196,7 +238,11 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
   return (
     <>
       {sheet && (
-        <div className={`sheet-scrim${closing ? ' closing' : ''}`} onClick={requestClose} />
+        <div
+          ref={scrimRef}
+          className={`sheet-scrim${closing ? ' closing' : ''}`}
+          onClick={requestClose}
+        />
       )}
       <aside
         ref={sheetRef}
@@ -204,12 +250,25 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
       >
         {sheet && <div className="sheet-handle" aria-hidden="true" />}
         <div className="artifacts-head">
-          <span className="artifacts-title">
-            Artifacts <span className="artifacts-count">{entries.length}</span>
-          </span>
+          {currentSub ? (
+            <span className="artifacts-title artifacts-breadcrumb">
+              <button
+                type="button"
+                className="link"
+                onClick={() => setSubpathStack((prev) => prev.slice(0, -1))}
+              >
+                ‹ Back
+              </button>
+              <span title={currentSub.path}>{currentSub.name}</span>
+            </span>
+          ) : (
+            <span className="artifacts-title">
+              Artifacts <span className="artifacts-count">{entries.length}</span>
+            </span>
+          )}
           {/* Android has no folder to open: the chat folder lives in the app's
               private data directory, which neither Explorer's equivalent nor
-              any other app can see into. Files leave via "Download" instead. */}
+              any other app can see into. Files leave via Open/Share/Download instead. */}
           {cwd && !android && (
             <button
               className="link"
@@ -238,7 +297,15 @@ export function ArtifactsPane({ onClose }: { onClose: () => void }) {
   );
 }
 
-function ArtifactCard({ entry, android }: { entry: FileEntry; android: boolean }) {
+function ArtifactCard({
+  entry,
+  android,
+  onEnterDir,
+}: {
+  entry: FileEntry;
+  android: boolean;
+  onEnterDir: (entry: FileEntry) => void;
+}) {
   const [error, setError] = useState<string | null>(null);
   // Every action reports failure (#59): a file moved or deleted since, a
   // clipboard that refused.
@@ -281,20 +348,33 @@ function ArtifactCard({ entry, android }: { entry: FileEntry; android: boolean }
       )}
       <div className="artifact-actions">
         {android ? (
-          // "Open"/"Show in Folder"/"Copy path" are all meaningless against an
-          // app-private path. Saving a copy out through the system file picker
-          // is the only way a file the model wrote reaches the user's device.
-          !entry.is_dir && (
-            <button
-              onClick={() =>
-                void ipc
-                  .downloadFile(entry.path)
-                  .then(() => setError(null))
-                  .catch((e) => setError(String(e)))
-              }
-            >
-              Download
-            </button>
+          entry.is_dir ? (
+            <>
+              <button type="button" onClick={() => onEnterDir(entry)}>
+                Open folder
+              </button>
+              <button
+                type="button"
+                onClick={() => void act(ipc.downloadDirectoryZip(entry.path), 'download ZIP')}
+              >
+                Download ZIP
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={() => void act(ipc.openPath(entry.path), 'open it')}>
+                Open
+              </button>
+              <button type="button" onClick={() => void act(ipc.shareFile(entry.path), 'share it')}>
+                Share
+              </button>
+              <button
+                type="button"
+                onClick={() => void act(ipc.downloadFile(entry.path), 'download it')}
+              >
+                Download
+              </button>
+            </>
           )
         ) : (
           <>
@@ -311,7 +391,7 @@ function ArtifactCard({ entry, android }: { entry: FileEntry; android: boolean }
         )}
       </div>
       {error && (
-        <p className="muted" style={{ fontSize: 14 }} role="alert">
+        <p className="muted" style={{ fontSize: 'var(--fs-sm)' }} role="alert">
           {error}
         </p>
       )}

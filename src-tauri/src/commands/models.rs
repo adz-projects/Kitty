@@ -131,12 +131,23 @@ pub fn download_model(
         );
         id
     };
-    let spec = DownloadSpec {
-        repo,
-        file,
-        rev: rev.unwrap_or_else(|| "main".into()),
-        sha256: None,
-        expected_size: None,
+    // A pinned model downloads its pinned revision and is checked against
+    // its hash, whatever the caller asked for.
+    let spec = match crate::models::pinned(&repo, &file) {
+        Some(pin) => DownloadSpec {
+            repo,
+            file,
+            rev: pin.rev.to_string(),
+            sha256: Some(pin.sha256.to_string()),
+            expected_size: Some(pin.size),
+        },
+        None => DownloadSpec {
+            repo,
+            file,
+            rev: rev.unwrap_or_else(|| "main".into()),
+            sha256: None,
+            expected_size: None,
+        },
     };
     let id_for_task = id.clone();
     tauri::async_runtime::spawn(async move {
@@ -316,7 +327,7 @@ fn summarizer_model_arrived(app: &AppHandle, file: &str) {
         let state = app.state::<AppState>();
         let cfg = state.config.lock().unwrap();
         cfg.summarizer.enabled
-            && crate::models::resolve(&cfg.summarizer.model)
+            && crate::models::summarizer_model_ready(&cfg.summarizer.model)
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .is_some_and(|n| n.eq_ignore_ascii_case(file))
     };
@@ -588,14 +599,21 @@ fn refresh_embedding_status(app: &AppHandle) {
 }
 
 /// Which summarizer compaction uses, for Settings: the local model when that
-/// was chosen and is on disk, otherwise the chat's own provider.
+/// was chosen and is on disk, otherwise the chat's own provider (or the
+/// chosen provider model).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SummarizerStatus {
-    /// `local` or `provider`: what the user chose.
+    /// `local`, `chat` or `provider`: what the user chose.
     pub source: &'static str,
+    /// The configured local model.
     pub model: String,
+    /// Whether a local model is on disk (LFM3, or Gemma 4 E2B meanwhile).
     pub model_installed: bool,
-    /// What compaction actually uses: `local` only when chosen and present.
+    /// The local model file actually in use, when there is one.
+    pub local_file: Option<String>,
+    /// Gemma 4 E2B is on disk although LFM3 is in use: it can be removed.
+    pub legacy_removable: bool,
+    /// What compaction uses first: `local` only when chosen and present.
     pub effective: &'static str,
 }
 
@@ -603,21 +621,65 @@ pub struct SummarizerStatus {
 pub fn get_summarizer_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<SummarizerStatus, String> {
+    use crate::config::providers::SummarizerModelSetting;
     let cfg = state.config.lock().unwrap();
-    let installed = crate::models::resolve(&cfg.summarizer.model).is_some();
-    let source = if cfg.summarizer.enabled {
-        "local"
-    } else {
-        "provider"
+    let ready = crate::models::summarizer_model_ready(&cfg.summarizer.model);
+    let local_file = ready
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let source = match cfg.summarizer_model {
+        SummarizerModelSetting::Local => "local",
+        SummarizerModelSetting::Chat => "chat",
+        SummarizerModelSetting::Provider { .. } => "provider",
     };
+    let using_legacy = local_file
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case(crate::models::LEGACY_SUMMARIZER_FILE));
+    let legacy_removable = !using_legacy
+        && local_file.is_some()
+        && crate::models::resolve(crate::models::LEGACY_SUMMARIZER_FILE).is_some();
     Ok(SummarizerStatus {
         source,
         model: cfg.summarizer.model.clone(),
-        model_installed: installed,
-        effective: if cfg.summarizer.enabled && installed {
+        model_installed: ready.is_some(),
+        legacy_removable,
+        effective: if source == "local" && ready.is_some() {
             "local"
         } else {
-            "provider"
+            source
         },
+        local_file,
     })
+}
+
+/// The summarizer model (`config::providers::summarizer`): which model chat
+/// compaction and titles run on.
+#[tauri::command]
+pub fn get_summarizer_model(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::config::providers::SummarizerModelSetting, String> {
+    Ok(state.config.lock().unwrap().summarizer_model.clone())
+}
+
+/// Save the summarizer model, sync its card (a provider choice is a row of
+/// its own), then relay the choice to the engine.
+#[tauri::command]
+pub async fn set_summarizer_model(
+    app: AppHandle,
+    choice: crate::config::providers::SummarizerModelSetting,
+) -> Result<crate::config::providers::SummarizerModelSetting, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut cfg = state.config.lock().unwrap();
+        crate::config::providers::summarizer::validate(&cfg, &choice)?;
+        cfg.summarizer_model = choice.clone();
+        crate::config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = crate::bigtiny::providers::sync_all_providers(&app).await {
+        tracing::warn!("summarizer model saved, but the engine did not take its card yet: {e}");
+        return Err("Saved. The engine will pick it up once it is running again.".into());
+    }
+    crate::lifecycle::overnight::apply_summarizer_model(&app).await;
+    Ok(choice)
 }

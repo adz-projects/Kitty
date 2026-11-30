@@ -32,12 +32,24 @@ pub fn log_text() -> String {
     render(&log_capture::entries())
 }
 
-/// Write the error log to `path` (chosen in a save dialog).
+/// Write the error log to `path` (chosen in a save dialog, or a `content://`
+/// document URI on Android).
 #[tauri::command]
 pub async fn save_log_file(path: String) -> Result<(), String> {
     let text = render(&log_capture::entries());
-    tokio::task::spawn_blocking(move || std::fs::write(&path, text))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Could not save the log: {e}"))
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "android")]
+        if crate::android::documents::is_content_uri(&path) {
+            return crate::android::documents::write_bytes(
+                &path,
+                None,
+                Some("text/plain"),
+                text.as_bytes(),
+            )
+            .map(|_| ());
+        }
+        std::fs::write(&path, text).map_err(|e| format!("Could not save the log: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

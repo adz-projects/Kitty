@@ -50,7 +50,7 @@ impl Seat {
 }
 
 /// The panel's hosts, and whether this chat may delegate at all: specialists
-/// are a desktop feature, switched on globally and not off for this chat.
+/// are switched on globally and not off for this chat.
 pub(crate) async fn panel_seats(app: &AppHandle, session_id: &str) -> (Vec<Seat>, bool) {
     let (seats, enabled) = {
         let state = app.state::<AppState>();
@@ -80,8 +80,7 @@ pub(crate) async fn panel_seats(app: &AppHandle, session_id: &str) -> (Vec<Seat>
             .collect();
         (seats, cfg.specialists.enabled)
     };
-    let can_delegate = cfg!(desktop)
-        && enabled
+    let can_delegate = enabled
         && !crate::bigtiny::sessions::specialists_disabled(app, session_id).await;
     (seats, can_delegate)
 }

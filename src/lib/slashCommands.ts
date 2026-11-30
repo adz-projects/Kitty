@@ -47,7 +47,6 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     args: '[what to keep or clear]',
     description: 'Suggest old chats to delete. You approve the list first.',
     takesText: true,
-    desktopOnly: true,
   },
   {
     name: 'compact',

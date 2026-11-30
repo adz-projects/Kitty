@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut
+    android:shortcutId="new_chat"
+    android:enabled="true"
+    android:icon="@mipmap/ic_launcher"
+    android:shortcutShortLabel="@string/shortcut_new_chat_short"
+    android:shortcutLongLabel="@string/shortcut_new_chat_long">
+    <intent
+      android:action="com.kitty.app.ACTION_NEW_CHAT"
+      android:targetPackage="com.kitty.app"
+      android:targetClass="com.kitty.app.MainActivity" />
+  </shortcut>
+  <shortcut
+    android:shortcutId="deep_research"
+    android:enabled="true"
+    android:icon="@mipmap/ic_launcher"
+    android:shortcutShortLabel="@string/shortcut_deep_research_short"
+    android:shortcutLongLabel="@string/shortcut_deep_research_long">
+    <intent
+      android:action="com.kitty.app.ACTION_DEEP_RESEARCH"
+      android:targetPackage="com.kitty.app"
+      android:targetClass="com.kitty.app.MainActivity" />
+  </shortcut>
+</shortcuts>

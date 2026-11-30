@@ -37,6 +37,11 @@ pub enum Incoming {
         #[serde(alias = "sessionId")]
         session_id: String,
     },
+    /// Fast summon from a launcher App Shortcut or Quick Settings tile.
+    NewChat {
+        #[serde(default)]
+        prefill: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -91,6 +96,23 @@ mod tests {
         assert_eq!(
             val,
             serde_json::json!({ "kind": "open_chat", "session_id": "s1" })
+        );
+    }
+
+    #[test]
+    fn new_chat_intent_parses_with_optional_prefill() {
+        let bare: Incoming = serde_json::from_value(serde_json::json!({ "kind": "new_chat" })).unwrap();
+        assert_eq!(bare, Incoming::NewChat { prefill: None });
+        let research: Incoming = serde_json::from_value(serde_json::json!({
+            "kind": "new_chat",
+            "prefill": "/deepresearch "
+        }))
+        .unwrap();
+        assert_eq!(
+            research,
+            Incoming::NewChat {
+                prefill: Some("/deepresearch ".into())
+            }
         );
     }
 }

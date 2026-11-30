@@ -93,6 +93,42 @@ async fn apply_learning(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Bring the engine's summarizer-model choice (compaction and titles) in line
+/// with Settings (both platforms). Best-effort: an engine from before the
+/// choice existed answers 404, and keeps summarizing as it always has.
+pub async fn apply_summarizer_model(app: &AppHandle) {
+    if let Err(e) = apply_summarizer(app).await {
+        tracing::warn!("could not apply the summarizer model: {e}");
+    }
+}
+
+async fn apply_summarizer(app: &AppHandle) -> Result<(), String> {
+    let client = crate::bigtiny::client::ensure_client(app)?;
+    let want = {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock().unwrap();
+        cfg.summarizer_model_desired()
+    };
+    let have = client
+        .get_json("/api/apps/me/summarizer-model")
+        .await?
+        .get("summarizer_model")
+        .cloned()
+        .unwrap_or(Value::Null);
+    // No row is `local`.
+    let have = if have.is_null() {
+        json!({"kind": "local"})
+    } else {
+        have
+    };
+    if have != want {
+        client
+            .put_json("/api/apps/me/summarizer-model", &want)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Make the wake-up task match Settings (desktop). Runs `schtasks`, so off the
 /// async threads.
 pub async fn sync_wake_task(app: &AppHandle) -> Result<(), String> {

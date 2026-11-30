@@ -4,13 +4,55 @@
 //! the provider-router fallback in [`super::summarizer_chain`] need it, and only
 //! the former is feature-gated. It lives here, shared, so the two never drift.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
+
+/// Escape raw control characters (a newline, a tab, …) that sit inside
+/// string literals, which strict JSON forbids. A grammar-constrained local
+/// decoder lets them through (LiteRT-LM 0.19's llguidance JSON grammar was
+/// seen to), and serde rejects the whole reply for one of them. Text outside
+/// strings is left alone, and valid input comes back unchanged and unallocated.
+pub(crate) fn escape_controls_in_strings(raw: &str) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
+    let (mut in_str, mut escaped) = (false, false);
+    for (i, c) in raw.char_indices() {
+        let control = in_str && !escaped && (c as u32) < 0x20;
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        }
+        if control {
+            let buf = out.get_or_insert_with(|| raw[..i].to_string());
+            match c {
+                '\n' => buf.push_str("\\n"),
+                '\r' => buf.push_str("\\r"),
+                '\t' => buf.push_str("\\t"),
+                other => buf.push_str(&format!("\\u{:04x}", other as u32)),
+            }
+        } else if let Some(buf) = out.as_mut() {
+            buf.push(c);
+        }
+    }
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(raw),
+    }
+}
 
 /// Needed even with a grammar-constrained decoder for the *unconstrained*
 /// refill step, where a small model will happily wrap its JSON in prose or a
 /// ```json fence — and unconditionally for any cloud/remote provider, which
 /// has no constrained-decode option at all.
 pub(crate) fn extract_json(raw: &str) -> Option<Value> {
+    let raw = &*escape_controls_in_strings(raw);
     if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
         return Some(v);
     }
@@ -57,6 +99,7 @@ pub(crate) fn extract_json(raw: &str) -> Option<Value> {
 /// alternative was a chunk that could never be folded, because the next pass
 /// built the same chunk and was cut off in the same place.
 pub(crate) fn extract_truncated_json(raw: &str) -> Option<Value> {
+    let raw = &*escape_controls_in_strings(raw);
     let start = raw.find('{')?;
     let text = &raw[start..];
     let bytes = text.as_bytes();
@@ -186,6 +229,23 @@ mod tests {
     fn stops_at_the_matching_brace_not_the_last_one() {
         let raw = r#"{"a": 1} and that's the result {not json}"#;
         assert_eq!(extract_json(raw).unwrap(), json!({"a": 1}));
+    }
+
+    /// A raw newline inside a string (which a constrained local decoder
+    /// emits) is escaped rather than failing the whole reply; one between
+    /// members is ordinary whitespace and stays.
+    #[test]
+    fn raw_control_characters_inside_strings_are_escaped() {
+        let raw = "{\"note\": \"line one\nline\ttwo\",\n\"n\": 2}";
+        let v = extract_json(raw).unwrap();
+        assert_eq!(v["note"], "line one\nline\ttwo");
+        assert_eq!(v["n"], 2);
+        let cut = "{\"a\": \"x\ny\", \"b\": [\"p\nq\", \"r";
+        assert_eq!(extract_truncated_json(cut).unwrap()["b"], json!(["p\nq"]));
+        assert!(matches!(
+            escape_controls_in_strings("{\"a\": 1}\n"),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

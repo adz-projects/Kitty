@@ -76,7 +76,7 @@ export function DebatePanel() {
             <div className="row" key={s.id} style={{ alignItems: 'center' }}>
               <div style={{ flex: 1 }} title={info ? modelTitle(info) : s.model}>
                 <div>{s.name}</div>
-                <div className="muted" style={{ fontSize: 13 }}>
+                <div className="muted" style={{ fontSize: 'var(--fs-xs-plus)' }}>
                   {info ? `${info.provider_name} · ${modelLabel(info)}` : s.model}
                   {info?.intelligence != null && ` · intelligence ${Math.round(info.intelligence)}`}
                   {!info && ' · no longer offered'}

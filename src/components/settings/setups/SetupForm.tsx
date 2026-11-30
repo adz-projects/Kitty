@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { Modal } from '@/components/shared/Modal';
 import { ipc } from '@/lib/ipc';
 import { modelLabel, modelTitle } from '@/lib/models';
-import { isAndroid } from '@/lib/platform';
 import type { ModelInfo, ProviderAccountView, Setup, ThinkingEffort } from '@/lib/types';
 import { ctxLabel, detentsFor, nearestCtxIndex } from '../providers/providerUtils';
 import { checkedModels, modelKey, splitModelKey } from './setupUtils';
@@ -196,24 +195,22 @@ export function SetupForm({
         </small>
       </label>
 
-      {!isAndroid() && (
-        <label className="field">
-          <span>Use for specialists</span>
-          <select
-            value={setup.subagent_role ?? 'allowed'}
-            onChange={(e) =>
-              set({ subagent_role: e.target.value === 'allowed' ? null : e.target.value })
-            }
-          >
-            <option value="allowed">If it is the best available</option>
-            <option value="preferred">Prefer this model</option>
-            <option value="never">Never</option>
-          </select>
-          <small className="muted">
-            Whether specialists may run on it. A cheap, fast model is usually the one to prefer.
-          </small>
-        </label>
-      )}
+      <label className="field">
+        <span>Use for specialists</span>
+        <select
+          value={setup.subagent_role ?? 'allowed'}
+          onChange={(e) =>
+            set({ subagent_role: e.target.value === 'allowed' ? null : e.target.value })
+          }
+        >
+          <option value="allowed">If it is the best available</option>
+          <option value="preferred">Prefer this model</option>
+          <option value="never">Never</option>
+        </select>
+        <small className="muted">
+          Whether specialists may run on it. A cheap, fast model is usually the one to prefer.
+        </small>
+      </label>
 
       <div className="row">
         <button className="primary" onClick={onSave} disabled={!canSave}>

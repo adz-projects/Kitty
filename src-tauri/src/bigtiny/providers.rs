@@ -77,6 +77,7 @@ async fn sync_providers(app: &AppHandle, only: Option<&str>) -> Result<(), Strin
             .into_iter()
             .chain(cfg.seat_cards())
             .chain(cfg.learning_card())
+            .chain(cfg.summarizer_card())
             .filter(|p| p.is_usable())
             .filter(|p| only.map_or(true, |id| p.id == id))
             .collect::<Vec<_>>();
@@ -221,6 +222,7 @@ pub(crate) fn provider_body(
         api_key,
         fallback_priority: if crate::config::providers::debate::is_seat_id(&profile.id)
             || profile.id == crate::config::providers::LEARNING_CARD_ID
+            || profile.id == crate::config::providers::SUMMARIZER_CARD_ID
         {
             crate::config::providers::debate::SEAT_FALLBACK_PRIORITY
         } else {

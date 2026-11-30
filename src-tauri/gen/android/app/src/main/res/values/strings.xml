@@ -1,4 +1,9 @@
 <resources>
     <string name="app_name">"Kitty"</string>
     <string name="main_activity_title">"Kitty"</string>
+    <string name="tile_new_chat">Ask Kitty</string>
+    <string name="shortcut_new_chat_short">New chat</string>
+    <string name="shortcut_new_chat_long">Start a new chat</string>
+    <string name="shortcut_deep_research_short">Deep research</string>
+    <string name="shortcut_deep_research_long">Start a deep research run</string>
 </resources>

@@ -203,13 +203,34 @@ routes (`GET /api/apps/me/chats/stats`, `GET`/`POST /api/chat/{id}/tidy`,
 (`propose_tidy`, always-ask; `read_chats`, only refs the user allowed), both
 withheld from chats that are not tidying.
 
-Daemon, next minor (unreleased). Additive, API version stays 2: the
-in-process `schedule` server (`propose_schedule`, always-ask), withheld from
-every chat whose metadata has no `schedule_draft` key. The client sets that
-key through the existing `PATCH /api/chat/{id}/config`, creates the task with
-`POST /api/schedules` itself, and records it under `schedule_draft.saved`
-before answering `allow`, which is what the tool reports. An engine without
-the server makes `/schedule` refuse with the "engine is older" message.
+Daemon **2.11.0** (Kitty 1.3.0). Additive, API version stays 2:
+
+- `/schedule`: the in-process `schedule` server (`propose_schedule`,
+  always-ask), withheld from every chat whose metadata has no
+  `schedule_draft` key. The client sets that key through the existing
+  `PATCH /api/chat/{id}/config`, creates the task with `POST /api/schedules`
+  itself, and records it under `schedule_draft.saved` before answering
+  `allow`, which is what the tool reports. An engine without the server makes
+  `/schedule` refuse with the "engine is older" message.
+- `/api/apps/me/summarizer-model` (GET/PUT/DELETE, table
+  `app_summarizer_model`): which model an app's compaction and titles run on,
+  `{kind: local | chat | provider, provider_id?, model?}`; no row is `local`.
+  Read per call, like `/api/apps/me/learning-model`.
+- The local summarizer runs on the LiteRT-LM runtime the engine already
+  loaded for embeddings (`litert/lm_generator.rs`), not `litert-lm-rust`:
+  per-model profiles (LFM3: thinking off, schema-constrained JSON with closed
+  objects), the summarizer built whenever `litert-embed` is on.
+  `BIGTINY_LITERT__SUMMARIZER_MODEL_PATH` may now name LFM3
+  (`LFM3-1.7B_int8_32k_fp16.litertlm`); Gemma 4 E2B still loads.
+- Compaction: control characters inside JSON strings are escaped before
+  parsing, slot values the chunk does not support (invented identifiers,
+  paraphrased artifacts, leaked reasoning) are dropped before the merge, and
+  the slot schema carries `maxLength` / `maxItems` / `maxProperties` limits.
+
+Kitty 1.3.0 always sends `BIGTINY_SUMMARIZER__ENABLED=true`. It used to send
+`false` whenever the local model was off or missing, which the engine reads
+as "do not compact at all": Android, and any desktop without the model, never
+compacted.
 
 ## Ollama — **HISTORICAL, no longer a dependency**
 

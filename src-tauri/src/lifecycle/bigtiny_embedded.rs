@@ -28,6 +28,8 @@
 //! so Kitty keeps the key in the AndroidKeyStore-backed SecretStore instead
 //! and hands it over at start (see [`encryption_key`]).
 
+use tauri::{AppHandle, Manager};
+
 use crate::state::{DaemonHandle, ManagedProcess};
 
 /// Start the daemon on a background task and return once it is listening and
@@ -51,14 +53,19 @@ pub async fn start(
     // credential is the app key that registration returns, below.
     let registration_token = crate::lifecycle::bigtiny_proc::generate_secret();
 
+    // Clear optional overrides that may remain in our own process env from a
+    // previous embedded run before re-applying the fresh snapshot.
+    for key in ["BIGTINY_MEMORY__BM25_THRESHOLD", "BIGTINY_ENCRYPTION_KEY"] {
+        std::env::remove_var(key);
+    }
+
     // Same variables the desktop host passes as child-process env. Here they go
     // on *our own* process, which is also how the in-process MCP servers
     // (`mcp::builtin`) receive their configuration: `connect` takes no env map,
     // so a linked server reads the host process environment.
     //
-    // Safe to set at this point specifically because it happens during startup,
-    // before the daemon task exists and before any MCP server is connected —
-    // `set_var` is not thread-safe against a concurrent reader.
+    // Safe to set at this point because any previous embedded daemon instance
+    // has already been stopped via `stop_current` before `start` runs.
     //
     // The empty encryption key is dropped by `daemon_env` itself: V2 treats a
     // present-but-empty `BIGTINY_ENCRYPTION_KEY` as a malformed key and refuses
@@ -96,6 +103,7 @@ pub async fn start(
     // Port 0 and wait to be told which one we got, rather than picking a free
     // port and racing the listener to bind it.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let options = bigtiny2::RunOptions {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -107,10 +115,7 @@ pub async fn start(
         // See this module's header.
         encryption_key: Some(encryption_key(&data_dir).await?),
         ready_tx: Some(ready_tx),
-        // No shutdown channel: the daemon's lifetime is the app process's.
-        // Android stops us by killing the process, and a graceful teardown we
-        // never get to run is not worth the plumbing to hold.
-        shutdown: None,
+        shutdown: Some(shutdown_rx),
         // The idle-exit timer exists so a *shared* daemon can decide for itself
         // when no frontend needs it any more. In-process there is exactly one
         // frontend and it is us, so the daemon exiting under a live app would
@@ -118,7 +123,7 @@ pub async fn start(
         idle_exit_mins: None,
     };
 
-    tauri::async_runtime::spawn(async move {
+    let task = tauri::async_runtime::spawn(async move {
         if let Err(e) = bigtiny2::run(config, options).await {
             tracing::error!("embedded BigTiny daemon exited with error: {e}");
         }
@@ -167,8 +172,34 @@ pub async fn start(
         // In this process, so ours by construction.
         spawned_by_us: true,
         instance_id: None,
-        daemon_version: None,
+        daemon_version: Some(crate::lifecycle::engine_restart::BUNDLED_ENGINE.to_string()),
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
     })
+}
+
+/// Gracefully stop any running in-process daemon and wait for it to drain and
+/// release SQLite/LiteRT handles before starting a replacement.
+pub async fn stop_current(app: &AppHandle) {
+    let (shutdown_tx, task) = {
+        let state = app.state::<crate::state::AppState>();
+        let mut handle = state.bigtiny.lock().unwrap();
+        handle.port = None;
+        handle.healthy = false;
+        (handle.shutdown_tx.take(), handle.task.take())
+    };
+    crate::lifecycle::app_events::clear_background_guards();
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(task) = task {
+        if tokio::time::timeout(std::time::Duration::from_secs(15), task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("embedded BigTiny daemon did not exit within 15s during restart");
+        }
+    }
 }
 
 /// The SecretStore account holding the daemon's at-rest key.

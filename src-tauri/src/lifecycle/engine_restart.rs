@@ -165,7 +165,6 @@ pub fn current(app: &AppHandle) -> EngineRestartState {
         .clone()
 }
 
-#[cfg(not(target_os = "android"))]
 fn kitty_is_generating(app: &AppHandle) -> bool {
     !app.state::<AppState>()
         .in_flight_sessions
@@ -194,42 +193,33 @@ pub fn schedule(app: &AppHandle) {
 /// which is what drains a queued restart, and the health loop calls it
 /// periodically while another app is in the way.
 pub fn apply_if_pending(app: &AppHandle) {
-    #[cfg(target_os = "android")]
-    {
-        // Nothing to restart; the setting applies at the next launch.
-        let _ = app;
+    let state = current(app);
+    if !state.reload_required {
+        return;
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let state = current(app);
-        if !state.reload_required {
-            return;
-        }
-        if kitty_is_generating(app) {
-            emit(
-                app,
-                EngineRestartState {
-                    restart_pending: true,
-                    ..state
-                },
-            );
-            tracing::info!("engine restart queued behind an in-flight generation");
-            return;
-        }
-        let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = restart_now(&app2, false).await {
-                tracing::warn!("engine restart failed: {e}");
-            }
-        });
+    if kitty_is_generating(app) {
+        emit(
+            app,
+            EngineRestartState {
+                restart_pending: true,
+                ..state
+            },
+        );
+        tracing::info!("engine restart queued behind an in-flight generation");
+        return;
     }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = restart_now(&app2, false).await {
+            tracing::warn!("engine restart failed: {e}");
+        }
+    });
 }
 
 /// Restart the daemon now, or report who is in the way.
 ///
 /// `force` overrides only the "another app is attached" check; a running turn
 /// (Kitty's or anyone's) always blocks.
-#[cfg(not(target_os = "android"))]
 pub async fn restart_now(app: &AppHandle, force: bool) -> Result<RestartOutcome, String> {
     use std::sync::atomic::Ordering;
 
@@ -274,45 +264,57 @@ pub async fn restart_now(app: &AppHandle, force: bool) -> Result<RestartOutcome,
     result
 }
 
-#[cfg(not(target_os = "android"))]
 async fn restart_inner(app: &AppHandle, force: bool) -> Result<RestartOutcome, String> {
-    let (port, instance_id) = {
-        let state = app.state::<AppState>();
-        let handle = state.bigtiny.lock().unwrap();
-        (handle.port, handle.instance_id.clone())
-    };
-
-    if let Ok(client) = crate::bigtiny::client::ensure_client(app) {
-        match ask_to_restart(&client, force).await? {
-            AskOutcome::Accepted => {
-                if let Some(port) = port {
-                    wait_for_exit(port, instance_id.as_deref()).await;
-                }
-            }
-            AskOutcome::Blocked(blocked_by) => {
-                return Ok(RestartOutcome {
-                    restarted: false,
-                    blocked_by,
-                    spawned_by_us: false,
-                })
-            }
-            // Nothing is answering, so there is nothing to stop.
-            AskOutcome::Unreachable => {}
-        }
+    #[cfg(target_os = "android")]
+    {
+        let _ = force;
+        crate::lifecycle::attach_daemon(app).await?;
+        Ok(RestartOutcome {
+            restarted: true,
+            blocked_by: Vec::new(),
+            spawned_by_us: true,
+        })
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        let (port, instance_id) = {
+            let state = app.state::<AppState>();
+            let handle = state.bigtiny.lock().unwrap();
+            (handle.port, handle.instance_id.clone())
+        };
 
-    crate::lifecycle::attach_daemon(app).await?;
-    let spawned_by_us = app
-        .state::<AppState>()
-        .bigtiny
-        .lock()
-        .unwrap()
-        .spawned_by_us;
-    Ok(RestartOutcome {
-        restarted: true,
-        blocked_by: Vec::new(),
-        spawned_by_us,
-    })
+        if let Ok(client) = crate::bigtiny::client::ensure_client(app) {
+            match ask_to_restart(&client, force).await? {
+                AskOutcome::Accepted => {
+                    if let Some(port) = port {
+                        wait_for_exit(port, instance_id.as_deref()).await;
+                    }
+                }
+                AskOutcome::Blocked(blocked_by) => {
+                    return Ok(RestartOutcome {
+                        restarted: false,
+                        blocked_by,
+                        spawned_by_us: false,
+                    })
+                }
+                // Nothing is answering, so there is nothing to stop.
+                AskOutcome::Unreachable => {}
+            }
+        }
+
+        crate::lifecycle::attach_daemon(app).await?;
+        let spawned_by_us = app
+            .state::<AppState>()
+            .bigtiny
+            .lock()
+            .unwrap()
+            .spawned_by_us;
+        Ok(RestartOutcome {
+            restarted: true,
+            blocked_by: Vec::new(),
+            spawned_by_us,
+        })
+    }
 }
 
 #[cfg(not(target_os = "android"))]

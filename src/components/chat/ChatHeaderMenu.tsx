@@ -20,6 +20,8 @@ export function ChatHeaderMenu() {
   const [foldersOpen, setFoldersOpen] = useState(false);
   const { triggerRef, popoverRef, style } = usePopoverPosition(open, () => setOpen(false));
   const sessionId = useChatStore((s) => s.sessionId);
+  const hasMessages = useChatStore((s) => s.messages.length > 0);
+  const exportSession = useChatStore((s) => s.exportSession);
   const android = isAndroid();
 
   return (
@@ -47,6 +49,18 @@ export function ChatHeaderMenu() {
               }}
             >
               Find in chat
+            </button>
+          )}
+          {android && sessionId && hasMessages && (
+            <button
+              className="status-badge"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                void exportSession();
+              }}
+            >
+              Export chat…
             </button>
           )}
           {android && sessionId && (

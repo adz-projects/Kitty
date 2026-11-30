@@ -5,11 +5,10 @@ import { useChatStore } from '@/stores/chatStore';
 import { ToolsIcon } from '@/components/icons/ToolsIcon';
 
 /** Whether the per-chat Specialists switch belongs in the menu at all:
-    only on desktop (Android has no specialists) and only while specialists
-    are enabled in Settings — with them off globally there is nothing for a
-    chat to switch. */
-export function showSpecialistsToggle(android: boolean, enabledInSettings: boolean): boolean {
-  return !android && enabledInSettings;
+    shown while specialists are enabled in Settings — with them off globally
+    there is nothing for a chat to switch. */
+export function showSpecialistsToggle(_android: boolean, enabledInSettings: boolean): boolean {
+  return enabledInSettings;
 }
 
 /** Last known setting per chat. The ⋯ menu unmounts this switch every time
@@ -31,7 +30,6 @@ export function SpecialistsToggle() {
   const [on, setOn] = useState(() => (sessionId ? (known.get(sessionId) ?? true) : true));
 
   useEffect(() => {
-    if (android) return;
     let live = true;
     void ipc
       .getSpecialistsEnabled()
@@ -42,13 +40,13 @@ export function SpecialistsToggle() {
     return () => {
       live = false;
     };
-  }, [android]);
+  }, []);
 
   // The chat's own state: what we last knew for it, confirmed by the engine
   // (a new chat starts on; a resumed one says what it was set to).
   useEffect(() => {
     setOn(sessionId ? (known.get(sessionId) ?? true) : true);
-    if (!sessionId || android) return;
+    if (!sessionId) return;
     let live = true;
     void ipc
       .getSessionSpecialists(sessionId)
@@ -60,7 +58,7 @@ export function SpecialistsToggle() {
     return () => {
       live = false;
     };
-  }, [sessionId, android]);
+  }, [sessionId]);
 
   if (!showSpecialistsToggle(android, enabledInSettings)) return null;
 

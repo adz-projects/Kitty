@@ -50,6 +50,7 @@ import type {
   ProviderAccountView,
   DebateSeat,
   LearningModelSetting,
+  SummarizerModelSetting,
   OpenRouterCredits,
   OverlayDrainResult,
   OverlayHitRect,
@@ -368,6 +369,8 @@ export const ipc = {
       is the number of bubbles to include. Returns the paths written. */
   exportChatml: (sessionIds: string[], dest: string, keep?: number | null) =>
     invoke<string[]>('export_chatml', { sessionIds, keep: keep ?? null, dest }),
+  /** Export config, custom themes, stored chats, and pathway beliefs as a .zip backup. */
+  exportDataBackup: () => invoke<boolean>('export_data_backup'),
   /** Move a chat onto another card: a branch of it there (keepContext), or a
       fresh chat on it. The original is untouched. */
   branchToProvider: (sessionId: string, cwd: string, providerId: string, keepContext: boolean) =>
@@ -443,6 +446,16 @@ export const ipc = {
       `false` means the user cancelled. */
   downloadText: (name: string, content: string) =>
     invoke<boolean>('download_text', { name, content }),
+  /** Pack a directory as a Stored ZIP and save it via dialog. */
+  downloadDirectoryZip: (path: string) => invoke<boolean>('download_directory_zip', { path }),
+  shareFile: (path: string) => invoke<void>('share_file', { path }),
+  shareText: (text: string, title?: string | null) =>
+    invoke<void>('share_text', { text, title: title ?? null }),
+  capturePhoto: () => invoke<string | null>('capture_photo'),
+  pickMedia: () => invoke<string[]>('pick_media'),
+  startVoiceInput: () => invoke<string | null>('start_voice_input'),
+  speakText: (text: string) => invoke<void>('speak_text', { text }),
+  stopSpeaking: () => invoke<void>('stop_speaking'),
   listDirectory: (path: string) => invoke<FileEntry[]>('list_directory', { path }),
   /** Recursive per-top-level-entry signature of an `outputs` folder, for the
       turn before/after diff (any nested or sub-second edit counts). See the Rust
@@ -514,18 +527,6 @@ export const ipc = {
   /** Let the model read these candidates; the proposal goes back to it. */
   tidyAllowReading: (sessionId: string, actionId: string, refs: string[]) =>
     invoke<void>('tidy_allow_reading', { sessionId, actionId, refs }),
-  /** Delete these candidates' chats permanently, then the tidy chat. */
-  tidyApply: (sessionId: string, actionId: string, refs: string[]) =>
-    invoke<{ deleted: number; failed: number }>('tidy_apply', { sessionId, actionId, refs }),
-  listAllowRules: () => invoke<AllowRule[]>('list_allow_rules'),
-  /** The whole output of a tool call whose card was truncated. */
-  fetchFullToolResult: (sessionId: string, toolCallId: string) =>
-    invoke<string>('fetch_full_tool_result', { sessionId, toolCallId }),
-  revokeAllowRule: (id: number) => invoke<void>('revoke_allow_rule', { id }),
-  /** The card new chats start on (Settings). */
-  setDefaultProvider: (id: string) => invoke<void>('set_default_provider', { id }),
-  /** One chat's card (the badge, on a chat with no messages). */
-  setChatProvider: (sessionId: string, id: string) =>
   /** A proposed scheduled task, checked (`bigtiny::schedule::plan_view`). */
   previewSchedule: (args: unknown) => invoke<SchedulePlanView>('preview_schedule', { args }),
   /** Save the proposed task and answer its approval. */
@@ -541,6 +542,18 @@ export const ipc = {
       providerId,
       folder,
     }),
+  /** Delete these candidates' chats permanently, then the tidy chat. */
+  tidyApply: (sessionId: string, actionId: string, refs: string[]) =>
+    invoke<{ deleted: number; failed: number }>('tidy_apply', { sessionId, actionId, refs }),
+  listAllowRules: () => invoke<AllowRule[]>('list_allow_rules'),
+  /** The whole output of a tool call whose card was truncated. */
+  fetchFullToolResult: (sessionId: string, toolCallId: string) =>
+    invoke<string>('fetch_full_tool_result', { sessionId, toolCallId }),
+  revokeAllowRule: (id: number) => invoke<void>('revoke_allow_rule', { id }),
+  /** The card new chats start on (Settings). */
+  setDefaultProvider: (id: string) => invoke<void>('set_default_provider', { id }),
+  /** One chat's card (the badge, on a chat with no messages). */
+  setChatProvider: (sessionId: string, id: string) =>
     invoke<void>('set_chat_provider', { sessionId, id }),
   // Local models (GGUFs on disk)
   listLocalModels: () => invoke<LocalModel[]>('list_local_models'),
@@ -561,11 +574,19 @@ export const ipc = {
   deletePartialDownload: (file: string) => invoke<void>('delete_partial_download', { file }),
   getSummarizerStatus: () =>
     invoke<{
-      source: 'local' | 'provider';
+      source: 'local' | 'chat' | 'provider';
       model: string;
       model_installed: boolean;
-      effective: 'local' | 'provider';
+      /** The local model file in use (LFM3, or Gemma 4 E2B until LFM3 is downloaded). */
+      local_file: string | null;
+      /** Gemma 4 E2B is still on disk though LFM3 is in use. */
+      legacy_removable: boolean;
+      effective: 'local' | 'chat' | 'provider';
     }>('get_summarizer_status'),
+  /** Which model chat compaction and titles run on. */
+  getSummarizerModel: () => invoke<SummarizerModelSetting>('get_summarizer_model'),
+  setSummarizerModel: (choice: SummarizerModelSetting) =>
+    invoke<SummarizerModelSetting>('set_summarizer_model', { choice }),
   downloadModel: (repo: string, file: string, rev?: string, downloadId?: string, token?: string) =>
     invoke<string>('download_model', {
       repo,
@@ -698,6 +719,7 @@ export const ipc = {
   // Theming
   listThemes: () => invoke<{ builtins: string[]; user: string[] }>('list_themes'),
   readUserTheme: (name: string) => invoke<string>('read_user_theme', { name }),
+  importUserTheme: () => invoke<string | null>('import_user_theme'),
   openThemesFolder: () => invoke<void>('open_themes_folder'),
   // Wizard / setup
   validateSetup: () => invoke<SetupValidation>('validate_setup'),
@@ -757,6 +779,8 @@ export const ipc = {
   /** Sync Android status/nav bar icon contrast with Kitty's active theme. */
   setSystemBarsAppearance: (light: boolean) =>
     invoke<void>('set_system_bars_appearance', { light }),
+  /** Read Android system accessibility font scale (`1.0` on desktop). */
+  getFontScale: () => invoke<number>('get_font_scale'),
 };
 
 /** Result of a plugin-DB recovery (`recover_pathway_db`/`recover_memorabilia_db`).

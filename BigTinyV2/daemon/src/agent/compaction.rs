@@ -25,35 +25,46 @@ const LIST_SLOT_PATHS: &[&str] = &[
 /// asking the summarizer to hold back).
 const DECISION_RATIONALE_CAP: usize = 10;
 
+/// The slot schema. Its limits are in the grammar, not only in prose: a local
+/// model decoding under it (llguidance) cannot exceed them, so a pass cannot
+/// run into the output cap copying a whole draft (LFM3 did, before). For a
+/// provider the schema is shown in the prompt, where the limits read as
+/// instructions. They sit well above what a good pass writes: per pass, not
+/// for the whole memory (`consolidate_slot_if_needed` caps that).
 static MEMORY_SLOTS_SCHEMA: once_cell::sync::Lazy<Value> = once_cell::sync::Lazy::new(|| {
+    let list = |max_items: u64, max_len: u64| {
+        json!({"type": "array", "maxItems": max_items, "items": {"type": "string", "maxLength": max_len}})
+    };
     json!({
         "type": "object",
         "properties": {
             "active_artifacts": {
                 "type": "object",
-                "additionalProperties": {"type": "string"},
-                "description": "Named deliverables kept verbatim (drafts, rubrics, specs). Key = short name, value = verbatim text. Keep to a handful."
+                "maxProperties": 3,
+                "additionalProperties": {"type": "string", "maxLength": 1500},
+                "description": "Named deliverables (drafts, rubrics, specs) as short verbatim excerpts, at most about 250 words each, never a whole document. Key = short name. At most 3."
             },
             "decision_rationale": {
                 "type": "array",
-                "items": {"type": "string"},
-                "description": "Distinct decisions with their why, not already covered by existing memory. At most ~10."
+                "maxItems": 10,
+                "items": {"type": "string", "maxLength": 300},
+                "description": "Distinct decisions with their why, not already covered by existing memory. At most 10."
             },
             "exact_identifiers": {
                 "type": "object",
                 "properties": {
-                    "files_and_paths": {"type": "array", "items": {"type": "string"}},
-                    "symbols_and_types": {"type": "array", "items": {"type": "string"}}
+                    "files_and_paths": list(12, 200),
+                    "symbols_and_types": list(12, 120)
                 }
             },
             "user_facts_and_entities": {
                 "type": "object",
                 "properties": {
-                    "personal_details": {"type": "array", "items": {"type": "string"}},
-                    "named_entities": {"type": "array", "items": {"type": "string"}}
+                    "personal_details": list(12, 200),
+                    "named_entities": list(12, 120)
                 }
             },
-            "current_task_state": {"type": "string"}
+            "current_task_state": {"type": "string", "maxLength": 600}
         },
         "required": ["active_artifacts", "decision_rationale", "exact_identifiers", "user_facts_and_entities", "current_task_state"]
     })
@@ -421,6 +432,133 @@ pub fn merge_memory_slots(existing: Option<&Value>, new: &Value) -> Value {
     }
 
     Value::Object(out)
+}
+
+/// Phrases a small model's scratchpad starts with. A slot value that opens
+/// with one is reasoning that leaked into the JSON (seen with LFM3 and
+/// thinking off: "Let's parse. We need to produce JSON matching…"), not
+/// memory. Kept short and literal: a false positive drops one item.
+const SCRATCHPAD_OPENINGS: &[&str] = &[
+    "we need to",
+    "let's ",
+    "let me ",
+    "i need to",
+    "i should ",
+    "the instruction",
+    "the user says",
+    "the schema",
+    "now we",
+    "okay, so",
+    "ok, so",
+];
+
+fn ground_norm(s: &str) -> String {
+    s.replace('\\', "/")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_scratchpad(value: &str) -> bool {
+    let v = value.trim_start().to_lowercase();
+    SCRATCHPAD_OPENINGS.iter().any(|p| v.starts_with(p))
+        || v.contains("matching the schema")
+        || v.contains("we need to produce")
+}
+
+/// Whether an identifier is in the source: verbatim (case, slashes and
+/// spacing aside), or by its last path segment when the model shortened a
+/// path.
+fn identifier_in(item: &str, source: &str) -> bool {
+    let n = ground_norm(item);
+    let n = n.trim_end_matches(['.', ',', ';', ':']);
+    if n.is_empty() || source.contains(n) {
+        return true;
+    }
+    let tail = n.rsplit('/').next().unwrap_or(n);
+    if tail.chars().count() > 3 && source.contains(tail) {
+        return true;
+    }
+    // Reworded around its distinctive parts ("arXiv 2102.09692v1" for an
+    // `arxiv.org/abs/2102.09692v1` link): kept when every distinctive token
+    // (a number, a dotted or underscored name, six characters or more)
+    // occurs in the source.
+    let distinctive: Vec<&str> = n
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == ')')
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|t| {
+            t.chars().count() >= 6
+                && t.chars().any(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | '/' | '-'))
+        })
+        .collect();
+    !distinctive.is_empty() && distinctive.iter().all(|t| source.contains(t))
+}
+
+/// Whether an artifact's text came from the source. Short values pass; a
+/// longer one needs a quarter of its four-word runs to occur there, which a
+/// trimmed excerpt of a real deliverable clears and an invented or
+/// paraphrased one does not.
+fn artifact_in(value: &str, source: &str) -> bool {
+    let words: Vec<&str> = value.split_whitespace().collect();
+    if words.len() < 8 {
+        return true;
+    }
+    let runs: Vec<String> = words.windows(4).map(|w| ground_norm(&w.join(" "))).collect();
+    let found = runs.iter().filter(|r| source.contains(r.as_str())).count();
+    found * 4 >= runs.len()
+}
+
+/// Keep only what the summarizer's source supports, before it is merged
+/// into memory. `source` is what the summarizer was shown: the existing
+/// memory and the new chunk.
+///
+/// - an exact identifier (file, path, symbol) must occur in the source:
+///   one that does not was invented;
+/// - an artifact must be text from the source, not a paraphrase or a
+///   made-up deliverable;
+/// - any value that opens like a scratchpad ("We need to…", "Let's…") is
+///   reasoning that leaked into the JSON, and is dropped.
+///
+/// Facts, entities and decisions are summaries by design and are only
+/// checked for leaked reasoning. Applied to every summarizer, local or
+/// provider.
+pub fn ground_slots(new: &Value, source: &str) -> Value {
+    let mut out = normalize_slots(new);
+    let source = ground_norm(source);
+    let mut dropped = 0usize;
+    for path in LIST_SLOT_PATHS {
+        let is_identifier = path.starts_with("exact_identifiers.");
+        if let Some(Value::Array(items)) = path_mut(&mut out, path) {
+            let before = items.len();
+            items.retain(|v| match v.as_str() {
+                Some(s) => !is_scratchpad(s) && (!is_identifier || identifier_in(s, &source)),
+                None => false,
+            });
+            dropped += before - items.len();
+        }
+    }
+    if let Some(art) = out
+        .get_mut("active_artifacts")
+        .and_then(|v| v.as_object_mut())
+    {
+        let before = art.len();
+        art.retain(|_, v| {
+            v.as_str()
+                .is_some_and(|s| !is_scratchpad(s) && artifact_in(s, &source))
+        });
+        dropped += before - art.len();
+    }
+    if let Some(state) = out.get("current_task_state").and_then(|v| v.as_str()) {
+        if is_scratchpad(state) {
+            out["current_task_state"] = json!("");
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        tracing::debug!(dropped, "compaction: dropped slot items the chunk does not support");
+    }
+    out
 }
 
 /// Bounded, deterministic shrink. `decision_rationale` is hard-capped at 10;
@@ -1137,17 +1275,20 @@ impl CompactionSkip {
 /// constrains the output shape; this prose steers *content* (only new items,
 /// no restatement) and describes what each field is for.
 const SUMMARIZER_INSTRUCTIONS: &str =
-    "You are compacting an AI coding assistant's conversation history. You \
-     are given EXISTING PROJECT MEMORY (already known) and a NEW CHUNK of \
-     conversation. Extract ONLY items from the new chunk that are not \
-     already covered by existing memory — do not repeat existing items, do \
-     not restate the whole history. active_artifacts holds named deliverables \
-     kept verbatim (trim a long one to its essential part, about 300 words at \
-     most); decision_rationale holds distinct decisions with their why \
-     (at most 10, only new ones); exact_identifiers and user_facts_and_entities \
-     hold exact paths/symbols and user/entity facts respectively. Set \
-     current_task_state to the immediate focus/next-step as of the end of the \
-     new chunk. Respond with JSON matching the given schema only.";
+    "You are compacting the history of a conversation between a user and an AI \
+     assistant (research, writing, planning or code). You are given EXISTING \
+     PROJECT MEMORY (already known) and a NEW CHUNK of the conversation. \
+     Extract ONLY items from the new chunk that existing memory does not \
+     already cover: do not repeat existing items or restate the history. \
+     active_artifacts holds up to 3 named deliverables as short verbatim \
+     excerpts (at most about 250 words each), never a whole document; \
+     decision_rationale holds distinct decisions with their why (at most 10, \
+     only new ones); exact_identifiers holds exact file names, paths, URLs and \
+     symbols exactly as written; user_facts_and_entities holds facts about the \
+     user and the named people, works and organizations involved. Set \
+     current_task_state to the immediate focus or next step as of the end of \
+     the new chunk. Write only the JSON values, with no notes to yourself, and \
+     respond with JSON matching the given schema only.";
 
 /// Added to the instructions when the decision model marked key exchanges.
 const KEY_INSTRUCTION: &str = "Lines marked [KEY] carry decisions, requirements, results or \
@@ -1787,6 +1928,8 @@ async fn run_compaction_inner(
     // summarizing the same chunks again.
     let mut merged = existing_slots.clone().unwrap_or_else(|| json!({}));
     let mut watermark = compacted_through;
+    // The owning app's choice of summarizer, read once per compaction.
+    let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
     let mut folded_rows = 0usize;
     let mut tokens_folded: i64 = 0;
     let mut last_error: Option<String> = None;
@@ -1800,10 +1943,19 @@ async fn run_compaction_inner(
         if !all_dropped {
             let masked = apply_tool_mask(chunk, reserve_floor, token_cfg);
             let prompt = build_summarizer_prompt(Some(&merged), &masked);
+            // What the reply is checked against (`ground_slots`): the
+            // existing memory and the chunk, as the summarizer saw them.
+            let source = prompt
+                .get(1)
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
             match summarizer
                 // A forced pass (the chat overflowed) never yields its slot:
                 // it is what lets the chat's next message fit.
-                .structured_chat_for_session_opts(
+                .structured_chat_summarize(
+                    &choice,
                     provider_id,
                     provider_model.clone(),
                     prompt,
@@ -1813,6 +1965,7 @@ async fn run_compaction_inner(
                 .await
             {
                 Ok(new_slots) => {
+                    let new_slots = ground_slots(&new_slots, &source);
                     merged = consolidate_slot_if_needed(
                         merge_memory_slots(Some(&merged), &new_slots),
                         summarizer_cfg.max_slot_items,
@@ -2271,6 +2424,49 @@ mod tests {
         ];
         let floor = find_reserve_floor_rowid(&rows, 2);
         assert_eq!(floor, 5); // Reserve last 2 exchanges (rowids 5,6,7,8)
+    }
+
+    #[test]
+    fn grounding_drops_invented_identifiers_and_leaked_reasoning() {
+        let source = "NEW CHUNK:\nuser: write it to C:\\Users\\me\\Downloads\\ai_bibliography_1890-1929.md \
+                      and see https://sf-encyclopedia.com/entry/robots\nassistant: Stage 1 of the \
+                      bibliography covers 1890 to 1910 with eight entries for the 1890s and seven for the 1900s.";
+        let new = json!({
+            "active_artifacts": {
+                "stage 1": "Stage 1 of the bibliography covers 1890 to 1910 with eight entries for the 1890s",
+                "invented": "A completely different deliverable that nobody in this conversation ever wrote down anywhere",
+                "leak": "Let's parse the chunk and produce JSON matching the schema."
+            },
+            "decision_rationale": ["Start at 1890 because the user asked", "We need to produce JSON now"],
+            "exact_identifiers": {
+                "files_and_paths": [
+                    "c:/users/me/downloads/ai_bibliography_1890-1929.md",
+                    "ai_bibliography_1890-1929.md",
+                    "https://sf-encyclopedia.com/entry/robots",
+                    "D:/made/up/notes.md"
+                ],
+                "symbols_and_types": []
+            },
+            "user_facts_and_entities": {"personal_details": [], "named_entities": ["Gustave Le Rouge"]},
+            "current_task_state": "Let me think about the next decade."
+        });
+        let g = ground_slots(&new, source);
+        let art = g["active_artifacts"].as_object().unwrap();
+        assert!(art.contains_key("stage 1"), "{g}");
+        assert!(!art.contains_key("invented") && !art.contains_key("leak"), "{g}");
+        assert_eq!(g["decision_rationale"], json!(["Start at 1890 because the user asked"]));
+        let paths = path_strings(&g, "exact_identifiers.files_and_paths");
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("made/up")));
+        // Entities are summaries: kept unchecked.
+        assert_eq!(g["user_facts_and_entities"]["named_entities"], json!(["Gustave Le Rouge"]));
+        assert_eq!(g["current_task_state"], "");
+
+        // A reworded identifier is kept by its distinctive parts.
+        let src = ground_norm("see https://arxiv.org/abs/2102.09692v1 for the method");
+        assert!(identifier_in("arXiv 2102.09692v1", &src));
+        assert!(!identifier_in("arXiv 2999.00001v1", &src));
+        assert!(!identifier_in("a paper about forcing functions", &src));
     }
 
     #[test]

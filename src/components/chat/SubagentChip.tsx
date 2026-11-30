@@ -27,12 +27,23 @@ export function SubagentChip({ subagents }: { subagents: SubagentStatusEvent[] }
   const state =
     working.length > 0 ? 'working' : failed.length > 0 ? `${failed.length} failed` : 'done';
 
-  // Watching a delegate means opening a second window, which Android's
-  // single-window hub has nowhere to put (see `windows.rs`'s module docs).
-  const canWatch = !isAndroid() && working.length > 0;
+  // On desktop, opens a second window; on Android, opens read-only in-window
+  // with a "Back to chat" return banner.
+  const canWatch = working.length > 0;
 
   const watch = async (s: SubagentStatusEvent) => {
     setOpen(false);
+    if (isAndroid()) {
+      await useChatStore
+        .getState()
+        .spectateSession(
+          s.child_session_id,
+          s.specialist,
+          s.provider_id ?? undefined,
+          s.model ?? undefined
+        );
+      return;
+    }
     try {
       // The delegate runs in the app's own workspace, so this window's cwd
       // carries over; only the session id differs. `spectate` is what makes

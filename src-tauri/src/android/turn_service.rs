@@ -19,7 +19,35 @@
 //! platform — none of those should fail the turn. They only mean the turn is
 //! back at the mercy of Doze, which is exactly where it was before this existed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::handle;
+
+/// Active holders of the background foreground service across turns,
+/// `/deepresearch` runs, and scheduled tasks. Starts on 0 -> 1 and stops on 1 -> 0.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Acquire one refcounted hold on the background TurnService.
+pub fn acquire() {
+    if ACTIVE.fetch_add(1, Ordering::SeqCst) == 0 {
+        start();
+    }
+}
+
+/// Release one refcounted hold on the background TurnService.
+pub fn release() {
+    let prev = ACTIVE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
+    if prev == Ok(1) {
+        stop();
+    }
+}
+
+/// Force-clear all held references (e.g. during an embedded daemon restart).
+pub fn reset_all() {
+    if ACTIVE.swap(0, Ordering::SeqCst) > 0 {
+        stop();
+    }
+}
 
 /// Start the turn foreground service (ongoing "Kitty is working…"
 /// notification). Idempotent: starting an already-started service just delivers

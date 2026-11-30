@@ -8,6 +8,9 @@ import { MessageInfo } from './MessageInfo';
 import { BranchIcon } from '@/components/icons/BranchIcon';
 import { RefreshIcon } from '@/components/icons/RefreshIcon';
 import { CopyIcon } from '@/components/icons/CopyIcon';
+import { ExportIcon } from '@/components/icons/ExportIcon';
+import { ShareIcon } from '@/components/icons/ShareIcon';
+import { SpeakerIcon } from '@/components/icons/SpeakerIcon';
 import { ipc } from '@/lib/ipc';
 import { registerContextMenu, type MenuEntry, type ProvidedMenu } from '@/lib/contextMenu';
 import { useFindStore } from '@/stores/findStore';
@@ -214,6 +217,7 @@ function MobileMessageActions({ message, actions }: { message: Message; actions:
   const revealed = useMobileUiStore((s) => s.revealedMessageId === message.id);
   const hide = useMobileUiStore((s) => s.hideMessageActions);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   // Outside taps are handled by the backdrop below, not the hook: the hook's
   // document-level `pointerdown` would close the menu and then let the same
   // tap land on whatever is underneath — toggling another message's actions,
@@ -222,17 +226,48 @@ function MobileMessageActions({ message, actions }: { message: Message; actions:
     outsideClick: false,
   });
 
-  if (!revealed) return null;
-
   const assistant = message.role === 'assistant';
+  const visible = revealed || (assistant && actions.canRegenerate && !message.streaming);
+  if (!visible) return null;
+
   const pick = (fn: () => void, keepRow = false) => {
     setMenuOpen(false);
     if (!keepRow) hide();
     fn();
   };
+  const toggleSpeak = () => {
+    if (speaking) {
+      setSpeaking(false);
+      void ipc.stopSpeaking().catch(() => {});
+    } else {
+      setSpeaking(true);
+      void ipc.speakText(message.text).catch(() => setSpeaking(false));
+    }
+  };
+  const shareMessage = () => {
+    void ipc.shareText(message.text).catch(() => {});
+  };
 
   return (
     <div className="msg-actions msg-actions-mobile">
+      <button
+        type="button"
+        className="msg-action-pill"
+        aria-label={message.role === 'assistant' ? 'Copy reply' : 'Copy message'}
+        onClick={actions.copy}
+      >
+        <CopyIcon />
+        <span>{actions.copied ? 'Copied' : 'Copy'}</span>
+      </button>
+      <button
+        type="button"
+        className="msg-action-pill"
+        aria-label="Share message"
+        onClick={shareMessage}
+      >
+        <ShareIcon />
+        <span>Share</span>
+      </button>
       {assistant && <MessageInfo message={message} />}
       <button
         ref={triggerRef as React.Ref<HTMLButtonElement>}
@@ -244,7 +279,6 @@ function MobileMessageActions({ message, actions }: { message: Message; actions:
       >
         ⋯
       </button>
-      {actions.copied && <span className="muted msg-copied">Copied</span>}
       {menuOpen &&
         // Portaled for the same reason as `MessageInfo`'s popover: virtual
         // rows are transformed, which would re-anchor `position: fixed`.
@@ -273,9 +307,15 @@ function MobileMessageActions({ message, actions }: { message: Message; actions:
                   <RefreshIcon /> Regenerate
                 </button>
               )}
-              {/* Keeps the row showing, so its "Copied" confirmation is seen. */}
-              <button role="menuitem" onClick={() => pick(actions.copy, true)}>
-                <CopyIcon /> Copy
+              <button
+                role="menuitem"
+                disabled={actions.busy}
+                onClick={() => pick(actions.exportFromHere)}
+              >
+                <ExportIcon /> Export from here…
+              </button>
+              <button role="menuitem" onClick={() => pick(toggleSpeak, true)}>
+                <SpeakerIcon /> {speaking ? 'Stop reading' : 'Read aloud'}
               </button>
             </div>
           </div>,

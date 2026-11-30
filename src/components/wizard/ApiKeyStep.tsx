@@ -83,7 +83,7 @@ export function ApiKeyStep({
   onNext,
   repair = false,
 }: {
-  onBack: () => void;
+  onBack?: () => void;
   onNext: () => void;
   repair?: boolean;
 }) {
@@ -254,7 +254,7 @@ export function ApiKeyStep({
       {error && <ErrorDetail summary="Couldn't save that provider." raw={error} />}
 
       <div className="wizard-actions">
-        <button onClick={onBack}>Back</button>
+        {onBack && <button onClick={onBack}>Back</button>}
         <button className="primary" disabled={!canSave || saving} onClick={() => void save()}>
           {saving ? 'Connecting…' : 'Connect'}
         </button>
