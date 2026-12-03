@@ -232,7 +232,7 @@ Kitty 1.3.0 always sends `BIGTINY_SUMMARIZER__ENABLED=true`. It used to send
 as "do not compact at all": Android, and any desktop without the model, never
 compacted.
 
-Daemon, next minor (unreleased). Additive, API version stays 2: `/ssh`'s
+Daemon **2.12.0** (Kitty 1.4.0). Additive, API version stays 2: `/ssh`'s
 in-process `ssh` server (`ssh_inspect`, `propose_ssh_plan`, `run_ssh_script`,
 all three in `ALWAYS_ASK_TOOLS` so they always pause), withheld from every
 chat whose metadata has no `ssh_draft` key. The engine connects to nothing:
