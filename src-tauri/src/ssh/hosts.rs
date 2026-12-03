@@ -41,6 +41,11 @@ pub struct HostFacts {
 }
 
 impl HostFacts {
+    /// Whether the server is a Mac (`uname -s` is Darwin).
+    pub fn is_macos(&self) -> bool {
+        self.kernel.starts_with("Darwin")
+    }
+
     /// The sudo mode these facts suggest: no password needed, a member of an
     /// admin group (who will be asked for one), or none.
     pub fn suggested_sudo(&self) -> SudoMode {

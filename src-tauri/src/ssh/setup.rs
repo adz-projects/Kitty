@@ -245,11 +245,19 @@ pub fn open_install_window(host: &str, port: u16, user: &str) -> Result<(), Stri
 /// What the connection test runs: who it is, the system, sudo, and the
 /// tools a setup script would reach for. One `key=value` per line.
 const PROBE: &str = "echo \"user=$(id -un)\"; echo \"groups=$(id -nG)\"; \
-if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os=$PRETTY_NAME\"; fi; \
+if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os=$PRETTY_NAME\"; \
+elif command -v sw_vers >/dev/null 2>&1; then echo \"os=macOS $(sw_vers -productVersion)\"; fi; \
 echo \"kernel=$(uname -sr)\"; \
 if sudo -n true 2>/dev/null; then echo sudo=nopasswd; fi; \
-for c in apt-get dnf yum apk pacman zypper snap docker podman systemctl nginx; do \
+for c in apt-get dnf yum apk pacman zypper snap brew docker podman systemctl launchctl nginx; do \
 command -v $c >/dev/null 2>&1 && echo \"has=$c\"; done; echo kitty_ok=1";
+
+/// What a Windows server answers to `cmd /c ver`, from cmd or PowerShell.
+const WINDOWS_BANNER: &str = "Microsoft Windows";
+
+/// Why a Windows server is turned away.
+pub const WINDOWS_UNSUPPORTED: &str = "That is a Windows server. /ssh drives a server with bash \
+    scripts, so it works on Linux and macOS servers; Windows servers are not supported yet.";
 
 /// Read what [`PROBE`] printed.
 pub fn parse_probe(out: &str, now: &str) -> Option<HostFacts> {
@@ -288,8 +296,18 @@ pub async fn probe(alias: &str) -> Result<HostFacts, String> {
     if out.code == Some(255) {
         return Err(exe::explain_failure(&out.stderr));
     }
-    parse_probe(&out.stdout, &chrono::Local::now().to_rfc3339())
-        .ok_or_else(|| exe::explain_failure(&out.stderr))
+    if let Some(facts) = parse_probe(&out.stdout, &chrono::Local::now().to_rfc3339()) {
+        return Ok(facts);
+    }
+    // A Windows server's shell (cmd or PowerShell) cannot run the probe.
+    let mut cmd = exe::command("ssh")?;
+    cmd.args(exe::NON_INTERACTIVE).arg(alias).arg("cmd /c ver");
+    if let Ok(ver) = exe::run(cmd, Duration::from_secs(20)).await {
+        if ver.stdout.contains(WINDOWS_BANNER) {
+            return Err(WINDOWS_UNSUPPORTED.to_string());
+        }
+    }
+    Err(exe::explain_failure(&out.stderr))
 }
 
 #[cfg(test)]
@@ -310,6 +328,17 @@ mod tests {
             parse_probe("user=adam\n", "t").is_none(),
             "cut off before the end"
         );
+    }
+
+    #[test]
+    fn a_mac_is_known_by_its_kernel() {
+        let out = "user=adam\ngroups=staff admin\nos=macOS 15.1\nkernel=Darwin 24.1.0\n\
+                   has=brew\nhas=launchctl\nkitty_ok=1\n";
+        let f = parse_probe(out, "t").unwrap();
+        assert!(f.is_macos());
+        assert_eq!(f.suggested_sudo(), hosts::SudoMode::Password);
+        let ubuntu = parse_probe("kernel=Linux 6.8.0\nkitty_ok=1\n", "t").unwrap();
+        assert!(!ubuntu.is_macos());
     }
 
     #[test]

@@ -301,7 +301,9 @@ engine-managed) and why mixing them is a bug.
   does, records it on the chat for the tool's result, and answers the call.
 - **Servers over SSH** (`ssh/`, `bigtiny/ssh.rs`, `commands/ssh.rs`,
   `lib/ssh.ts`, `SshPrompts`, `components/settings/RemoteHosts.tsx`; engine
-  `BigTinyV2/daemon/src/ssh_draft/`). Desktop only. Settings → Remote hosts
+  `BigTinyV2/daemon/src/ssh_draft/`). Desktop only, for Linux and macOS
+  servers (a Mac gets Homebrew/launchd notes in the brief; the connection
+  test turns a Windows server away). Settings → Remote hosts
   lists servers by their alias in the user's `~/.ssh/config` (Kitty keeps only
   the sudo mode and the last test, in `remote_hosts.json`); Add remote host
   makes Kitty's own key (`~/.ssh/kitty_ed25519`), shows and trusts the host

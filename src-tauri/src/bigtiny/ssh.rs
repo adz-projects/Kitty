@@ -95,6 +95,12 @@ fn sudo_line(sudo: SudoMode) -> &'static str {
     }
 }
 
+/// What a script must do differently on a Mac.
+const MACOS_NOTE: &str = "- This is a Mac, not Linux: packages come from Homebrew (`brew`, \
+     never as root), services from launchd (`launchctl`, `brew services`), not systemd or \
+     apt. Its tools are BSD ones (`sed -i ''`, `date -v`, `stat -f`) and /bin/bash is 3.2, \
+     so no `mapfile` or associative arrays.\n";
+
 /// The turn's brief: the server, and how to work on it.
 pub fn brief(host: &KittyHost, entry: Option<&ConfigEntry>) -> InlineDocument {
     let mut s = String::new();
@@ -136,6 +142,9 @@ pub fn brief(host: &KittyHost, entry: Option<&ConfigEntry>) -> InlineDocument {
         if !f.has.is_empty() {
             s.push_str(&format!("- Has: {}\n", f.has.join(", ")));
         }
+        if f.is_macos() {
+            s.push_str(MACOS_NOTE);
+        }
     }
     s.push_str(&format!("- {}\n", sudo_line(host.sudo)));
     s.push_str(
@@ -154,10 +163,12 @@ pub fn brief(host: &KittyHost, entry: Option<&ConfigEntry>) -> InlineDocument {
          sees each script and approves it before it runs. Rules for scripts:\n\
          - Start with `#!/usr/bin/env bash` and `set -euo pipefail`.\n\
          - Safe to run twice: check before you add or create anything.\n\
-         - Before changing an existing file, copy it under /var/backups/kitty/$(date \
-         +%Y%m%d-%H%M%S)/ keeping its path, and echo where the copy is.\n\
-         - Nothing may wait for input: `export DEBIAN_FRONTEND=noninteractive`, `apt-get -y`, \
-         no editors, no `read`, no interactive prompts.\n\
+         - Before changing an existing file, copy it, keeping its path, under \
+         /var/backups/kitty/$(date +%Y%m%d-%H%M%S)/ when the script runs as root, or \
+         $HOME/.kitty-backups/$(date +%Y%m%d-%H%M%S)/ when it does not; `mkdir -p` that \
+         folder first, and echo where the copy is.\n\
+         - Nothing may wait for input: no editors, no `read`, no interactive prompts; with \
+         apt, `export DEBIAN_FRONTEND=noninteractive` and `apt-get -y`.\n\
          - Put whole config, compose or unit files in `files` and install them with `install \
          -m 644 <name> <destination>`; the script runs from a folder that holds them. Prefer \
          that to editing a file in place with sed.\n\

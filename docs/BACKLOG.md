@@ -21,6 +21,11 @@ Nothing open.
   the brief does not yet explain.
 - **`/ssh` on Android.** It drives the OpenSSH programs, which Android cannot
   run; an in-process client (`russh`) would be needed.
+- **`/ssh` on Windows servers.** Scripts are bash, run from a `mktemp`
+  folder with `sudo`, so Linux and macOS servers work and a Windows server
+  is turned away at the connection test (`ssh::setup::probe`). It would need
+  a PowerShell lane: its own brief, `.ps1` scripts, a temp folder under
+  `$env:TEMP`, elevation instead of sudo, and its own read-only list.
 
 - **Weekly and daily tasks keep their clock time across a DST change.**
   Kitty's tasks are the engine's `once` and `interval` kinds, so a task from

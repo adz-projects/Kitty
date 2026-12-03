@@ -99,6 +99,7 @@ const READERS: &[&str] = &[
     "printf",
     "locale",
     "arch",
+    "sw_vers",
 ];
 
 /// `find` actions that delete, run or write.
@@ -264,6 +265,14 @@ fn stage_reads(segment: &str) -> bool {
         }),
         "dnf" | "yum" => subcommand_in(&args, &["list", "info", "search", "repolist", "provides"]),
         "snap" => subcommand_in(&args, &["list", "info", "services"]),
+        "brew" => {
+            subcommand_in(
+                &args,
+                &["list", "info", "outdated", "config", "deps", "leaves"],
+            ) || args == ["services", "list"]
+                || args == ["--version"]
+        }
+        "launchctl" => subcommand_in(&args, &["list", "print", "print-disabled"]),
         "apk" => subcommand_in(&args, &["info", "search", "list", "policy"]),
         "pacman" => args.first().is_some_and(|a| a.starts_with("-Q")),
         "crontab" => args == ["-l"],
@@ -353,6 +362,11 @@ mod tests {
             "awk '{print $1}' /etc/passwd",
             "sed -n '1,40p' /etc/ssh/sshd_config",
             "sort /etc/passwd | uniq",
+            "sw_vers",
+            "brew list --versions",
+            "brew services list",
+            "launchctl list | grep nginx",
+            "launchctl print system/com.openssh.sshd",
         ] {
             assert!(is_read_only(c), "{c} should be read-only");
         }
@@ -396,6 +410,10 @@ mod tests {
             "sed -n '1e reboot' f",
             "uniq a b",
             "yq -i .a=1 f.yaml",
+            "brew install nginx",
+            "brew services start nginx",
+            "launchctl load /Library/LaunchDaemons/x.plist",
+            "launchctl kickstart -k system/x",
         ] {
             assert!(!is_read_only(c), "{c} should not be read-only");
         }
