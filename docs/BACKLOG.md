@@ -9,6 +9,19 @@ Nothing open.
 
 ## Noted for later
 
+- **`/ssh`: Stop ends the connection, not the remote command.** Scripts run
+  without a terminal, so killing the local `ssh` does not reliably signal
+  the script on the server; a long `apt` or `docker pull` may finish anyway.
+  Running scripts under `setsid` with their PID recorded, and a Stop that
+  connects again to kill that process group, would fix it.
+- **`/ssh` and command-limited sudoers.** `as_root` runs the whole script
+  with `sudo bash`, so it needs sudo rights to bash (full root). A host whose
+  sudoers allows only some commands (`apt-get`, `systemctl`) works only with
+  `as_root: false` scripts that call `sudo -n <command>` themselves, which
+  the brief does not yet explain.
+- **`/ssh` on Android.** It drives the OpenSSH programs, which Android cannot
+  run; an in-process client (`russh`) would be needed.
+
 - **Weekly and daily tasks keep their clock time across a DST change.**
   Kitty's tasks are the engine's `once` and `interval` kinds, so a task from
   `/schedule` (or Settings) that runs "every Friday at 12:00" is a 7-day

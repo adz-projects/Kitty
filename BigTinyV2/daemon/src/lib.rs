@@ -24,6 +24,7 @@ pub mod routes;
 pub mod research;
 pub mod schedule_draft;
 pub mod scheduler;
+pub mod ssh_draft;
 pub mod server;
 pub mod specialists;
 pub mod tidy;

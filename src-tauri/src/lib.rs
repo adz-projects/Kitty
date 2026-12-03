@@ -27,6 +27,7 @@ mod overlay_runs;
 // `cfg(windows)`-only dependency, so this module cannot compile elsewhere.
 #[cfg(windows)]
 mod screenshot;
+mod ssh;
 mod state;
 #[cfg(desktop)]
 mod tray;
@@ -204,6 +205,21 @@ pub fn run() {
             commands::tidy_apply,
             commands::preview_schedule,
             commands::schedule_apply,
+            commands::ssh_overview,
+            commands::ssh_add_existing_host,
+            commands::ssh_remove_host,
+            commands::ssh_set_sudo,
+            commands::ssh_test_host,
+            commands::ssh_create_key,
+            commands::ssh_scan_host,
+            commands::ssh_trust_host,
+            commands::ssh_open_install_window,
+            commands::ssh_add_host,
+            commands::preview_ssh_plan,
+            commands::preview_ssh_script,
+            commands::ssh_inspect_apply,
+            commands::ssh_script_apply,
+            commands::ssh_script_stop,
             commands::cancel_research,
             commands::list_allow_rules,
             commands::revoke_allow_rule,

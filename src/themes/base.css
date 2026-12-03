@@ -2126,6 +2126,63 @@ body:has(.overlay-root) {
   padding-left: 1.2em;
   color: var(--danger);
 }
+/* /ssh's cards (SshPrompts) and Settings → Remote hosts. */
+.ssh-card .approval-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ssh-host {
+  font-family: var(--mono);
+}
+.ssh-root-badge {
+  padding: 1px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: var(--fs-sm-plus);
+  font-weight: 600;
+}
+.ssh-plan h4 {
+  margin: 8px 0 2px;
+}
+.ssh-plan p {
+  margin: 0;
+}
+.ssh-list {
+  margin: 0;
+  padding-left: 1.4em;
+}
+.ssh-script {
+  max-height: 320px;
+  white-space: pre;
+}
+.ssh-output {
+  margin: 0;
+  padding: 8px;
+  max-height: 260px;
+  overflow: auto;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: var(--fs-sm-plus);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ssh-password {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 320px;
+}
+.ssh-pubkey {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.ssh-fingerprints code {
+  font-family: var(--mono);
+}
 /* A deep research run's progress, above the composer (ResearchProgressCard). */
 .research-card {
   display: flex;

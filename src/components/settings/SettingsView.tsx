@@ -15,6 +15,7 @@ import { Memorabilia } from '@/components/settings/Memorabilia';
 import { ScheduledTasks } from '@/components/settings/ScheduledTasks';
 import { Specialists } from '@/components/settings/Specialists';
 import { ToolPermissions } from '@/components/settings/ToolPermissions';
+import { RemoteHosts } from '@/components/settings/RemoteHosts';
 
 function sectionLabels(): Record<string, string> {
   return {
@@ -24,6 +25,7 @@ function sectionLabels(): Record<string, string> {
     local_models: 'Helper models',
     mcp_servers: 'MCP servers',
     tool_permissions: 'Tool permissions',
+    remote_hosts: 'Remote hosts',
     scheduled_tasks: 'Scheduled tasks',
     specialists: 'Specialists',
     adaptive_pathway: 'Adaptive Pathway',
@@ -57,7 +59,14 @@ function buildGroups(): { label: string; sections: string[] }[] {
     },
     {
       label: 'Automation & extensions',
-      sections: ['mcp_servers', 'tool_permissions', 'scheduled_tasks', 'specialists'],
+      sections: [
+        'mcp_servers',
+        'tool_permissions',
+        'scheduled_tasks',
+        'specialists',
+        // `/ssh` drives the OpenSSH client, which Android cannot run.
+        ...(isAndroid() ? [] : ['remote_hosts']),
+      ],
     },
     {
       label: 'Advanced',
@@ -195,6 +204,7 @@ export function SettingsView() {
         {section === 'local_models' && <HelperModels />}
         {section === 'mcp_servers' && <McpServers />}
         {section === 'tool_permissions' && <ToolPermissions />}
+        {section === 'remote_hosts' && <RemoteHosts />}
         {section === 'scheduled_tasks' && <ScheduledTasks />}
         {section === 'specialists' && <Specialists />}
         {section === 'adaptive_pathway' && <AdaptivePathway />}

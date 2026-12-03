@@ -324,6 +324,18 @@ fn withhold_schedule_tools(tools: &mut Vec<ToolDefinition>, metadata: &Value) ->
     before - tools.len()
 }
 
+/// Withhold `/ssh`'s tools from every chat the client has not made a `/ssh`
+/// chat. Returns how many were withheld.
+fn withhold_ssh_tools(tools: &mut Vec<ToolDefinition>, metadata: &Value) -> usize {
+    use crate::ssh_draft::{draft_from_metadata, SSH_TOOLS};
+    if draft_from_metadata(metadata).is_some() {
+        return 0;
+    }
+    let before = tools.len();
+    tools.retain(|t| !SSH_TOOLS.contains(&t.name.as_str()));
+    before - tools.len()
+}
+
 /// Withhold the delegate tools from a chat whose user switched specialists
 /// off. Withheld rather than offered and refused: a small model that sees
 /// `call_specialist` will reach for it whatever the result says, and a refusal
@@ -2087,6 +2099,7 @@ impl AgentLoop {
         withhold_research_tools(&mut active_tools, &metadata);
         withhold_tidy_tools(&mut active_tools, &metadata);
         withhold_schedule_tools(&mut active_tools, &metadata);
+        withhold_ssh_tools(&mut active_tools, &metadata);
         let withheld = withhold_specialist_tools(&mut active_tools, &metadata);
         if withheld > 0 {
             tracing::debug!(session_id, withheld, "specialists are off for this chat");
@@ -6243,7 +6256,8 @@ Revise what you                          proposed accordingly and call {tool_nam
             || crate::specialists::server::SESSION_SCOPED_TOOLS.contains(&tool_name.as_str())
             || crate::research::server::RESEARCH_TOOLS.contains(&tool_name.as_str())
             || crate::tidy::server::TIDY_TOOLS.contains(&tool_name.as_str())
-            || crate::schedule_draft::SCHEDULE_TOOLS.contains(&tool_name.as_str());
+            || crate::schedule_draft::SCHEDULE_TOOLS.contains(&tool_name.as_str())
+            || crate::ssh_draft::SSH_TOOLS.contains(&tool_name.as_str());
         let tool_args = if needs_session {
             let mut args = tool_args.clone();
             if let Some(obj) = args.as_object_mut() {

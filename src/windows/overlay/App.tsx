@@ -19,6 +19,7 @@ import { effortLabel, selectedEffort } from '@/lib/effort';
 import { completeSlashCommand, isExactSlashCommand, matchSlashCommands } from '@/lib/slashCommands';
 import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
 import { parseScheduleCommand } from '@/lib/schedule';
+import { parseSshCommand } from '@/lib/ssh';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
 import {
   isImageFileName,
@@ -600,19 +601,22 @@ export function App() {
   const parsedResearch = !slashOpen ? parseResearchCommand(trimmedText) : null;
   const parsedTidy = !slashOpen ? parseTidyCommand(trimmedText) : null;
   const parsedSchedule = !slashOpen ? parseScheduleCommand(trimmedText) : null;
+  const parsedSsh = !slashOpen ? parseSshCommand(trimmedText) : null;
 
   const hasContent =
     parsedResearch !== null
       ? Boolean(parsedResearch.brief)
       : parsedSchedule !== null
         ? Boolean(parsedSchedule)
-        : parsedDebate !== null ||
-          parsedCritique !== null ||
-          parsedTidy !== null ||
-          trimmedText.length > 0 ||
-          files.length > 0 ||
-          docs.length > 0 ||
-          images.length > 0;
+        : parsedSsh !== null
+          ? Boolean(parsedSsh)
+          : parsedDebate !== null ||
+            parsedCritique !== null ||
+            parsedTidy !== null ||
+            trimmedText.length > 0 ||
+            files.length > 0 ||
+            docs.length > 0 ||
+            images.length > 0;
 
   const submit = async () => {
     if (!hasContent || degraded || bootSpinner || submittingRef.current) return;
@@ -628,9 +632,11 @@ export function App() {
       const research = parseResearchCommand(trimmed);
       const tidy = parseTidyCommand(trimmed);
       const schedule = parseScheduleCommand(trimmed);
+      const ssh = parseSshCommand(trimmed);
 
       if (research !== null && !research.brief) return;
       if (schedule !== null && !schedule) return;
+      if (ssh !== null && !ssh) return;
 
       const providerId = activeProvider?.id ?? null;
       const effortVal = activeEffortOption?.value ?? null;
@@ -670,17 +676,19 @@ export function App() {
       }
 
       const sendText =
-        schedule !== null
-          ? schedule
-          : tidy !== null
-            ? tidy || DEFAULT_TIDY_TEXT
-            : research !== null
-              ? research.brief
-              : critique !== null
-                ? critique
-                : debate !== null
-                  ? debate
-                  : trimmed;
+        ssh !== null
+          ? ssh
+          : schedule !== null
+            ? schedule
+            : tidy !== null
+              ? tidy || DEFAULT_TIDY_TEXT
+              : research !== null
+                ? research.brief
+                : critique !== null
+                  ? critique
+                  : debate !== null
+                    ? debate
+                    : trimmed;
 
       const request: OverlayPromptRequest = {
         text: sendText,
@@ -695,6 +703,7 @@ export function App() {
         ...(critique !== null ? { critique: 'start' as const } : {}),
         ...(tidy !== null ? { tidy: true } : {}),
         ...(schedule !== null ? { schedule: true } : {}),
+        ...(ssh !== null ? { ssh: true } : {}),
         provider_id: providerId,
         thinking_effort: effortVal,
         ...(selectedCwd ? { cwd: selectedCwd } : {}),
@@ -839,6 +848,12 @@ export function App() {
               <div className="composer-hint overlay-run-hint" role="status">
                 Deep research: say what to research and what to produce. Add turns=N to set the
                 budget (default {DEFAULT_RESEARCH_TURNS}). You approve the plan before it starts.
+              </div>
+            )}
+            {parsedSsh !== null && (
+              <div className="composer-hint overlay-run-hint" role="status">
+                Server: name the server and say what to look at or change. You approve the plan and
+                every script.
               </div>
             )}
             {parsedSchedule !== null && (

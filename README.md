@@ -50,6 +50,7 @@ engine this way.
 | `/debate …` | Personas you describe debate a question, each on its own model; the chat's model moderates. |
 | `/critique [genre=…] [stage=…]` | An editor's critique of an attached or pasted draft, after you confirm the brief. |
 | `/schedule …` | Describe a task and when it should run (once, or every day, week or N hours). The model drafts a plan for you to approve, revise or reject; approved, it is saved under Settings → Scheduled tasks and runs on its own. |
+| `/ssh [server] …` | Works on a server from Settings → Remote hosts: the model looks around with read-only commands, proposes a plan, and changes the server only through scripts you see and approve one by one (as root when you say so, with the sudo password typed on the card). Uses your own OpenSSH client and `~/.ssh/config`. Windows only. |
 | `/tidy […]` | Suggests old chats to delete, graded on turns, age, files and titles. You approve the list; nothing is read without your say-so. Deleting is permanent. |
 | `/compact` | Folds a long chat's older messages into memory to free up context. |
 

@@ -42,6 +42,7 @@ pub async fn send_prompt(
     critique: Option<String>,
     tidy: Option<bool>,
     schedule: Option<bool>,
+    ssh: Option<bool>,
 ) -> Result<(), String> {
     // `/debate`: a moderator brief rides as the turn's last document, and the
     // panel it names is armed in the engine for this turn only.
@@ -129,6 +130,17 @@ pub async fn send_prompt(
                 } else {
                     "Could not start scheduling.".to_string()
                 }
+            })?;
+        documents.push(doc);
+    }
+    // `/ssh`: the chat is marked with the server its request names, so its
+    // model may inspect it, propose a plan and run approved scripts.
+    if ssh.unwrap_or(false) {
+        let doc = crate::bigtiny::ssh::prepare(&app, &session_id, &text)
+            .await
+            .map_err(|e| {
+                tracing::warn!("ssh prepare for {session_id}: {e}");
+                crate::bigtiny::ssh::prepare_error(&e)
             })?;
         documents.push(doc);
     }
@@ -239,6 +251,24 @@ pub async fn answer_approval(
     }
     if decision == "revise" && message.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return Err("Say what should change.".into());
+    }
+    // `/ssh`'s commands and scripts run in Kitty before their call is
+    // allowed (`bigtiny::ssh`); allowing one here would report that it ran
+    // when nothing did.
+    if matches!(decision.as_str(), "allow" | "always_allow") {
+        let tool = app
+            .state::<crate::state::AppState>()
+            .pending_approvals
+            .lock()
+            .unwrap()
+            .get(&action_id)
+            .map(|p| p.tool_name.clone());
+        if matches!(
+            tool.as_deref(),
+            Some(crate::bigtiny::ssh::INSPECT_TOOL | crate::bigtiny::ssh::RUN_TOOL)
+        ) {
+            return Err("Use the card's Run button.".into());
+        }
     }
     crate::bigtiny::stream::answer_approval(&app, &action_id, &decision, message.as_deref()).await
 }

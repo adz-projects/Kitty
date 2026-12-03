@@ -69,6 +69,10 @@ lib.rs (app setup, window creation, generate_handler! list;
   │     schedule.rs    `/schedule`: marks the chat, sends the brief (date, folders,
   │                     rules); checks a `propose_schedule` plan and saves it as a
   │                     scheduled task on approval
+  │     ssh.rs         `/ssh`: marks the chat with its server, sends the brief;
+  │                     runs `ssh_inspect` reads unasked, the plan card, and
+  │                     approved scripts (copy + log in <chat>/ssh-runs/), then
+  │                     records each result for the engine's tool
   │     kitty_specialists.rs  the `debater` and `critic` specialists, and extractor/analyst
   │                     switched off for Kitty (once, after each MCP self-heal)
   │     providers.rs   sync every setup's card into the engine (one row each)
@@ -103,6 +107,15 @@ lib.rs (app setup, window creation, generate_handler! list;
   │     gguf.rs        minimal header read for the model card
   │
   ├─► openrouter/                            catalog (cost tier, tool support)
+  │
+  ├─► ssh/                                   the OpenSSH client, for `/ssh`
+  │     hosts.rs       Kitty's servers (aliases in ~/.ssh/config, sudo mode,
+  │                     last test) in remote_hosts.json; config parse/append
+  │     setup.rs       Add remote host: Kitty's key, host-key scan + trust, key
+  │                     install window, connection probe
+  │     readonly.rs    whether an inspect command only reads
+  │     run.rs         one command, or a script: mktemp, scp, bash -n, run
+  │                     (sudo -n / -S), streamed output, Stop [desktop]
   │
   ├─► commands/                              #[tauri::command] handlers — thin
   │     session/ provider.rs export.rs scheduled_tasks.rs v1_import.rs

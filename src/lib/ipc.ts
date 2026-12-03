@@ -3,6 +3,17 @@
 
 import type { ResearchDetail } from './research';
 import type { SchedulePlanView } from './schedule';
+import type {
+  HostFacts,
+  SshKeyStatus,
+  SshOutcome,
+  SshOutputLine,
+  SshOverview,
+  SshPlanView,
+  SshScanResult,
+  SshScriptView,
+  SudoMode,
+} from './ssh';
 import type { TidyState } from './tidy';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -214,7 +225,10 @@ export const ipc = {
     tidy?: boolean,
     /** `/schedule`: the chat may propose a scheduled task, and the brief
         rides with the request (`bigtiny::schedule`). */
-    schedule?: boolean
+    schedule?: boolean,
+    /** `/ssh`: the chat works on the server its request names, and the
+        brief rides with the request (`bigtiny::ssh`). */
+    ssh?: boolean
   ) =>
     invoke<void>('send_prompt', {
       sessionId,
@@ -227,6 +241,7 @@ export const ipc = {
       critique: critique ?? null,
       tidy: tidy ?? null,
       schedule: schedule ?? null,
+      ssh: ssh ?? null,
     }),
   cancelPrompt: (sessionId: string) => invoke<void>('cancel_prompt', { sessionId }),
   /** Fresh (not client-cached) check of whether `session/prompt` is currently
@@ -542,6 +557,32 @@ export const ipc = {
       providerId,
       folder,
     }),
+  // `/ssh` and Settings → Remote hosts (`commands::ssh`).
+  sshOverview: () => invoke<SshOverview>('ssh_overview'),
+  sshAddExistingHost: (alias: string) => invoke<void>('ssh_add_existing_host', { alias }),
+  sshRemoveHost: (alias: string) => invoke<void>('ssh_remove_host', { alias }),
+  sshSetSudo: (alias: string, sudo: SudoMode) => invoke<void>('ssh_set_sudo', { alias, sudo }),
+  sshTestHost: (alias: string) => invoke<HostFacts>('ssh_test_host', { alias }),
+  sshCreateKey: () => invoke<SshKeyStatus>('ssh_create_key'),
+  sshScanHost: (host: string, port: number) =>
+    invoke<SshScanResult>('ssh_scan_host', { host, port }),
+  sshTrustHost: (host: string, port: number) => invoke<void>('ssh_trust_host', { host, port }),
+  /** Opens a console window where SSH asks for the server password itself. */
+  sshOpenInstallWindow: (host: string, port: number, user: string) =>
+    invoke<void>('ssh_open_install_window', { host, port, user }),
+  sshAddHost: (alias: string, host: string, user: string, port: number) =>
+    invoke<void>('ssh_add_host', { alias, host, user, port }),
+  previewSshPlan: (args: unknown) => invoke<SshPlanView>('preview_ssh_plan', { args }),
+  previewSshScript: (sessionId: string, args: unknown) =>
+    invoke<SshScriptView>('preview_ssh_script', { sessionId, args }),
+  /** Run an `ssh_inspect` command the user approved, and answer its call. */
+  sshInspectApply: (sessionId: string, actionId: string) =>
+    invoke<SshOutcome>('ssh_inspect_apply', { sessionId, actionId }),
+  /** Upload and run an approved script, and answer its call. Resolves when it
+      has finished; its output streams meanwhile (`onSshOutput`). */
+  sshScriptApply: (sessionId: string, actionId: string, password: string | null) =>
+    invoke<SshOutcome>('ssh_script_apply', { sessionId, actionId, password }),
+  sshScriptStop: (actionId: string) => invoke<boolean>('ssh_script_stop', { actionId }),
   /** Delete these candidates' chats permanently, then the tidy chat. */
   tidyApply: (sessionId: string, actionId: string, refs: string[]) =>
     invoke<{ deleted: number; failed: number }>('tidy_apply', { sessionId, actionId, refs }),
@@ -1001,6 +1042,10 @@ export const onSessionsCleared = (cb: (deleted: number) => void) =>
     another window are both open. */
 export const onScheduledTasksChanged = (cb: () => void) =>
   listen('scheduled_tasks://changed', () => cb());
+
+/** A line of a running `/ssh` script's output. */
+export const onSshOutput = (cb: (e: SshOutputLine) => void) =>
+  listen<SshOutputLine>('ssh://output', (e) => cb(e.payload));
 
 export interface ProviderHealth {
   /** The card whose reachability this is; only a chat on it cares. */

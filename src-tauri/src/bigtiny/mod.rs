@@ -21,6 +21,7 @@ pub mod pathway;
 pub mod providers;
 pub mod research;
 pub mod schedule;
+pub mod ssh;
 pub mod sessions;
 pub mod specialists;
 pub mod stream;

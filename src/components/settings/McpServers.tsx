@@ -34,6 +34,7 @@ const HIDDEN_SERVER_NAMES = new Set([
   'research',
   'tidy',
   'schedule',
+  'ssh',
   'adaptive-pathway',
   'replacement-mcp',
   'wasm-math-mcp',

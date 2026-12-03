@@ -274,6 +274,15 @@ async fn on_pause(
         Decision::Prompt {
             warning: String::new(),
         }
+    } else if tool_name == crate::bigtiny::ssh::INSPECT_TOOL {
+        // `/ssh`'s look-around: Kitty runs a read-only command itself and
+        // answers the call; anything else is the user's to run or deny.
+        match crate::bigtiny::ssh::on_inspect_pause(app, &session_id, &action_id, &tool_args)
+            .await
+        {
+            None => return,
+            Some(warning) => Decision::Prompt { warning },
+        }
     } else {
         approvals::decide(&tool_args, session.dirs.as_deref())
     };

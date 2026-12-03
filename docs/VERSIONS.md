@@ -232,6 +232,17 @@ Kitty 1.3.0 always sends `BIGTINY_SUMMARIZER__ENABLED=true`. It used to send
 as "do not compact at all": Android, and any desktop without the model, never
 compacted.
 
+Daemon, next minor (unreleased). Additive, API version stays 2: `/ssh`'s
+in-process `ssh` server (`ssh_inspect`, `propose_ssh_plan`, `run_ssh_script`,
+all three in `ALWAYS_ASK_TOOLS` so they always pause), withheld from every
+chat whose metadata has no `ssh_draft` key. The engine connects to nothing:
+the client sets `ssh_draft: {host, started_at}` through the existing
+`PATCH /api/chat/{id}/config`, runs what each call asks for itself, and
+records the result under a top-level `ssh_result:<16 hex of SHA-256 of the
+command or script>` key before answering `allow`; the tool reports that
+result and removes the key. An engine without the server makes `/ssh` refuse
+with the "engine is older" message.
+
 ## Ollama — **HISTORICAL, no longer a dependency**
 
 Kitty managed an Ollama process through Phase 2a. Phase 2b removed it

@@ -150,9 +150,17 @@ fn lexical_normalize(path: &Path) -> String {
 /// failing to read the grants must not approve everything.
 /// Tools whose call is itself a question for the person, so Kitty never
 /// answers it: the engine's `hitl::manager::ALWAYS_ASK_TOOLS`. A deep research
-/// run's plan, `/tidy`'s list of chats to delete, and `/schedule`'s task are
-/// approved, revised or rejected by the user and nobody else.
-pub const ALWAYS_ASK_TOOLS: &[&str] = &["submit_research_plan", "propose_tidy", "propose_schedule"];
+/// run's plan, `/tidy`'s list of chats to delete, `/schedule`'s task, and
+/// `/ssh`'s plan and scripts are approved, revised or rejected by the user and
+/// nobody else. (`/ssh`'s `ssh_inspect` is not here: Kitty runs a command that
+/// only reads on its own, `bigtiny::ssh::on_inspect_pause`.)
+pub const ALWAYS_ASK_TOOLS: &[&str] = &[
+    "submit_research_plan",
+    "propose_tidy",
+    "propose_schedule",
+    "propose_ssh_plan",
+    "run_ssh_script",
+];
 
 pub fn is_always_ask(tool_name: &str) -> bool {
     ALWAYS_ASK_TOOLS.contains(&tool_name)

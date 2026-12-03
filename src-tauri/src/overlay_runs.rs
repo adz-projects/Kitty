@@ -61,6 +61,8 @@ pub struct OverlayPromptRequest {
     #[serde(default)]
     pub schedule: Option<bool>,
     #[serde(default)]
+    pub ssh: Option<bool>,
+    #[serde(default)]
     pub raw_prompt: Option<String>,
 }
 
@@ -158,7 +160,7 @@ fn build_attachment_signature(req: &OverlayPromptRequest) -> String {
     doc_labels.sort();
     let image_count = req.images.as_ref().map(|i| i.len()).unwrap_or(0);
     let slash_sig = format!(
-        "db:{},rs:{},cr:{},td:{},sc:{}",
+        "db:{},rs:{},cr:{},td:{},sc:{},ss:{}",
         req.debate.unwrap_or(false),
         req.research
             .as_ref()
@@ -167,6 +169,7 @@ fn build_attachment_signature(req: &OverlayPromptRequest) -> String {
         req.critique.as_deref().unwrap_or(""),
         req.tidy.unwrap_or(false),
         req.schedule.unwrap_or(false),
+        req.ssh.unwrap_or(false),
     );
     format!(
         "cwd:{cwd_sig}|slash:{slash_sig}|p:[{}]|d:[{}]|img:{image_count}",
@@ -1269,7 +1272,8 @@ pub async fn submit_overlay_prompt(app: AppHandle, req: OverlayPromptRequest) ->
             .as_deref()
             .is_some_and(|s| crate::bigtiny::critique::Stage::parse(s).is_some())
         || req.tidy.unwrap_or(false)
-        || req.schedule.unwrap_or(false);
+        || req.schedule.unwrap_or(false)
+        || req.ssh.unwrap_or(false);
     if req.text.trim().is_empty() && !has_attachments && !has_slash_command {
         return Ok(());
     }
@@ -1553,6 +1557,15 @@ async fn execute_recorded_submission(
                 } else {
                     "Could not start scheduling.".to_string()
                 }
+            })?;
+        documents.push(doc);
+    }
+    if req.ssh.unwrap_or(false) {
+        let doc = crate::bigtiny::ssh::prepare(app, &session_id, &req.text)
+            .await
+            .map_err(|e| {
+                tracing::warn!("ssh prepare for {session_id}: {e}");
+                crate::bigtiny::ssh::prepare_error(&e)
             })?;
         documents.push(doc);
     }

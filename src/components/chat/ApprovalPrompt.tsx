@@ -4,6 +4,8 @@ import { RESEARCH_PLAN_TOOL } from '@/lib/research';
 import { ResearchPlanPrompt } from './ResearchPlanPrompt';
 import { SCHEDULE_TOOL } from '@/lib/schedule';
 import { SchedulePrompt } from './SchedulePrompt';
+import { SSH_INSPECT_TOOL, SSH_PLAN_TOOL, SSH_RUN_TOOL } from '@/lib/ssh';
+import { SshCommandPrompt, SshPlanPrompt, SshScriptPrompt } from './SshPrompts';
 import { TIDY_TOOL } from '@/lib/tidy';
 import { TidyPrompt } from './TidyPrompt';
 
@@ -41,6 +43,15 @@ export function ApprovalPrompt({
   }
   if (approval.tool_name === SCHEDULE_TOOL) {
     return <SchedulePrompt approval={approval} inline={inline} />;
+  }
+  if (approval.tool_name === SSH_PLAN_TOOL) {
+    return <SshPlanPrompt approval={approval} inline={inline} />;
+  }
+  if (approval.tool_name === SSH_RUN_TOOL) {
+    return <SshScriptPrompt approval={approval} inline={inline} />;
+  }
+  if (approval.tool_name === SSH_INSPECT_TOOL) {
+    return <SshCommandPrompt approval={approval} inline={inline} />;
   }
   if (approval.tool_name === TIDY_TOOL) {
     return <TidyPrompt approval={approval} inline={inline} />;

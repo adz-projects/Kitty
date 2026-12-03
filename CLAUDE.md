@@ -299,6 +299,25 @@ engine-managed) and why mixing them is a bug.
   (the chat's by default) and Approve, Revise and Reject. Approving re-checks
   the plan from Kitty's own copy of the call, creates the task like Settings
   does, records it on the chat for the tool's result, and answers the call.
+- **Servers over SSH** (`ssh/`, `bigtiny/ssh.rs`, `commands/ssh.rs`,
+  `lib/ssh.ts`, `SshPrompts`, `components/settings/RemoteHosts.tsx`; engine
+  `BigTinyV2/daemon/src/ssh_draft/`). Desktop only. Settings → Remote hosts
+  lists servers by their alias in the user's `~/.ssh/config` (Kitty keeps only
+  the sudo mode and the last test, in `remote_hosts.json`); Add remote host
+  makes Kitty's own key (`~/.ssh/kitty_ed25519`), shows and trusts the host
+  key, opens a console where SSH itself asks for the server password to
+  install the key, writes the config entry (`BatchMode yes`) and tests it.
+  A message starting `/ssh [server] what to do` marks the chat
+  (`ssh_draft`) and sends a brief. The model has three tools, and the engine
+  runs none of them: Kitty does, then records the result for the tool
+  (`ssh_result:<hash>`) and answers the call. `ssh_inspect` runs a read-only
+  command at once (`ssh/readonly.rs`; anything else asks);
+  `propose_ssh_plan` is a plan card (Approve, Revise, Reject);
+  `run_ssh_script` is a card with the script and its files, "Runs as root",
+  and a sudo password box when the host needs one. Run saves a copy under
+  `<chat>/ssh-runs/`, makes a `mktemp -d` folder on the server, `scp`s the
+  files in, runs `bash -n` and then the script (`sudo -n` or `sudo -S`),
+  streams the output (`ssh://output`, with Stop), and removes the folder.
 - **Scheduled tasks** (`commands/scheduled_tasks.rs` over `/api/schedules`,
   `components/settings/ScheduledTasks.tsx`) — instructions the engine runs
   later, once or on an interval, on a chosen provider card with its system

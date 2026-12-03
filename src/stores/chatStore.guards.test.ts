@@ -96,6 +96,7 @@ describe('chatStore send in-flight guard', () => {
       undefined,
       undefined,
       false,
+      false,
       false
     );
   });
@@ -392,6 +393,7 @@ describe('chatStore /debate', () => {
       undefined,
       undefined,
       false,
+      false,
       false
     );
     const bubble = useChatStore.getState().messages.find((m) => m.role === 'user');
@@ -446,6 +448,7 @@ describe('chatStore /deepresearch', () => {
       false,
       { max_turns: 6 },
       undefined,
+      false,
       false,
       false
     );

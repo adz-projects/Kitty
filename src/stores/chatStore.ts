@@ -309,6 +309,7 @@ interface ChatState {
       research?: { maxTurns: number | null };
       tidy?: boolean;
       schedule?: boolean;
+      ssh?: boolean;
     }
   ) => Promise<void>;
   cancel: () => Promise<void>;
@@ -898,7 +899,9 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     /** `/tidy`: Kitty grades the chats and this turn proposes a tidy. */
     tidy = false,
     /** `/schedule`: this turn proposes a scheduled task. */
-    schedule = false
+    schedule = false,
+    /** `/ssh`: this chat works on the server the request names. */
+    ssh = false
   ): Promise<boolean> => {
     const trimmed = text;
     // Captured before ANY await — see the note above. This is also what makes
@@ -1002,6 +1005,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         ...(research ? [{ name: 'Deep research instructions', kind: 'document' as const }] : []),
         ...(tidy ? [{ name: 'Tidy candidates', kind: 'document' as const }] : []),
         ...(schedule ? [{ name: 'Scheduling instructions', kind: 'document' as const }] : []),
+        ...(ssh ? [{ name: 'Server instructions', kind: 'document' as const }] : []),
       ];
 
       const userMsg: Message = {
@@ -1068,7 +1072,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         research ? { max_turns: research.maxTurns } : undefined,
         critique,
         tidy,
-        schedule
+        schedule,
+        ssh
       );
       // A turn that carried attachments just widened the session's grant set
       // daemon-side. Re-read it now, before the model's first tool call, or
@@ -2227,6 +2232,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         research?: { maxTurns: number | null };
         tidy?: boolean;
         schedule?: boolean;
+        ssh?: boolean;
       }
     ) => {
       const trimmed = text.trim();
@@ -2234,6 +2240,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       const research = opts?.research;
       const tidy = opts?.tidy ?? false;
       const schedule = opts?.schedule ?? false;
+      const ssh = opts?.ssh ?? false;
       // `/critique` starts one; the next message answers its brief and runs it.
       const critique: 'start' | 'continue' | undefined = opts?.critique
         ? 'start'
@@ -2244,6 +2251,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       if (research && !trimmed) return;
       // So does a scheduled task: `/schedule` alone has nothing to schedule.
       if (schedule && !trimmed) return;
+      // Nor does `/ssh` alone say what to do on the server.
+      if (ssh && !trimmed) return;
       // `/debate` and `/critique` alone are requests too: the brief says what to do.
       if (
         sendInFlight ||
@@ -2258,7 +2267,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // and enqueue two prompts.
       sendInFlight = true;
       try {
-        await doSend(trimmed, undefined, debate, research, critique, tidy, schedule);
+        await doSend(trimmed, undefined, debate, research, critique, tidy, schedule, ssh);
       } finally {
         sendInFlight = false;
       }

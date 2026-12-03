@@ -1,5 +1,6 @@
 import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
 import { parseScheduleCommand } from '@/lib/schedule';
+import { parseSshCommand } from '@/lib/ssh';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { hasSomethingToSend, useChatStore } from '@/stores/chatStore';
@@ -62,6 +63,7 @@ export function Composer({
       research?: { maxTurns: number | null };
       tidy?: boolean;
       schedule?: boolean;
+      ssh?: boolean;
     }
   ) => void;
   onStop: () => void;
@@ -178,6 +180,15 @@ ${prefill}`
     const research = parseResearchCommand(value);
     const tidy = parseTidyCommand(value);
     const schedule = parseScheduleCommand(value);
+    const ssh = isAndroid() ? null : parseSshCommand(value);
+    if (ssh !== null) {
+      // `/ssh` alone has nothing to do: the hint says what to add.
+      if (!ssh || disabled || readOnly || sendBlocked) return;
+      onSend(ssh, { ssh: true });
+      setText('');
+      resetTextareaHeight();
+      return;
+    }
     if (schedule !== null) {
       // `/schedule` alone has nothing to schedule: the hint says what to add.
       if (!schedule || disabled || readOnly || sendBlocked) return;
@@ -316,6 +327,7 @@ ${prefill}`
   const researching = !slashOpen && parseResearchCommand(text) !== null;
   const tidying = !slashOpen && parseTidyCommand(text) !== null;
   const scheduling = !slashOpen && parseScheduleCommand(text) !== null;
+  const sshing = !slashOpen && !isAndroid() && parseSshCommand(text) !== null;
 
   return (
     <div className="composer">
@@ -357,6 +369,12 @@ ${prefill}`
           Deep research: say what to research and what to produce. Add turns=N to set the budget
           (default {DEFAULT_RESEARCH_TURNS}: two research waves, a critique, the write-up). You
           approve the plan before it starts.
+        </div>
+      )}
+      {sshing && (
+        <div className="composer-hint" role="status">
+          Server: name the server (if you have more than one) and say what to look at or change. The
+          model looks around first; you approve its plan and every script before it runs.
         </div>
       )}
       {scheduling && (

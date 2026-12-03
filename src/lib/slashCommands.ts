@@ -43,6 +43,14 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     takesText: true,
   },
   {
+    name: 'ssh',
+    args: '[server] what to do there',
+    description:
+      'Inspect a server and change it with scripts. You approve the plan and each script.',
+    takesText: true,
+    desktopOnly: true,
+  },
+  {
     name: 'tidy',
     args: '[what to keep or clear]',
     description: 'Suggest old chats to delete. You approve the list first.',

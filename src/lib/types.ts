@@ -1148,6 +1148,7 @@ export interface OverlayPromptRequest {
   critique?: 'start' | 'continue' | null;
   tidy?: boolean | null;
   schedule?: boolean | null;
+  ssh?: boolean | null;
   raw_prompt?: string | null;
 }
 

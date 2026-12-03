@@ -18,11 +18,15 @@ const MAX_PENDING_AGE: Duration = Duration::from_secs(3600);
 /// user. `submit_research_plan` asks them to approve, revise or reject a
 /// research plan (`crate::research`); `propose_tidy` a list of chats to
 /// delete (`crate::tidy`); `propose_schedule` a scheduled task
-/// (`crate::schedule_draft`).
+/// (`crate::schedule_draft`); `/ssh`'s three tools (`crate::ssh_draft`), which
+/// the client answers only after it has run what they ask for.
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "submit_research_plan",
     "propose_tidy",
     "propose_schedule",
+    "ssh_inspect",
+    "propose_ssh_plan",
+    "run_ssh_script",
 ];
 
 /// How long an always-ask call waits for its answer. Longer than an ordinary
