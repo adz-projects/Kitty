@@ -24,6 +24,7 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "submit_research_plan",
     "propose_tidy",
     "propose_schedule",
+    "propose_schedule_change",
     "ssh_inspect",
     "propose_ssh_plan",
     "run_ssh_script",

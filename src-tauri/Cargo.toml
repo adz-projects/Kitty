@@ -39,6 +39,7 @@ rand = "0.8"
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 base64 = "0.22"
+croner = "2.2"
 semver = "1"
 # The BigTiny V2 client crate -- discovery, app registration and SSE framing,
 # shared with the other V2 frontends so they cannot drift apart. Needed on

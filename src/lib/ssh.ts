@@ -110,6 +110,49 @@ export interface SshScriptView {
   notes: string[];
 }
 
+/** One line of a comparison (`ssh::diff::DiffLine`). */
+export interface DiffLine {
+  kind: 'same' | 'add' | 'del' | 'gap';
+  text: string;
+}
+
+/** What one of a script's files would change on the server
+    (`bigtiny::ssh::FileDiff`). */
+export interface FileDiff {
+  name: string;
+  /** Where it goes, as the server resolved it. */
+  path: string | null;
+  status: 'new' | 'changed' | 'same' | 'unreadable' | 'large' | 'binary' | 'unknown';
+  lines: DiffLine[];
+  added: number;
+  removed: number;
+}
+
+/** A file comparison's badge, in words. */
+export function diffLabel(d: FileDiff): string {
+  switch (d.status) {
+    case 'new':
+      return `New file, ${d.added} line${d.added === 1 ? '' : 's'}`;
+    case 'changed':
+      return `+${d.added} \u2212${d.removed}`;
+    case 'same':
+      return 'Unchanged';
+    case 'unreadable':
+      return 'The current copy needs root to read';
+    case 'large':
+      return 'Too large to compare';
+    case 'binary':
+      return 'Not text';
+    default:
+      return 'Kitty cannot tell where this goes';
+  }
+}
+
+/** A diff line's leading mark, as a patch shows it. */
+export function diffMark(kind: DiffLine['kind']): string {
+  return kind === 'add' ? '+ ' : kind === 'del' ? '- ' : kind === 'gap' ? '\u22ef ' : '  ';
+}
+
 /** What running something did (`ssh::run::Outcome`). */
 export interface SshOutcome {
   ok: boolean;

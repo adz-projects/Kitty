@@ -355,6 +355,7 @@ dependencies = [
  "bigtiny2_daemon",
  "bytes",
  "chrono",
+ "croner",
  "dashmap",
  "edgefirst-tflite",
  "futures",

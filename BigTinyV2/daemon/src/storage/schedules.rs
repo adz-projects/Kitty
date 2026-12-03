@@ -9,12 +9,18 @@ use crate::error::StorageError;
 pub const KIND_CRON: &str = "cron";
 pub const KIND_INTERVAL: &str = "interval";
 pub const KIND_ONCE: &str = "once";
+/// A 5-field crontab rule kept in the daemon's local time, driven like the
+/// timer kinds (a persisted `next_run_at`, so a run missed while the daemon
+/// was down is caught up once). Unlike `cron` it keeps its clock time across
+/// a daylight-saving change.
+pub const KIND_CALENDAR: &str = "calendar";
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct ScheduleRow {
     pub id: String,
     pub name: String,
-    /// Standard 5-field crontab, for `kind = "cron"`; `''` for the timer kinds.
+    /// Standard 5-field crontab, for `kind = "cron"` (UTC) and `"calendar"`
+    /// (local time); `''` for the timer kinds.
     pub cron: String,
     /// The prompt a firing sends as an ordinary turn.
     ///
@@ -28,7 +34,7 @@ pub struct ScheduleRow {
     /// Owning app. `NOT NULL`: a schedule runs a turn on one app's behalf,
     /// against its provider and its billing account.
     pub app_id: String,
-    /// `cron` | `interval` | `once`. See migration 025.
+    /// `cron` | `interval` | `once` | `calendar`. See migration 025.
     pub kind: String,
     /// For `interval`: seconds between runs.
     pub interval_secs: Option<i64>,
@@ -74,6 +80,9 @@ pub struct ScheduleSpec {
     /// When an `interval` schedule should first run, instead of one interval
     /// from now. Consumed when the timing is set; never stored.
     pub first_run_at: Option<String>,
+    /// Set the timing afresh even when it looks unchanged: an `interval`
+    /// schedule moved to a new `first_run_at`. Never stored.
+    pub reschedule: bool,
     pub hitl_timeout_secs: i64,
     pub enabled: bool,
 }
@@ -94,6 +103,7 @@ impl ScheduleSpec {
             system_prompt: row.system_prompt.clone(),
             cwd: row.cwd.clone(),
             first_run_at: None,
+            reschedule: false,
             hitl_timeout_secs: row.hitl_timeout_secs,
             enabled: row.enabled != 0,
         }

@@ -2,9 +2,10 @@
 // frontend goes through these typed wrappers (CLAUDE.md rule 2).
 
 import type { ResearchDetail } from './research';
-import type { SchedulePlanView } from './schedule';
+import type { ScheduleChangeView, SchedulePlanView, ScheduleSaved } from './schedule';
 import type {
   HostFacts,
+  FileDiff,
   SshKeyStatus,
   SshOutcome,
   SshOutputLine,
@@ -544,19 +545,28 @@ export const ipc = {
     invoke<void>('tidy_allow_reading', { sessionId, actionId, refs }),
   /** A proposed scheduled task, checked (`bigtiny::schedule::plan_view`). */
   previewSchedule: (args: unknown) => invoke<SchedulePlanView>('preview_schedule', { args }),
-  /** Save the proposed task and answer its approval. */
+  /** Save the proposed task and answer its approval; `runNow` also starts a
+      test run at once. */
   scheduleApply: (
     sessionId: string,
     actionId: string,
     providerId: string | null,
-    folder: string | null
+    folder: string | null,
+    runNow = false
   ) =>
-    invoke<{ id: string; name: string; when: string }>('schedule_apply', {
+    invoke<ScheduleSaved>('schedule_apply', {
       sessionId,
       actionId,
       providerId,
       folder,
+      runNow,
     }),
+  /** A proposed change to an existing task, checked against it. */
+  previewScheduleChange: (args: unknown) =>
+    invoke<ScheduleChangeView>('preview_schedule_change', { args }),
+  /** Make the proposed change and answer its approval; what was done. */
+  scheduleChangeApply: (sessionId: string, actionId: string) =>
+    invoke<string>('schedule_change_apply', { sessionId, actionId }),
   // `/ssh` and Settings → Remote hosts (`commands::ssh`).
   sshOverview: () => invoke<SshOverview>('ssh_overview'),
   sshAddExistingHost: (alias: string) => invoke<void>('ssh_add_existing_host', { alias }),
@@ -583,6 +593,9 @@ export const ipc = {
   sshScriptApply: (sessionId: string, actionId: string, password: string | null) =>
     invoke<SshOutcome>('ssh_script_apply', { sessionId, actionId, password }),
   sshScriptStop: (actionId: string) => invoke<boolean>('ssh_script_stop', { actionId }),
+  /** What a pending script's files would change on the server. */
+  sshScriptDiffs: (sessionId: string, actionId: string) =>
+    invoke<FileDiff[]>('ssh_script_diffs', { sessionId, actionId }),
   /** Delete these candidates' chats permanently, then the tidy chat. */
   tidyApply: (sessionId: string, actionId: string, refs: string[]) =>
     invoke<{ deleted: number; failed: number }>('tidy_apply', { sessionId, actionId, refs }),

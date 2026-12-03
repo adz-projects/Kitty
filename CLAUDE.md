@@ -290,15 +290,22 @@ engine-managed) and why mixing them is a bug.
   `lib/schedule.ts`, `SchedulePrompt`; engine
   `BigTinyV2/daemon/src/schedule_draft/`). A message starting
   `/schedule what, and when` marks the chat (the `schedule_draft` metadata
-  key, which is what offers the model `propose_schedule`) and sends a brief
-  with the date and time, the device's well-known folders and the rules for a
-  plan: self-contained run instructions, a local first run, a fixed repeat,
-  the folder it works in, and never deleting the user's files unasked. The
+  key, which is what offers the model its tools) and sends a brief with the
+  date and time, the device's well-known folders, the app's existing tasks
+  and the rules for a plan: self-contained run instructions, the folder it
+  works in, never deleting the user's files unasked, and a repeat that is
+  either a calendar rule (a 5-field crontab in local time, the engine's
+  `calendar` kind: weekdays, the 1st of the month, the last Friday; it keeps
+  its clock time across a daylight-saving change) or a fixed interval. The
   model proposes through `propose_schedule` (an always-ask tool), shown as a
-  card with the time in words, the folder (Change…), the setup it runs on
-  (the chat's by default) and Approve, Revise and Reject. Approving re-checks
-  the plan from Kitty's own copy of the call, creates the task like Settings
-  does, records it on the chat for the tool's result, and answers the call.
+  card with the time in words and the next runs, the folder (Change…), the
+  setup it runs on (the chat's by default) and Approve, Approve and try it
+  now (a test run at once, opened in its own window on desktop), Revise and
+  Reject. Approving re-checks the plan from Kitty's own copy of the call,
+  creates the task like Settings does, records it on the chat for the tool's
+  result, and answers the call. The same chat edits, pauses, resumes or
+  deletes an existing task through `propose_schedule_change` (also
+  always-ask), whose card shows only what changes.
 - **Servers over SSH** (`ssh/`, `bigtiny/ssh.rs`, `commands/ssh.rs`,
   `lib/ssh.ts`, `SshPrompts`, `components/settings/RemoteHosts.tsx`; engine
   `BigTinyV2/daemon/src/ssh_draft/`). Desktop only, for Linux and macOS
@@ -319,7 +326,11 @@ engine-managed) and why mixing them is a bug.
   and a sudo password box when the host needs one. Run saves a copy under
   `<chat>/ssh-runs/`, makes a `mktemp -d` folder on the server, `scp`s the
   files in, runs `bash -n` and then the script (`sudo -n` or `sudo -S`),
-  streams the output (`ssh://output`, with Stop), and removes the folder.
+  streams the output (`ssh://output`), and removes the folder. Before Run,
+  the card compares each file the script installs with the server's copy
+  (`ssh/diff.rs`, one read-only connection) and shows the changed lines.
+  Stop ends the script's process group on the server (its pid is recorded as
+  it starts), not just the connection.
 - **Scheduled tasks** (`commands/scheduled_tasks.rs` over `/api/schedules`,
   `components/settings/ScheduledTasks.tsx`) — instructions the engine runs
   later, once or on an interval, on a chosen provider card with its system

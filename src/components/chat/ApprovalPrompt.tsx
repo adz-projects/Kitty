@@ -2,8 +2,8 @@ import type { PendingApproval } from '@/lib/types';
 import { useApprovalStore } from '@/stores/approvalStore';
 import { RESEARCH_PLAN_TOOL } from '@/lib/research';
 import { ResearchPlanPrompt } from './ResearchPlanPrompt';
-import { SCHEDULE_TOOL } from '@/lib/schedule';
-import { SchedulePrompt } from './SchedulePrompt';
+import { SCHEDULE_CHANGE_TOOL, SCHEDULE_TOOL } from '@/lib/schedule';
+import { ScheduleChangePrompt, SchedulePrompt } from './SchedulePrompt';
 import { SSH_INSPECT_TOOL, SSH_PLAN_TOOL, SSH_RUN_TOOL } from '@/lib/ssh';
 import { SshCommandPrompt, SshPlanPrompt, SshScriptPrompt } from './SshPrompts';
 import { TIDY_TOOL } from '@/lib/tidy';
@@ -43,6 +43,9 @@ export function ApprovalPrompt({
   }
   if (approval.tool_name === SCHEDULE_TOOL) {
     return <SchedulePrompt approval={approval} inline={inline} />;
+  }
+  if (approval.tool_name === SCHEDULE_CHANGE_TOOL) {
+    return <ScheduleChangePrompt approval={approval} inline={inline} />;
   }
   if (approval.tool_name === SSH_PLAN_TOOL) {
     return <SshPlanPrompt approval={approval} inline={inline} />;

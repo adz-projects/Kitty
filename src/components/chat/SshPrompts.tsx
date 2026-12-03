@@ -3,7 +3,10 @@ import type { PendingApproval } from '@/lib/types';
 import { ipc, onSshOutput } from '@/lib/ipc';
 import {
   appendOutput,
+  diffLabel,
+  diffMark,
   needsPassword,
+  type FileDiff,
   type SshOutcome,
   type SshPlanView,
   type SshScriptView,
@@ -208,18 +211,31 @@ export function SshScriptPrompt({
   const [lines, setLines] = useState<string[]>([]);
   const [result, setResult] = useState<SshOutcome | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [diffs, setDiffs] = useState<FileDiff[] | null>(null);
+  const [diffError, setDiffError] = useState<string | null>(null);
   const outputRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
     let live = true;
     ipc
       .previewSshScript(approval.session_id, approval.tool_args)
-      .then((v) => live && setView(v))
+      .then((v) => {
+        if (!live) return;
+        setView(v);
+        // Compare the files with the server's copies (one read-only
+        // connection). The card works without it.
+        if (v.files.length > 0 && v.problems.length === 0) {
+          ipc
+            .sshScriptDiffs(approval.session_id, approval.action_id)
+            .then((d) => live && setDiffs(d))
+            .catch((e) => live && setDiffError(String(e)));
+        }
+      })
       .catch(() => live && setLoadFailed(true));
     return () => {
       live = false;
     };
-  }, [approval.session_id, approval.tool_args]);
+  }, [approval.session_id, approval.action_id, approval.tool_args]);
 
   useEffect(() => {
     const un = onSshOutput((e) => {
@@ -281,6 +297,37 @@ export function SshScriptPrompt({
             <summary>run.sh</summary>
             <pre className="approval-cmd ssh-script">{view.script}</pre>
           </details>
+          {diffs && diffs.length > 0 && (
+            <div className="ssh-diffs">
+              <span className="muted">What its files change on the server</span>
+              {diffs.map((d) => (
+                <details key={`${d.name}:${d.path ?? ''}`} open={d.status === 'changed'}>
+                  <summary>
+                    <code>{d.path ?? d.name}</code>
+                    <span className={`ssh-diff-badge ssh-diff-${d.status}`}>{diffLabel(d)}</span>
+                  </summary>
+                  {d.lines.length > 0 && (
+                    <pre className="ssh-diff">
+                      {d.lines.map((l, i) => (
+                        <span key={i} className={`ssh-diff-line ssh-diff-${l.kind}`}>
+                          {diffMark(l.kind)}
+                          {l.text}
+                        </span>
+                      ))}
+                    </pre>
+                  )}
+                </details>
+              ))}
+            </div>
+          )}
+          {view.files.length > 0 && !diffs && !diffError && (
+            <p className="muted approval-note">Comparing its files with the server…</p>
+          )}
+          {diffError && (
+            <p className="muted approval-note">
+              Kitty could not compare its files with the server: {diffError}
+            </p>
+          )}
           {view.files.map((f) => (
             <details key={f.name}>
               <summary>{f.name}</summary>
@@ -319,7 +366,7 @@ export function SshScriptPrompt({
           <button
             onKeyDown={noEnter}
             onClick={() => void ipc.sshScriptStop(approval.action_id)}
-            title="Ends the connection. A command already running on the server may finish anyway."
+            title="Ends the script on the server (and anything it started), then the connection."
           >
             Stop
           </button>

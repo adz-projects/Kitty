@@ -50,12 +50,8 @@ function toDatetimeLocalValue(iso: string): string {
 }
 
 function scheduleSummary(task: ScheduledTask): string {
-  const next = task.next_fire ? new Date(task.next_fire).toLocaleString() : null;
-  if (task.schedule.kind === 'one_shot') {
-    return next ? `Once, ${next}` : 'Once (done)';
-  }
-  const { amount, unit } = secondsToAmountUnit(task.schedule.interval_secs);
-  return `Every ${amount} ${unit}${next ? ` · next ${next}` : ''}`;
+  if (task.schedule.kind === 'one_shot' && !task.next_fire) return 'Once (done)';
+  return task.when;
 }
 
 interface FormState {
@@ -64,8 +60,10 @@ interface FormState {
   cwd: string;
   /** Empty = the default card when it fires. */
   providerId: string;
-  kind: 'one_shot' | 'recurring';
+  kind: Schedule['kind'];
   oneShotAt: string; // datetime-local value
+  /** A calendar rule: minute hour day-of-month month weekday. */
+  rule: string;
   intervalAmount: number;
   intervalUnit: IntervalUnit;
   enabled: boolean;
@@ -80,6 +78,7 @@ function blankForm(): FormState {
     providerId: '',
     kind: 'one_shot',
     oneShotAt: toDatetimeLocalValue(in5min.toISOString()),
+    rule: '0 9 * * 1-5',
     intervalAmount: 1,
     intervalUnit: 'hours',
     enabled: true,
@@ -98,6 +97,7 @@ function formFromTask(task: ScheduledTask): FormState {
     providerId: task.provider_id ?? '',
     kind: task.schedule.kind,
     oneShotAt: toDatetimeLocalValue(task.next_fire ?? new Date().toISOString()),
+    rule: task.schedule.kind === 'calendar' ? task.schedule.cron : '0 9 * * 1-5',
     intervalAmount: amount,
     intervalUnit: unit,
     enabled: task.enabled,
@@ -171,10 +171,12 @@ export function ScheduledTasks() {
       const schedule: Schedule =
         form.kind === 'one_shot'
           ? { kind: 'one_shot' }
-          : {
-              kind: 'recurring',
-              interval_secs: intervalSecs,
-            };
+          : form.kind === 'calendar'
+            ? { kind: 'calendar', cron: form.rule.trim() }
+            : {
+                kind: 'recurring',
+                interval_secs: intervalSecs,
+              };
       if (form.kind === 'one_shot') {
         // The datetime-local input is user-editable and can be cleared to ''
         // — new Date('') is Invalid Date and .toISOString() throws a
@@ -389,9 +391,33 @@ export function ScheduledTasks() {
                 />
                 <span>Recurring</span>
               </label>
+              <label className="check">
+                <input
+                  type="radio"
+                  name="schedule-kind"
+                  checked={form.kind === 'calendar'}
+                  onChange={() => setForm({ ...form, kind: 'calendar' })}
+                />
+                <span>On a calendar</span>
+              </label>
             </div>
           </div>
-          {form.kind === 'one_shot' ? (
+          {form.kind === 'calendar' ? (
+            <div className="field">
+              <span>Calendar rule</span>
+              <input
+                value={form.rule}
+                spellCheck={false}
+                onChange={(e) => setForm({ ...form, rule: e.target.value })}
+                style={{ fontFamily: 'var(--mono)' }}
+              />
+              <small className="muted">
+                Minute, hour, day of the month, month, weekday, in local time: 0 9 * * 1-5 is
+                weekdays at 09:00, 30 8 1 * * the 1st of each month at 08:30, 0 17 * * 5L the last
+                Friday of each month. Or ask for it in a chat with /schedule.
+              </small>
+            </div>
+          ) : form.kind === 'one_shot' ? (
             <div className="field">
               <span>Run at</span>
               <input

@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::bigtiny::turn_text::InlineDocument;
+use crate::ssh::diff::{self, DiffLine, Remote};
 use crate::ssh::hosts::{self, ConfigEntry, KittyHost, SudoMode};
 use crate::ssh::run::{self, Outcome};
 use crate::ssh::{exe, readonly};
@@ -538,6 +539,94 @@ pub async fn preview_script(
         .to_string();
     let host = hosts::kitty_host(&alias);
     Ok(script_view(args, host.as_ref(), &alias))
+}
+
+/// What one of a script's files would change on the server.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDiff {
+    pub name: String,
+    /// Where it goes, as the server resolved it; `None` when the script does
+    /// not say plainly.
+    pub path: Option<String>,
+    /// `new`, `changed`, `same`, `unreadable` (the login user cannot read
+    /// the current copy), `large` (too large to compare), `binary`, or
+    /// `unknown` (Kitty cannot tell where it goes).
+    pub status: &'static str,
+    /// The changed lines with their context, for `changed`.
+    pub lines: Vec<DiffLine>,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl FileDiff {
+    fn just(name: String, path: Option<String>, status: &'static str) -> Self {
+        Self {
+            name,
+            path,
+            status,
+            lines: Vec::new(),
+            added: 0,
+            removed: 0,
+        }
+    }
+}
+
+/// What the files of the pending `run_ssh_script` behind `action_id` would
+/// change: where the script installs each, compared with the server's copy
+/// (read in one read-only connection, as root only where sudo needs no
+/// password and the script runs as root anyway).
+pub async fn script_diffs(
+    app: &AppHandle,
+    session_id: &str,
+    action_id: &str,
+) -> Result<Vec<FileDiff>, String> {
+    let args = pending_args(app, session_id, action_id, RUN_TOOL)?;
+    let host = host_of(app, session_id).await?;
+    let view = script_view(&args, Some(&host), &host.alias);
+    let names: Vec<String> = view.files.iter().map(|f| f.name.clone()).collect();
+    let targets = diff::targets(&view.script, &names);
+    let known: Vec<(String, String)> = targets
+        .iter()
+        .filter_map(|(n, d)| Some((n.clone(), d.clone()?)))
+        .collect();
+    let as_root = view.as_root && host.sudo == SudoMode::Nopasswd;
+    let mut remote = diff::fetch(&host.alias, &known, as_root).await?.into_iter();
+    let mut out = Vec::new();
+    for (name, dest) in targets {
+        let content = view
+            .files
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.content.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        let Some(dest) = dest else {
+            out.push(FileDiff::just(name, None, "unknown"));
+            continue;
+        };
+        out.push(match remote.next().flatten() {
+            None => FileDiff::just(name, Some(dest), "unknown"),
+            Some(Remote::Missing { path }) => FileDiff {
+                added: content.lines().count(),
+                ..FileDiff::just(name, Some(path), "new")
+            },
+            Some(Remote::Unreadable { path }) => FileDiff::just(name, Some(path), "unreadable"),
+            Some(Remote::Large { path }) => FileDiff::just(name, Some(path), "large"),
+            Some(Remote::File { path, bytes }) => match String::from_utf8(bytes) {
+                Err(_) => FileDiff::just(name, Some(path), "binary"),
+                Ok(old) => match diff::line_diff(&old.replace("\r\n", "\n"), &content) {
+                    None => FileDiff::just(name, Some(path), "large"),
+                    Some(lines) if lines.is_empty() => FileDiff::just(name, Some(path), "same"),
+                    Some(lines) => FileDiff {
+                        added: lines.iter().filter(|l| l.kind == "add").count(),
+                        removed: lines.iter().filter(|l| l.kind == "del").count(),
+                        lines,
+                        ..FileDiff::just(name, Some(path), "changed")
+                    },
+                },
+            },
+        });
+    }
+    Ok(out)
 }
 
 /// A short, safe folder-name piece from a script's purpose.

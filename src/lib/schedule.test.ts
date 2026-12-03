@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultSetup, parseScheduleCommand, problemsNote } from './schedule';
+import { changeLabels, defaultSetup, parseScheduleCommand, problemsNote } from './schedule';
 
 describe('parseScheduleCommand', () => {
   it('takes what follows the command', () => {
@@ -30,5 +30,15 @@ describe('problemsNote', () => {
     expect(problemsNote(['It has no name.', 'It is in the past.'])).toBe(
       'Please fix: It has no name. It is in the past.'
     );
+  });
+});
+
+describe('changeLabels', () => {
+  it('names each kind of change', () => {
+    expect(changeLabels('pause').approve).toBe('Approve and pause');
+    expect(changeLabels('resume').title).toBe('Resume scheduled task');
+    expect(changeLabels('delete').approve).toBe('Approve and delete');
+    expect(changeLabels('update').title).toBe('Change scheduled task');
+    expect(changeLabels('').approve).toBe('Approve the change');
   });
 });

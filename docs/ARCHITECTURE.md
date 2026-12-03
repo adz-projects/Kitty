@@ -67,8 +67,10 @@ lib.rs (app setup, window creation, generate_handler! list;
   │     research.rs    `/deepresearch`: starts an engine research run, whose
   │                     turn-0 instructions ride with the brief; reads/stops runs
   │     schedule.rs    `/schedule`: marks the chat, sends the brief (date, folders,
-  │                     rules); checks a `propose_schedule` plan and saves it as a
-  │                     scheduled task on approval
+  │                     existing tasks, rules); checks a `propose_schedule` plan
+  │                     (calendar rule or interval, in words) and saves it on
+  │                     approval, with an optional test run; checks and applies a
+  │                     `propose_schedule_change` (update, pause, resume, delete)
   │     ssh.rs         `/ssh`: marks the chat with its server, sends the brief;
   │                     runs `ssh_inspect` reads unasked, the plan card, and
   │                     approved scripts (copy + log in <chat>/ssh-runs/), then
@@ -115,7 +117,10 @@ lib.rs (app setup, window creation, generate_handler! list;
   │                     install window, connection probe
   │     readonly.rs    whether an inspect command only reads
   │     run.rs         one command, or a script: mktemp, scp, bash -n, run
-  │                     (sudo -n / -S), streamed output, Stop [desktop]
+  │                     (sudo -n / -S), streamed output, Stop that ends the
+  │                     script's process group on the server [desktop]
+  │     diff.rs        where a script installs its files, the server's copies
+  │                     (read-only), and the changed lines for the card
   │
   ├─► commands/                              #[tauri::command] handlers — thin
   │     session/ provider.rs export.rs scheduled_tasks.rs v1_import.rs

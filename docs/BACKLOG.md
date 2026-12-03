@@ -9,11 +9,6 @@ Nothing open.
 
 ## Noted for later
 
-- **`/ssh`: Stop ends the connection, not the remote command.** Scripts run
-  without a terminal, so killing the local `ssh` does not reliably signal
-  the script on the server; a long `apt` or `docker pull` may finish anyway.
-  Running scripts under `setsid` with their PID recorded, and a Stop that
-  connects again to kill that process group, would fix it.
 - **`/ssh` and command-limited sudoers.** `as_root` runs the whole script
   with `sudo bash`, so it needs sudo rights to bash (full root). A host whose
   sudoers allows only some commands (`apt-get`, `systemctl`) works only with
@@ -27,14 +22,11 @@ Nothing open.
   a PowerShell lane: its own brief, `.ps1` scripts, a temp folder under
   `$env:TEMP`, elevation instead of sudo, and its own read-only list.
 
-- **Weekly and daily tasks keep their clock time across a DST change.**
-  Kitty's tasks are the engine's `once` and `interval` kinds, so a task from
-  `/schedule` (or Settings) that runs "every Friday at 12:00" is a 7-day
-  interval and runs at 11:00 or 13:00 after the clocks change. The engine's
-  `cron` kind runs in UTC, so it drifts the same way. A fix is a local-time
-  calendar kind in the engine (weekday + time, in a named time zone), which
-  would also let `/schedule` express "the first of each month" and "weekdays
-  only", which the brief now tells the model to decline.
+- **`/ssh`: a diff for files a script edits in place.** The script card
+  compares the files a script installs (`install`, `cp`, `mv`, `cat >`) with
+  the server's copies (`ssh::diff`). A change made by `sed -i`, `tee -a` or a
+  heredoc is not compared; the brief steers the model to whole files, so
+  this is rare.
 
 - **"Remember this" on an attachment or paste (overnight intake).** A
   document the user marks should go into Memorabilia without waiting for its

@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 
 /// `OneShot` fires once then disables itself. `Recurring` re-fires every
 /// `interval_secs`; a run missed while the engine was down is caught up once
-/// when it starts, not once per missed interval.
+/// when it starts, not once per missed interval. `Calendar` runs whenever a
+/// 5-field crontab rule matches in local time (the engine's `calendar` kind),
+/// so it keeps its clock time across a daylight-saving change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Schedule {
     OneShot,
     Recurring { interval_secs: u64 },
+    Calendar { cron: String },
 }
 
 /// A scheduled instruction as an older Kitty stored it. Firing meant a
@@ -91,7 +94,7 @@ mod tests {
         let back: ScheduledTask = serde_json::from_str(&text).unwrap();
         match back.schedule {
             Schedule::Recurring { interval_secs } => assert_eq!(interval_secs, 3600),
-            Schedule::OneShot => panic!("expected Recurring"),
+            _ => panic!("expected Recurring"),
         }
         assert_eq!(
             back.model_id.as_deref(),

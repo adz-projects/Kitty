@@ -2121,6 +2121,15 @@ body:has(.overlay-root) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.schedule-facts dd {
+  flex-wrap: wrap;
+}
+.schedule-next-runs {
+  flex-basis: 100%;
+  margin: 0;
+  padding-left: 1.2em;
+  font-size: var(--fs-sm-plus);
+}
 .schedule-problems {
   margin: 0;
   padding-left: 1.2em;
@@ -2169,6 +2178,51 @@ body:has(.overlay-root) {
   font-size: var(--fs-sm-plus);
   white-space: pre-wrap;
   word-break: break-word;
+}
+/* What a script's files change on the server (SshScriptPrompt). */
+.ssh-diffs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ssh-diffs summary code {
+  font-family: var(--mono);
+}
+.ssh-diff-badge {
+  margin-left: 8px;
+  font-size: var(--fs-sm-plus);
+  color: var(--text-muted);
+}
+.ssh-diff-badge.ssh-diff-new,
+.ssh-diff-badge.ssh-diff-changed {
+  color: var(--accent);
+}
+.ssh-diff {
+  margin: 4px 0 0;
+  padding: 6px 0;
+  max-height: 320px;
+  overflow: auto;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: var(--fs-sm-plus);
+}
+.ssh-diff-line {
+  display: block;
+  padding: 0 8px;
+  white-space: pre;
+}
+.ssh-diff-line.ssh-diff-add {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.ssh-diff-line.ssh-diff-del {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.ssh-diff-line.ssh-diff-gap {
+  color: var(--text-muted);
+  font-style: italic;
 }
 .ssh-password {
   display: flex;

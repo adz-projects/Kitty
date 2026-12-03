@@ -445,7 +445,11 @@ export interface FolderData {
 
 /** Mirrors `config::scheduled_tasks::Schedule` — a Rust internally-tagged
     enum, so the discriminant lives in `kind`. */
-export type Schedule = { kind: 'one_shot' } | { kind: 'recurring'; interval_secs: number };
+export type Schedule =
+  | { kind: 'one_shot' }
+  | { kind: 'recurring'; interval_secs: number }
+  /** A 5-field crontab rule in local time. */
+  | { kind: 'calendar'; cron: string };
 
 /** A task the engine runs on schedule. Mirrors
     `commands::scheduled_tasks::TaskView`. Times are ISO 8601. */
@@ -457,6 +461,8 @@ export interface ScheduledTask {
   /** The card it runs on; `null` = the default card when it fires. */
   provider_id: string | null;
   schedule: Schedule;
+  /** When it runs, in words. */
+  when: string;
   /** When it next runs, if it will. */
   next_fire: string | null;
   enabled: boolean;

@@ -24,7 +24,7 @@ use crate::state::AppState;
 /// How long a scheduled run waits for an approval (decision #7).
 const RUN_APPROVAL_TIMEOUT_SECS: i64 = 600;
 
-fn emit_changed(app: &AppHandle) {
+pub(crate) fn emit_changed(app: &AppHandle) {
     let _ = app.emit("scheduled_tasks://changed", ());
 }
 
@@ -38,6 +38,8 @@ pub struct TaskView {
     /// The card it runs on; `None` = the default card when it fires.
     pub provider_id: Option<String>,
     pub schedule: Schedule,
+    /// When it runs, in words.
+    pub when: String,
     /// When it next runs, if it will.
     pub next_fire: Option<String>,
     pub enabled: bool,
@@ -62,16 +64,20 @@ fn view_of(row: &Value) -> Option<TaskView> {
         "interval" => Schedule::Recurring {
             interval_secs: row.get("interval_secs").and_then(|v| v.as_u64())?,
         },
+        "calendar" => Schedule::Calendar { cron: s("cron")? },
         _ => return None,
     };
+    let next_fire = s("next_run_at").or_else(|| s("run_at"));
+    let when = crate::bigtiny::schedule::describe_schedule(&schedule, next_fire.as_deref());
     Some(TaskView {
         id: s("id")?,
         name: s("name").unwrap_or_default(),
         prompt: s("prompt").unwrap_or_default(),
         cwd: s("cwd"),
         provider_id: s("provider_id"),
-        next_fire: s("next_run_at").or_else(|| s("run_at")),
+        next_fire,
         schedule,
+        when,
         enabled: row.get("enabled").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
         last_run_at: s("last_run_at"),
         last_status: s("last_status"),
@@ -91,6 +97,10 @@ fn timing(schedule: &Schedule, first_fire: DateTime<Local>) -> Value {
             "kind": "interval",
             "interval_secs": interval_secs,
             "first_run_at": first_fire.to_rfc3339(),
+        }),
+        Schedule::Calendar { cron } => json!({
+            "kind": "calendar",
+            "cron": cron,
         }),
     }
 }
@@ -123,6 +133,14 @@ fn card_fields(app: &AppHandle, provider_id: Option<&str>) -> Result<Value, Stri
             "system_prompt": crate::config::providers::default_system_prompt(),
         }),
     })
+}
+
+/// A calendar rule must be one Kitty can read and describe.
+fn check_schedule(schedule: &Schedule) -> Result<(), String> {
+    match schedule {
+        Schedule::Calendar { cron } => crate::bigtiny::schedule::check_rule(cron.trim()),
+        _ => Ok(()),
+    }
 }
 
 fn merge(into: &mut Value, from: Value) {
@@ -170,6 +188,7 @@ pub async fn create_scheduled_task(
     if prompt.is_empty() {
         return Err("Prompt can't be empty.".into());
     }
+    check_schedule(&schedule)?;
     let mut body = json!({
         "name": name,
         "prompt": prompt,
@@ -205,22 +224,69 @@ pub async fn update_scheduled_task(
     next_fire: DateTime<Local>,
     enabled: bool,
 ) -> Result<(), String> {
+    update_task(
+        &app,
+        &id,
+        TaskEdit {
+            name,
+            prompt,
+            cwd,
+            provider_id,
+            schedule,
+            next_fire,
+            enabled,
+            reschedule: false,
+        },
+    )
+    .await
+}
+
+/// A task's whole definition, as an edit saves it.
+pub(crate) struct TaskEdit {
+    pub name: String,
+    pub prompt: String,
+    pub cwd: Option<String>,
+    pub provider_id: Option<String>,
+    pub schedule: Schedule,
+    pub next_fire: DateTime<Local>,
+    pub enabled: bool,
+    /// Move the next run to `next_fire` even when the repeat is unchanged
+    /// (the engine otherwise keeps it where it was).
+    pub reschedule: bool,
+}
+
+/// Save an edited task.
+pub(crate) async fn update_task(app: &AppHandle, id: &str, edit: TaskEdit) -> Result<(), String> {
+    let TaskEdit {
+        name,
+        prompt,
+        cwd,
+        provider_id,
+        schedule,
+        next_fire,
+        enabled,
+        reschedule,
+    } = edit;
+    check_schedule(&schedule)?;
     let mut body = json!({
         "name": name.trim(),
         "prompt": prompt.trim(),
         "enabled": enabled,
     });
+    if reschedule {
+        body["reschedule"] = json!(true);
+    }
     if let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) {
         body["cwd"] = json!(cwd.replace('\\', "/"));
     }
     merge(&mut body, timing(&schedule, next_fire));
-    merge(&mut body, card_fields(&app, provider_id.as_deref())?);
-    let client = ensure_client(&app)?;
+    merge(&mut body, card_fields(app, provider_id.as_deref())?);
+    let client = ensure_client(app)?;
     client
         .patch_json(&format!("/api/schedules/{id}"), &body)
         .await?;
-    emit_changed(&app);
-    sync_android_schedule_wake(&app).await;
+    emit_changed(app);
+    sync_android_schedule_wake(app).await;
     Ok(())
 }
 
@@ -406,6 +472,16 @@ mod tests {
         assert!(!v.enabled);
 
         assert!(view_of(&json!({"id": "c", "kind": "cron", "cron": "0 9 * * *"})).is_none());
+        let cal = view_of(&json!({"id": "k", "kind": "calendar", "cron": "0 9 * * 1-5",
+                                  "enabled": 1, "next_run_at": "2026-12-07T09:00:00Z"}))
+        .unwrap();
+        assert_eq!(
+            cal.schedule,
+            Schedule::Calendar {
+                cron: "0 9 * * 1-5".into()
+            }
+        );
+        assert!(cal.when.starts_with("Every weekday at 09:00"), "{}", cal.when);
     }
 
     #[test]
@@ -416,5 +492,13 @@ mod tests {
         assert_eq!(t["kind"], "interval");
         assert_eq!(t["interval_secs"], 60);
         assert!(t["first_run_at"].is_string());
+        let c = timing(
+            &Schedule::Calendar {
+                cron: "0 9 1 * *".into(),
+            },
+            at,
+        );
+        assert_eq!(c["kind"], "calendar");
+        assert_eq!(c["cron"], "0 9 1 * *");
     }
 }

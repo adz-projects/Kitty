@@ -243,6 +243,18 @@ command or script>` key before answering `allow`; the tool reports that
 result and removes the key. An engine without the server makes `/ssh` refuse
 with the "engine is older" message.
 
+Also additive: a fourth schedule kind, `calendar`: `cron` holds a 5-field
+crontab rule evaluated in the daemon's local time (`croner`), driven like the
+timer kinds from a persisted `next_run_at`, so it keeps its clock time across
+a daylight-saving change and a run missed while the daemon was down is caught
+up once (the `cron` kind stays UTC and unreplayed). `PATCH /api/schedules/{id}`
+takes `"reschedule": true` to move an `interval` schedule to a new
+`first_run_at` (without it an unchanged repeat keeps its next run). The
+`schedule` server gains `propose_schedule_change` (always-ask), whose result
+is the client's record under the marker's `changed` key, read and removed;
+`propose_schedule`'s `repeat` may be `{"cron": ...}` and its `first_run` is
+optional with one.
+
 ## Ollama — **HISTORICAL, no longer a dependency**
 
 Kitty managed an Ollama process through Phase 2a. Phase 2b removed it

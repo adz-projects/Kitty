@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use dashmap::DashMap;
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -10,7 +10,7 @@ use crate::agent::Agent;
 use crate::error::SchedulerError;
 use crate::server::events::{SSEEvent, SSEEventType};
 use crate::storage::execution;
-use crate::storage::schedules::{self, ScheduleRow, ScheduleSpec, KIND_CRON, KIND_INTERVAL, KIND_ONCE};
+use crate::storage::schedules::{self, ScheduleRow, ScheduleSpec, KIND_CALENDAR, KIND_CRON, KIND_INTERVAL, KIND_ONCE};
 use crate::storage::sessions;
 
 /// Shortest interval an `interval` schedule may use. A tighter loop is a
@@ -23,7 +23,7 @@ pub const MAX_HITL_TIMEOUT_SECS: i64 = 3600;
 
 /// Ports `plugins/bigtiny/bigtiny/scheduler/scheduler.py`, and extends it.
 ///
-/// Three kinds of schedule (migration 025):
+/// Four kinds of schedule (migration 025, plus `calendar`):
 ///
 /// * `cron` -- `tokio-cron-scheduler` (backed by `croner`), which takes a
 ///   6-field expression (seconds first); `schedule_jobs.cron` stores standard
@@ -31,8 +31,11 @@ pub const MAX_HITL_TIMEOUT_SECS: i64 = 3600;
 /// * `interval` -- every `interval_secs`, measured from the previous run.
 /// * `once` -- a single run at `run_at`, after which the schedule disables
 ///   itself.
+/// * `calendar` -- a 5-field crontab rule in the daemon's local time
+///   ([`next_calendar_run`]), so "weekdays at 09:00" stays at 09:00 across a
+///   daylight-saving change, driven like the timer kinds.
 ///
-/// The two timer kinds are driven by a task per schedule that sleeps until
+/// The timer kinds (and `calendar`) are driven by a task per schedule that sleeps until
 /// the persisted `next_run_at`. Persisting it is what makes a run that fell due
 /// while the daemon was down happen on the next start rather than silently
 /// never: the task finds `next_run_at` in the past and runs at once. (Cron
@@ -100,6 +103,18 @@ fn to_seconds_cron(cron: &str) -> String {
     }
 }
 
+/// When a `calendar` rule (5-field crontab, local time) next matches after
+/// `after`.
+pub fn next_calendar_run(rule: &str, after: DateTime<Local>) -> Result<DateTime<Utc>, String> {
+    if rule.split_whitespace().count() != 5 {
+        return Err("a calendar rule has five fields: minute hour day month weekday".to_string());
+    }
+    let cron = croner::Cron::new(rule).parse().map_err(|e| e.to_string())?;
+    cron.find_next_occurrence(&after, false)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| e.to_string())
+}
+
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
 }
@@ -119,7 +134,8 @@ pub fn normalize_spec(spec: &mut ScheduleSpec, previous: Option<&ScheduleRow>) -
     if !(10..=MAX_HITL_TIMEOUT_SECS).contains(&spec.hitl_timeout_secs) {
         return bad("hitl_timeout_secs must be between 10 and 3600");
     }
-    let timing_changed = previous.is_none_or(|p| {
+    let timing_changed = spec.reschedule
+        || previous.is_none_or(|p| {
         p.kind != spec.kind
             || p.cron != spec.cron
             || p.interval_secs != spec.interval_secs
@@ -161,6 +177,17 @@ pub fn normalize_spec(spec: &mut ScheduleSpec, previous: Option<&ScheduleRow>) -
                         .unwrap_or_else(|| Utc::now() + chrono::Duration::seconds(secs))
                         .to_rfc3339(),
                 );
+            }
+        }
+        KIND_CALENDAR => {
+            let next = match next_calendar_run(&spec.cron, Local::now()) {
+                Ok(t) => t,
+                Err(e) => return bad(&format!("calendar rule: {e}")),
+            };
+            spec.interval_secs = None;
+            spec.run_at = None;
+            if timing_changed || spec.next_run_at.is_none() {
+                spec.next_run_at = Some(next.to_rfc3339());
             }
         }
         KIND_ONCE => {
@@ -220,7 +247,7 @@ impl Scheduler {
     /// Register a schedule's live trigger according to its kind.
     async fn register(&mut self, row: &ScheduleRow) -> Result<(), SchedulerError> {
         match row.kind.as_str() {
-            KIND_INTERVAL | KIND_ONCE => {
+            KIND_INTERVAL | KIND_ONCE | KIND_CALENDAR => {
                 self.spawn_timer(&row.id);
                 Ok(())
             }
@@ -285,6 +312,15 @@ impl Scheduler {
                         // a day catches up once, not once per missed interval.
                         (Some((Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339()), true)
                     }
+                    // The next match after now: a daemon that was down past
+                    // several matches catches up once.
+                    KIND_CALENDAR => match next_calendar_run(&row.cron, Local::now()) {
+                        Ok(t) => (Some(t.to_rfc3339()), true),
+                        Err(e) => {
+                            tracing::error!("schedule {id}: its calendar rule stopped working: {e}");
+                            (None, false)
+                        }
+                    },
                     _ => (None, false),
                 };
                 if let Err(e) = schedules::set_next_run(&db, &id, next.as_deref(), still_enabled).await {
@@ -681,6 +717,43 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_calendar_schedule_runs_at_the_next_local_match() {
+        let mut s = ScheduleSpec {
+            cron: "30 9 * * 1-5".into(),
+            ..spec(KIND_CALENDAR)
+        };
+        normalize_spec(&mut s, None).unwrap();
+        let next = parse_time(s.next_run_at.as_deref().unwrap()).unwrap().with_timezone(&Local);
+        use chrono::{Datelike, Timelike};
+        assert_eq!((next.hour(), next.minute()), (9, 30));
+        assert!(next.weekday().num_days_from_monday() < 5);
+        assert!(next > Utc::now());
+        assert!(s.interval_secs.is_none() && s.run_at.is_none());
+
+        for bad in ["", "30 9 * *", "61 9 * * *", "0 0 9 * * *"] {
+            let mut s = ScheduleSpec {
+                cron: bad.into(),
+                ..spec(KIND_CALENDAR)
+            };
+            assert!(normalize_spec(&mut s, None).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_calendar_rule_keeps_its_local_clock_time_across_days() {
+        let start = Local::now();
+        let mut t = start;
+        for _ in 0..400 {
+            let next = next_calendar_run("0 9 * * *", t).unwrap().with_timezone(&Local);
+            use chrono::Timelike;
+            assert_eq!((next.hour(), next.minute()), (9, 0));
+            t = next;
+        }
+        assert!(next_calendar_run("0 9 L * *", start).is_ok(), "last day of the month");
+        assert!(next_calendar_run("0 9 * * 5L", start).is_ok(), "last Friday");
     }
 
     /// An interval schedule can be told when to start; a past or missing

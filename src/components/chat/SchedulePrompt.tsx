@@ -2,7 +2,13 @@ import { useEffect, useState } from 'react';
 import type { PendingApproval, ProviderView } from '@/lib/types';
 import { ipc, pickFolder } from '@/lib/ipc';
 import { isAndroid } from '@/lib/platform';
-import { defaultSetup, problemsNote, type SchedulePlanView } from '@/lib/schedule';
+import {
+  changeLabels,
+  defaultSetup,
+  problemsNote,
+  type ScheduleChangeView,
+  type SchedulePlanView,
+} from '@/lib/schedule';
 import { setupTitle } from '@/components/settings/setups/setupUtils';
 import { useApprovalStore } from '@/stores/approvalStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -69,11 +75,22 @@ export function SchedulePrompt({
     if (e.key === 'Enter') e.preventDefault();
   };
 
-  const save = async () => {
+  const save = async (runNow: boolean) => {
     setWorking(true);
     setError(null);
     try {
-      await ipc.scheduleApply(approval.session_id, approval.action_id, chosenSetup || null, folder);
+      const saved = await ipc.scheduleApply(
+        approval.session_id,
+        approval.action_id,
+        chosenSetup || null,
+        folder,
+        runNow
+      );
+      // The test run's chat, in a window of its own, so this chat stays put.
+      // Android has one window: its run is under Settings → Scheduled tasks.
+      if (saved.run_session_id && !isAndroid()) {
+        await ipc.openNewChatWindow({ session_id: saved.run_session_id, cwd: '' });
+      }
     } catch (e) {
       setError(String(e));
       setWorking(false);
@@ -108,7 +125,16 @@ export function SchedulePrompt({
           {plan.summary && <p className="schedule-summary">{plan.summary}</p>}
           <dl className="schedule-facts">
             <dt>When</dt>
-            <dd>{plan.when}</dd>
+            <dd>
+              {plan.when}
+              {plan.next_runs.length > 1 && (
+                <ul className="schedule-next-runs muted">
+                  {plan.next_runs.map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              )}
+            </dd>
             <dt>Folder</dt>
             <dd>
               <span className="schedule-folder" title={chosenFolder ?? undefined}>
@@ -186,9 +212,17 @@ export function SchedulePrompt({
             className="primary"
             disabled={busy || !plan || problems.length > 0}
             onKeyDown={noEnter}
-            onClick={() => void save()}
+            onClick={() => void save(false)}
           >
             Approve and schedule
+          </button>
+          <button
+            disabled={busy || !plan || problems.length > 0}
+            onKeyDown={noEnter}
+            onClick={() => void save(true)}
+            title="Saves the task and runs it once now, so you can see what a run does"
+          >
+            Approve and try it now
           </button>
           <button disabled={busy} onKeyDown={noEnter} onClick={startRevising}>
             Revise…
@@ -198,6 +232,204 @@ export function SchedulePrompt({
             onKeyDown={noEnter}
             onClick={() =>
               void answer(approval.action_id, 'reject', 'The user rejected the scheduled task.')
+            }
+          >
+            Reject
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A `/schedule` change to an existing task: the task as it is and, for an
+    update, only what changes; or a pause, a resume or a deletion. Approve
+    makes it; Revise sends the user's words back; Reject leaves the task as
+    it is. Never answered automatically (`approvals::ALWAYS_ASK_TOOLS`). */
+export function ScheduleChangePrompt({
+  approval,
+  inline = true,
+}: {
+  approval: PendingApproval;
+  inline?: boolean;
+}) {
+  const answer = useApprovalStore((s) => s.answer);
+  const answering = useApprovalStore((s) => s.answering.includes(approval.action_id));
+  const [view, setView] = useState<ScheduleChangeView | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [notes, setNotes] = useState('');
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    ipc
+      .previewScheduleChange(approval.tool_args)
+      .then((v) => live && setView(v))
+      .catch(() => live && setLoadFailed(true));
+    return () => {
+      live = false;
+    };
+  }, [approval.tool_args]);
+
+  const busy = answering || working;
+  const labels = changeLabels(view?.action ?? '');
+  const noEnter = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') e.preventDefault();
+  };
+
+  const approve = async () => {
+    setWorking(true);
+    setError(null);
+    try {
+      await ipc.scheduleChangeApply(approval.session_id, approval.action_id);
+    } catch (e) {
+      setError(String(e));
+      setWorking(false);
+    }
+  };
+
+  return (
+    <div
+      className={inline ? 'approval schedule-plan' : 'approval schedule-plan approval-in-dialog'}
+      role={inline ? 'alertdialog' : undefined}
+      aria-label={inline ? 'Change to a scheduled task to approve' : undefined}
+    >
+      <div className="approval-head">
+        <strong>
+          {labels.title}
+          {view?.task_name ? `: ${view.task_name}` : ''}
+        </strong>
+      </div>
+      {loadFailed ? (
+        <p className="muted">The change could not be read.</p>
+      ) : !view ? (
+        <p className="muted">Reading the change…</p>
+      ) : (
+        <>
+          {view.summary && <p className="schedule-summary">{view.summary}</p>}
+          <dl className="schedule-facts">
+            {view.name && (
+              <>
+                <dt>Name</dt>
+                <dd>
+                  <s className="muted">{view.task_name}</s> {view.name}
+                </dd>
+              </>
+            )}
+            <dt>When</dt>
+            <dd>
+              {view.when ? (
+                <>
+                  <s className="muted">{view.before_when}</s> {view.when}
+                  {view.next_runs.length > 1 && (
+                    <ul className="schedule-next-runs muted">
+                      {view.next_runs.map((r) => (
+                        <li key={r}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              ) : (
+                <>
+                  {view.before_when}
+                  {!view.enabled && ' (paused)'}
+                </>
+              )}
+            </dd>
+            {view.folder && (
+              <>
+                <dt>Folder</dt>
+                <dd>
+                  <s className="muted">{view.before_folder ?? 'Its own folder'}</s>{' '}
+                  <span className="schedule-folder">{view.folder}</span>
+                </dd>
+              </>
+            )}
+          </dl>
+          {view.instructions && (
+            <>
+              <p className="muted">New instructions:</p>
+              <div className="research-plan-body">
+                <MarkdownBlocks text={view.instructions} />
+              </div>
+              <details>
+                <summary className="muted">The instructions now</summary>
+                <div className="research-plan-body">
+                  <MarkdownBlocks text={view.before_instructions || '_None._'} />
+                </div>
+              </details>
+            </>
+          )}
+          {view.action === 'delete' && (
+            <p className="approval-note">It stops running and is removed. This cannot be undone.</p>
+          )}
+          {view.problems.length > 0 && (
+            <ul className="schedule-problems" role="status">
+              {view.problems.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+      {error && <div className="chat-error">{error}</div>}
+      {revising ? (
+        <>
+          <label className="research-plan-notes">
+            <span className="muted">What should change?</span>
+            <textarea
+              value={notes}
+              rows={3}
+              autoFocus
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. keep it on Fridays, just an hour later"
+            />
+          </label>
+          <div className="actions">
+            <button
+              className="primary"
+              disabled={busy || notes.trim() === ''}
+              onKeyDown={noEnter}
+              onClick={() => void answer(approval.action_id, 'revise', notes.trim())}
+            >
+              Send revisions
+            </button>
+            <button disabled={busy} onKeyDown={noEnter} onClick={() => setRevising(false)}>
+              Back
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="actions">
+          <button
+            className={view?.action === 'delete' ? 'danger' : 'primary'}
+            disabled={busy || !view || view.problems.length > 0}
+            onKeyDown={noEnter}
+            onClick={() => void approve()}
+          >
+            {labels.approve}
+          </button>
+          <button
+            disabled={busy}
+            onKeyDown={noEnter}
+            onClick={() => {
+              setNotes((n) => n || problemsNote(view?.problems ?? []));
+              setRevising(true);
+            }}
+          >
+            Revise…
+          </button>
+          <button
+            disabled={busy}
+            onKeyDown={noEnter}
+            onClick={() =>
+              void answer(
+                approval.action_id,
+                'reject',
+                'The user rejected the change; the task stays as it is.'
+              )
             }
           >
             Reject

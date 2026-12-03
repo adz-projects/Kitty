@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::AppHandle;
 
-use crate::bigtiny::ssh::{self as chat, PlanView, ScriptView};
+use crate::bigtiny::ssh::{self as chat, FileDiff, PlanView, ScriptView};
 use crate::ssh::exe;
 use crate::ssh::hosts::{self, ConfigEntry, HostFacts, SudoMode};
 use crate::ssh::run::{self, Outcome};
@@ -187,4 +187,19 @@ pub async fn ssh_script_apply(
 #[tauri::command]
 pub fn ssh_script_stop(action_id: String) -> bool {
     run::stop(&action_id)
+}
+
+/// What a pending script's files would change on the server, for its card.
+#[tauri::command]
+pub async fn ssh_script_diffs(
+    app: AppHandle,
+    session_id: String,
+    action_id: String,
+) -> Result<Vec<FileDiff>, String> {
+    chat::script_diffs(&app, &session_id, &action_id)
+        .await
+        .map_err(|e| {
+            tracing::warn!("ssh diffs for {action_id}: {e}");
+            e
+        })
 }

@@ -114,6 +114,7 @@ schemars = "1"
 jsonschema = "0.26"
 tower-http = { version = "0.6", features = ["cors", "catch-panic"] }
 tokio-cron-scheduler = "0.13"
+croner = "2.2"
 minijinja = "2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 aes-gcm = "0.10"

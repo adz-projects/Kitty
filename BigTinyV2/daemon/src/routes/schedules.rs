@@ -86,6 +86,7 @@ fn merge_spec(mut base: ScheduleSpec, body: &Value) -> ScheduleSpec {
     base.system_prompt = opt("system_prompt", base.system_prompt);
     base.cwd = opt("cwd", base.cwd);
     base.first_run_at = s("first_run_at");
+    base.reschedule = body.get("reschedule").and_then(|v| v.as_bool()).unwrap_or(false);
     if let Some(v) = body.get("hitl_timeout_secs").and_then(|v| v.as_i64()) {
         base.hitl_timeout_secs = v;
     }

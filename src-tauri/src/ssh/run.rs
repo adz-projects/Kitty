@@ -7,6 +7,13 @@
 //! (`bash -n`), runs it, as root through sudo when asked, and removes the
 //! folder. Its output streams back line by line for the card, and the whole
 //! of it is saved next to the local copy of the script.
+//!
+//! The script records its process id in the folder as it starts. Stop then
+//! ends it on the server, not only the connection: a fourth connection
+//! (through sudo when the script runs as root) signals the script's whole
+//! process group, TERM and then KILL, and removes the folder
+//! ([`stop_command`]). Closing the connection alone would leave a running
+//! `apt-get` or `docker pull` going.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -150,16 +157,71 @@ pub struct ScriptRun<'a> {
     pub password: Option<String>,
 }
 
-/// The command the server runs: check the script, run it, clean up.
+/// How a command runs as root on a host: through sudo, reading the
+/// password from stdin where the host asks for one.
+fn sudo_prefix(as_root: bool, sudo: SudoMode) -> &'static str {
+    match (as_root, sudo) {
+        (false, _) => "",
+        (true, SudoMode::Password) => "sudo -S -p '' ",
+        (true, _) => "sudo -n ",
+    }
+}
+
+/// The command the server runs: check the script, run it (recording its
+/// process id for Stop), clean up.
 pub fn remote_command(dir: &str, as_root: bool, sudo: SudoMode) -> String {
-    let runner = match (as_root, sudo) {
-        (false, _) => "bash",
-        (true, SudoMode::Password) => "sudo -S -p '' bash",
-        (true, _) => "sudo -n bash",
-    };
+    let runner = sudo_prefix(as_root, sudo);
     format!(
-        "cd '{dir}' && bash -n run.sh && {runner} run.sh; rc=$?; cd /; rm -rf '{dir}' 2>/dev/null; exit $rc"
+        "cd '{dir}' && bash -n run.sh && {runner}bash -c 'echo $$ > pid && exec bash run.sh'; \
+         rc=$?; cd /; rm -rf '{dir}' 2>/dev/null; exit $rc"
     )
+}
+
+/// What Stop runs on the server: end the script's process group (TERM, up
+/// to 5 s to finish, then KILL) and remove its folder. As root when the
+/// script runs as root, since its processes are root's.
+pub fn stop_command(dir: &str, as_root: bool, sudo: SudoMode) -> String {
+    let inner = format!(
+        "p=$(cat {dir}/pid 2>/dev/null); case \"$p\" in \"\"|*[!0-9]*) p=;; esac; \
+         if [ -n \"$p\" ]; then g=$(ps -o pgid= -p \"$p\" | tr -d \" \"); \
+         if [ -n \"$g\" ] && [ \"$g\" -gt 1 ]; then kill -s TERM -- \"-$g\" 2>/dev/null; i=0; \
+         while [ $i -lt 5 ] && kill -0 -- \"-$g\" 2>/dev/null; do sleep 1; i=$((i+1)); done; \
+         kill -s KILL -- \"-$g\" 2>/dev/null; fi; fi; rm -rf {dir}; echo kitty_stopped"
+    );
+    format!("{}sh -c '{inner}'", sudo_prefix(as_root, sudo))
+}
+
+/// End the run in `dir` on the server. Returns whether the server said it
+/// did.
+async fn stop_remote(run: &ScriptRun<'_>, dir: &str) -> bool {
+    let Ok(mut cmd) = exe::command("ssh") else {
+        return false;
+    };
+    cmd.args(exe::NON_INTERACTIVE)
+        .arg(run.alias)
+        .arg(stop_command(dir, run.as_root, run.sudo));
+    let password = run
+        .password
+        .as_ref()
+        .filter(|_| run.as_root && run.sudo == SudoMode::Password);
+    cmd.stdin(if password.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let (Some(pw), Some(mut stdin)) = (password, child.stdin.take()) {
+        let _ = stdin.write_all(format!("{pw}\n").as_bytes()).await;
+        drop(stdin);
+    }
+    match tokio::time::timeout(Duration::from_secs(40), child.wait_with_output()).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).contains("kitty_stopped"),
+        _ => false,
+    }
 }
 
 async fn make_remote_dir(alias: &str) -> Result<String, String> {
@@ -230,6 +292,14 @@ async fn run_script_inner(
     if let Err(e) = upload(run, &remote_dir).await {
         return Outcome::failed(e, started);
     }
+    // Stopped while connecting or uploading: nothing has started yet.
+    if stop_rx.try_recv().is_ok() {
+        let _ = stop_remote(run, &remote_dir).await;
+        return Outcome {
+            stopped: true,
+            ..Outcome::failed("The user stopped it before it started.".to_string(), started)
+        };
+    }
     on_line(if run.as_root {
         "Running as root\u{2026}"
     } else {
@@ -299,6 +369,7 @@ async fn run_script_inner(
 
     let mut log = String::new();
     let mut stopped = false;
+    let mut ended_on_server = false;
     let mut timed_out = false;
     let deadline = tokio::time::sleep(SCRIPT_TIMEOUT);
     tokio::pin!(deadline);
@@ -316,10 +387,13 @@ async fn run_script_inner(
             },
             _ = &mut *stop_rx, if !stopped => {
                 stopped = true;
+                on_line("Stopping it on the server\u{2026}");
+                ended_on_server = stop_remote(run, &remote_dir).await;
                 let _ = child.start_kill();
             }
             _ = &mut deadline, if !timed_out => {
                 timed_out = true;
+                ended_on_server = stop_remote(run, &remote_dir).await;
                 let _ = child.start_kill();
             }
         }
@@ -333,15 +407,16 @@ async fn run_script_inner(
     let (output, truncated) = tail(&log, RESULT_CHARS);
     let log_path = run.dir.join("output.log");
     let _ = std::fs::write(&log_path, &log);
+    let on_server = if ended_on_server {
+        " Kitty ended it on the server too; whatever it had already changed stays changed."
+    } else {
+        " Kitty could not reach the server to end it there, so it may still be running."
+    };
     let error = if stopped {
-        Some(
-            "The user stopped it. A command already running on the server may have finished \
-             anyway."
-                .to_string(),
-        )
+        Some(format!("The user stopped it.{on_server}"))
     } else if timed_out {
         Some(format!(
-            "It did not finish within {} minutes and was stopped.",
+            "It did not finish within {} minutes and was stopped.{on_server}",
             SCRIPT_TIMEOUT.as_secs() / 60
         ))
     } else if code == Some(255) && log.trim().is_empty() {
@@ -379,13 +454,29 @@ mod tests {
         let c = remote_command("/tmp/kitty-run-ab12", false, SudoMode::Nopasswd);
         assert_eq!(
             c,
-            "cd '/tmp/kitty-run-ab12' && bash -n run.sh && bash run.sh; rc=$?; cd /; \
-             rm -rf '/tmp/kitty-run-ab12' 2>/dev/null; exit $rc"
+            "cd '/tmp/kitty-run-ab12' && bash -n run.sh && bash -c 'echo $$ > pid && exec bash \
+             run.sh'; rc=$?; cd /; rm -rf '/tmp/kitty-run-ab12' 2>/dev/null; exit $rc"
         );
-        assert!(remote_command("/tmp/d", true, SudoMode::Nopasswd).contains("sudo -n bash run.sh"));
+        assert!(remote_command("/tmp/d", true, SudoMode::Nopasswd).contains("sudo -n bash -c"));
         assert!(remote_command("/tmp/d", true, SudoMode::Password)
-            .contains("sudo -S -p '' bash run.sh"));
+            .contains("sudo -S -p '' bash -c"));
         // A host Kitty thinks has no sudo still tries, and sudo says why not.
         assert!(remote_command("/tmp/d", true, SudoMode::None).contains("sudo -n bash"));
+    }
+
+    #[test]
+    fn stop_ends_the_process_group_and_cleans_up() {
+        let c = stop_command("/tmp/kitty-run-ab12", false, SudoMode::Nopasswd);
+        assert!(c.starts_with("sh -c '"), "{c}");
+        assert!(c.ends_with("echo kitty_stopped'"), "{c}");
+        assert!(c.contains("cat /tmp/kitty-run-ab12/pid"));
+        assert!(c.contains("kill -s TERM -- \"-$g\""));
+        assert!(c.contains("kill -s KILL -- \"-$g\""));
+        assert!(c.contains("rm -rf /tmp/kitty-run-ab12;"));
+        // One quoted argument for sh: nothing inside may close the quote.
+        let inner = &c["sh -c '".len()..c.len() - 1];
+        assert!(!inner.contains('\''), "{inner}");
+        assert!(stop_command("/tmp/d", true, SudoMode::Nopasswd).starts_with("sudo -n sh -c"));
+        assert!(stop_command("/tmp/d", true, SudoMode::Password).starts_with("sudo -S -p '' sh"));
     }
 }

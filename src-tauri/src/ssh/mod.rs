@@ -10,6 +10,7 @@
 //! The chat side, `/ssh`, is `bigtiny::ssh`. Desktop only: Android cannot run
 //! the OpenSSH programs, and [`exe::available`] says so there.
 
+pub mod diff;
 pub mod exe;
 pub mod hosts;
 pub mod readonly;
