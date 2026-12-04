@@ -38,6 +38,7 @@ import type {
   DeciderFeature,
   DeciderFeatureStats,
   DeciderProbe,
+  LocalServer,
   DeciderSettings,
   OvernightSettings,
   OvernightView,
@@ -496,11 +497,17 @@ export const ipc = {
   /** Describe and rank a provider form's model list against the catalog. */
   describeProviderModels: (profile: ProviderProfile) =>
     invoke<ModelInfo[]>('describe_provider_models', { profile }),
+  /** Model servers answering on this computer's default ports. */
+  scanLocalServers: () => invoke<LocalServer[]>('scan_local_servers'),
   /** The model a provider suggests (the default-model pick), or null. */
   suggestProviderModel: (profile: ProviderProfile) =>
     invoke<string | null>('suggest_provider_model', { profile }),
-  upsertProvider: (profile: ProviderProfile, secret: string | null) =>
-    invoke<ProviderProfile>('upsert_provider', { profile, secret }),
+  upsertProvider: (profile: ProviderProfile, secret: string | null, autoCreateSetups?: boolean) =>
+    invoke<ProviderProfile>('upsert_provider', {
+      profile,
+      secret,
+      autoCreateSetups: autoCreateSetups ?? null,
+    }),
   /** Returns the default model's card afterwards (another model takes over
       if the default was one of this provider's). */
   deleteProvider: (id: string) => invoke<string | null>('delete_provider', { id }),

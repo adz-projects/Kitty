@@ -140,6 +140,7 @@ pub async fn upsert_provider(
     app: AppHandle,
     mut profile: ProviderProfile,
     secret: Option<String>,
+    auto_create_setups: Option<bool>,
 ) -> Result<ProviderProfile, String> {
     if profile.id.trim().is_empty() {
         profile.id = format!("prof_{}", chrono::Utc::now().timestamp_millis());
@@ -181,9 +182,13 @@ pub async fn upsert_provider(
         let moved = old.as_ref().map_or(true, |o| {
             o.provider_type != saved.provider_type || o.base_url != saved.base_url
         });
-        // The very first provider brings a first setup: its suggested model,
-        // which becomes the default.
-        if cfg.setups.is_empty() {
+        // Either create a setup for every newly checked model (Settings →
+        // Providers default) or — when no setup exists yet — create one for
+        // the suggested model so the user can chat immediately.
+        if auto_create_setups == Some(true) {
+            let was_checked = old.as_ref().map(|o| o.enabled_models.as_slice());
+            ensure_setups_for_checked(&mut cfg, &saved, was_checked.unwrap_or(&[]), &catalog, now);
+        } else if cfg.setups.is_empty() {
             let suggested = ai_models::defaults::pick(
                 &saved.provider_type,
                 &saved.base_url,
@@ -607,7 +612,37 @@ async fn discover_models(
                     Ok(resp) if resp.status().is_success() => {
                         let json: serde_json::Value =
                             resp.json().await.map_err(|e| e.to_string())?;
-                        return Ok(ids_of(&json["data"], "id"));
+                        let ids = ids_of(&json["data"], "id");
+                        return Ok(if provider_type == "openai" {
+                            filter_openai_chat_models(ids)
+                        } else {
+                            ids
+                        });
+                    }
+                    // A custom server typed without `/v1` (e.g. Ollama or
+                    // llama-server root) answers 404 on `/models` — retry
+                    // `/v1/models` before giving up.
+                    Ok(resp)
+                        if resp.status() == reqwest::StatusCode::NOT_FOUND
+                            && provider_type == "custom_openai" =>
+                    {
+                        if let Some(v1_base) = providers::endpoint::with_v1_fallback(&base) {
+                            let mut v1_req = crate::util::http_client()
+                                .get(format!("{v1_base}/models"))
+                                .timeout(std::time::Duration::from_secs(15));
+                            if let Some(k) = key {
+                                v1_req = v1_req.bearer_auth(k);
+                            }
+                            if let Ok(v1_resp) = v1_req.send().await {
+                                if v1_resp.status().is_success() {
+                                    let json: serde_json::Value =
+                                        v1_resp.json().await.map_err(|e| e.to_string())?;
+                                    return Ok(ids_of(&json["data"], "id"));
+                                }
+                                return Err(classify_key_error(v1_resp.status(), "The provider"));
+                            }
+                        }
+                        return Err(classify_key_error(resp.status(), "The provider"));
                     }
                     // A reachable endpoint that refuses us: a key problem,
                     // which the other scheme will not fix.
@@ -617,6 +652,183 @@ async fn discover_models(
             }
             Err(providers::endpoint::unreachable_message(&attempts))
         }
+    }
+}
+
+/// A model server answering on this computer, offered in Add provider as a
+/// one-click choice.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct LocalServer {
+    /// `ollama` | `lmstudio` | `llama_server`.
+    pub kind: String,
+    pub label: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub model_count: usize,
+}
+
+/// The local servers a user is likeliest to run, at their default ports.
+const LOCAL_SERVERS: &[(&str, &str, &str, &str, &str)] = &[
+    // kind, label, provider type, base URL, model-list path
+    (
+        "ollama",
+        "Ollama",
+        "ollama",
+        "http://localhost:11434",
+        "/api/tags",
+    ),
+    (
+        "lmstudio",
+        "LM Studio",
+        "custom_openai",
+        "http://localhost:1234/v1",
+        "/models",
+    ),
+    (
+        "llama_server",
+        "llama-server",
+        "custom_openai",
+        "http://127.0.0.1:8080/v1",
+        "/models",
+    ),
+];
+
+/// Look for model servers on this computer's default ports, all at once and
+/// briefly: a server that is not running refuses the connection at once,
+/// and one that does not answer in a second is not offered. Only a server
+/// that lists models without a key is offered (anything asking for a key is
+/// not a local server the user can connect to in one click). Sends no key.
+#[tauri::command]
+pub async fn scan_local_servers() -> Result<Vec<LocalServer>, String> {
+    let probes = LOCAL_SERVERS
+        .iter()
+        .map(|&(kind, label, pt, base, path)| async move {
+            let resp = crate::util::http_client()
+                .get(format!("{base}{path}"))
+                .timeout(std::time::Duration::from_millis(1000))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json: serde_json::Value = resp.json().await.ok()?;
+            let model_count = if pt == "ollama" {
+                json["models"].as_array()?.len()
+            } else {
+                json["data"].as_array()?.len()
+            };
+            Some(LocalServer {
+                kind: kind.to_string(),
+                label: label.to_string(),
+                provider_type: pt.to_string(),
+                base_url: base.to_string(),
+                model_count,
+            })
+        });
+    Ok(futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Create a default-named setup for every model of `saved` that this save
+/// newly checks (checked now, not in `was_checked`) and that has no setup
+/// yet. A model that stayed checked is left alone, so a setup the user
+/// deleted is not brought back by the next save of its provider. Keeps rank
+/// order and promotes the suggested model (or the first created) as default
+/// when no default exists yet.
+fn ensure_setups_for_checked(
+    cfg: &mut Config,
+    saved: &ProviderProfile,
+    was_checked: &[String],
+    catalog: &[catalog::OpenRouterCatalogEntry],
+    now: i64,
+) {
+    let ranked = ai_models::provider_models(saved, catalog, now);
+    let suggested =
+        ai_models::defaults::pick(&saved.provider_type, &saved.base_url, &ranked, true, now);
+    let mut created_default: Option<String> = None;
+    let mut first_created: Option<String> = None;
+    let created_at = chrono::Utc::now().to_rfc3339();
+    for info in ranked
+        .into_iter()
+        .filter(|m| m.enabled && !was_checked.contains(&m.model))
+    {
+        let exists = cfg
+            .setups
+            .iter()
+            .any(|s| s.provider_id == saved.id && s.model == info.model);
+        if exists {
+            continue;
+        }
+        let name = if info.name.is_empty() {
+            providers::setups::name_from_model(&info.model)
+        } else {
+            info.name
+        };
+        let id = providers::setups::new_setup_id(cfg);
+        if suggested.as_deref() == Some(info.model.as_str()) {
+            created_default = Some(id.clone());
+        }
+        if first_created.is_none() {
+            first_created = Some(id.clone());
+        }
+        cfg.setups.push(Setup {
+            id,
+            name,
+            provider_id: saved.id.clone(),
+            model: info.model,
+            created_at: created_at.clone(),
+            ..Default::default()
+        });
+    }
+    if cfg.active_provider_id.is_none() {
+        cfg.active_provider_id = created_default.or(first_created);
+    }
+}
+
+/// Non-chat model families returned by OpenAI's `/v1/models` (audio, image,
+/// video, embedding, moderation, legacy base completions) that cannot serve a
+/// chat conversation.
+fn is_non_chat_openai_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    const NON_CHAT_PREFIXES: &[&str] = &[
+        "whisper-",
+        "tts-",
+        "dall-e-",
+        "text-embedding-",
+        "omni-moderation-",
+        "text-moderation-",
+        "babbage-",
+        "davinci-",
+        "sora-",
+        "gpt-image-",
+        "chatgpt-image-",
+        "gpt-audio",
+        "gpt-realtime",
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "gpt-4o-mini-tts",
+        "gpt-4o-realtime",
+        "gpt-4o-audio",
+    ];
+    NON_CHAT_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Drop clearly non-chat OpenAI model ids, unless doing so would leave an
+/// empty list (defensive fallback against unexpected custom endpoints).
+fn filter_openai_chat_models(ids: Vec<String>) -> Vec<String> {
+    let filtered: Vec<String> = ids
+        .iter()
+        .filter(|id| !is_non_chat_openai_model(id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        ids
+    } else {
+        filtered
     }
 }
 
@@ -875,5 +1087,77 @@ mod tests {
         // rather than wrapping to a small one.
         let body = json!({ "model_info": { "llama.context_length": 5_000_000_000u64 } });
         assert_eq!(context_length_from_show(&body), None);
+    }
+
+    #[test]
+    fn openai_non_chat_models_are_filtered_out() {
+        let input: Vec<String> = [
+            "gpt-5",
+            "gpt-4o",
+            "o3-mini",
+            "whisper-1",
+            "tts-1-hd",
+            "dall-e-3",
+            "text-embedding-3-large",
+            "omni-moderation-latest",
+            "gpt-image-1",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-mini-tts",
+            "sora-2",
+            "babbage-002",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            filter_openai_chat_models(input),
+            vec!["gpt-5", "gpt-4o", "o3-mini"]
+        );
+    }
+
+    #[test]
+    fn ensure_setups_for_checked_creates_missing_setups_without_duplicating() {
+        let mut cfg = Config::default();
+        let mut p: ProviderProfile = serde_json::from_value(json!({
+            "id": "prov_1",
+            "name": "OpenRouter",
+            "provider_type": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "models": ["a/one", "b/two", "c/three"],
+            "enabled_models": ["a/one", "b/two"],
+            "created_at": ""
+        }))
+        .unwrap();
+        cfg.providers.push(p.clone());
+        cfg.setups.push(Setup {
+            id: "setup_existing".into(),
+            name: "Custom One".into(),
+            provider_id: "prov_1".into(),
+            model: "a/one".into(),
+            created_at: String::new(),
+            ..Default::default()
+        });
+        cfg.active_provider_id = Some("setup_existing".into());
+
+        ensure_setups_for_checked(&mut cfg, &p, &[], &[], 1_800_000_000);
+        assert_eq!(cfg.setups.len(), 2);
+        assert_eq!(cfg.setups[0].name, "Custom One");
+        assert_eq!(cfg.setups[1].model, "b/two");
+        assert_eq!(cfg.active_provider_id.as_deref(), Some("setup_existing"));
+
+        // Checking a third model adds only that one, never duplicating.
+        let before = p.enabled_models.clone();
+        p.enabled_models.push("c/three".into());
+        ensure_setups_for_checked(&mut cfg, &p, &before, &[], 1_800_000_000);
+        assert_eq!(cfg.setups.len(), 3);
+        assert_eq!(cfg.setups[2].model, "c/three");
+
+        // A setup the user deleted for a model that stays checked is not
+        // brought back by the next save.
+        cfg.setups.retain(|s| s.model != "b/two");
+        let before = p.enabled_models.clone();
+        ensure_setups_for_checked(&mut cfg, &p, &before, &[], 1_800_000_000);
+        assert_eq!(cfg.setups.len(), 2);
+        assert!(cfg.setups.iter().all(|s| s.model != "b/two"));
     }
 }

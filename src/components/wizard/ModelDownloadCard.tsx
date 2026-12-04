@@ -7,20 +7,20 @@ import type { DownloadProgress } from '@/lib/types';
     download starts rather than racing it. */
 export const downloadIdFor = (role: CuratedModel['role']) => `wizard-${role}-model`;
 
-/** One curated GGUF: its name, size, a Download button, and progress.
+/** One curated LiteRT model: its name, size, a Download button, and progress.
  *
- * Split out of `ModelDownloadStep` so a step can host **more than one**.
- * Android's first run downloads the summarizer and the embedder together as
- * "support models" (§8.3) — two of these in one step — while desktop still
- * shows one per step. The alternative was a second copy of the progress
- * subscription and the installed-check, which would drift. */
+ * A card rather than a step, so `SupportModelsStep` can host both the memory
+ * model and the desktop summarizer together in one step. */
 export function ModelDownloadCard({
   role,
   onInstalledChange,
+  onBusyChange,
 }: {
   role: CuratedModel['role'];
   /** Lets the hosting step gate "Continue" on what is actually on disk. */
   onInstalledChange?: (installed: boolean) => void;
+  /** Lets the hosting step offer "Continue in background" while downloading. */
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const model = CURATED_MODELS.find((m) => m.role === role);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
@@ -30,6 +30,11 @@ export function ModelDownloadCard({
   // A HuggingFace token for a gated repo, held only in memory for this render.
   // Never persisted, never sent anywhere but the one download request.
   const [token, setToken] = useState('');
+
+  const setBusySynced = (next: boolean) => {
+    setBusy(next);
+    onBusyChange?.(next);
+  };
 
   useEffect(() => {
     const refresh = () => {
@@ -44,13 +49,33 @@ export function ModelDownloadCard({
         .catch(() => {});
     };
     refresh();
+    // A progress event is newer than the snapshot below: once one has
+    // arrived, a late snapshot must not mark a finished download busy again.
+    let heard = false;
+    // Pick up an in-flight download if the user navigated back and forth.
+    void ipc
+      .listDownloads()
+      .then((list) => {
+        if (heard) return;
+        const running = list.find(
+          (p) => !p.done && (p.download_id === downloadIdFor(role) || p.model === model?.file)
+        );
+        if (running) {
+          setProgress(running);
+          setBusySynced(true);
+        }
+      })
+      .catch(() => {});
     const un = onModelProgress((p) => {
-      if (p.download_id !== downloadIdFor(role)) return;
+      if (p.download_id !== downloadIdFor(role) && p.model !== model?.file) return;
+      heard = true;
       setProgress(p);
       if (p.done) {
-        setBusy(false);
+        setBusySynced(false);
         if (p.error) setError(p.error);
         else refresh();
+      } else {
+        setBusySynced(true);
       }
     });
     return () => void un.then((fn) => fn());
@@ -63,7 +88,7 @@ export function ModelDownloadCard({
 
   const start = async () => {
     setError('');
-    setBusy(true);
+    setBusySynced(true);
     try {
       await ipc.downloadModel(
         model.repo,
@@ -77,7 +102,7 @@ export function ModelDownloadCard({
       setToken('');
     } catch (e) {
       setError(String(e));
-      setBusy(false);
+      setBusySynced(false);
     }
   };
 

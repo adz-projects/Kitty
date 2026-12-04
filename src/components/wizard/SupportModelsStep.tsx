@@ -1,55 +1,97 @@
 import { useState } from 'react';
+import { isAndroid } from '@/lib/platform';
 import { ModelDownloadCard } from './ModelDownloadCard';
 
-/** Android's first wizard step: the one model Kitty runs *itself*
-    (docs/ANDROID.md §8.3).
+/** Combined local helper models step for both Android and Desktop.
  *
- * Android never runs chat locally (D18), so the desktop fork between
- * "run models on this computer" and "use my own API key" is a false choice
- * here — a phone always needs a provider for chat. What it *does* run locally
- * is the memory embedder. There is deliberately **no local summarizer on
- * Android**: after the LiteRT migration, compaction offloads to the session's
- * remote chat model (no generative model runs on the phone), so the summarizer
- * `.litertlm` is a Windows-only download and must not appear here.
+ * - Android: shows the optional memory embedder only (D18: no local generative
+ *   summarizer runs on Android).
+ * - Desktop: shows the optional memory embedder (when adaptive-pathway is
+ *   enabled) AND the recommended local summarizer together in one step, cutting
+ *   onboarding from two separate download screens to one.
  *
- * The embedder is genuinely optional and degrades rather than fails — memory
- * falls back to hash-space embeddings (D4) — which is why Skip is a
- * first-class action, not a disabled button. */
+ * Users can start either or both downloads and click "Continue in background"
+ * immediately without waiting for a 1.8 GB file to finish. */
 export function SupportModelsStep({
+  showEmbedding = true,
+  showSummarizer = !isAndroid(),
   onBack,
   onNext,
   onSkip,
 }: {
+  showEmbedding?: boolean;
+  showSummarizer?: boolean;
   onBack?: () => void;
   onNext: () => void;
   onSkip: () => void;
 }) {
+  const android = isAndroid();
   const [embedding, setEmbedding] = useState(false);
+  const [summarizer, setSummarizer] = useState(false);
+  const [embeddingBusy, setEmbeddingBusy] = useState(false);
+  const [summarizerBusy, setSummarizerBusy] = useState(false);
+
+  const allInstalled = (!showEmbedding || embedding) && (!showSummarizer || summarizer);
+  const anyBusy = (showEmbedding && embeddingBusy) || (showSummarizer && summarizerBusy);
+  const multiple = showEmbedding && showSummarizer;
 
   return (
     <div className="wizard-panel">
-      <h1>Download Kitty&apos;s memory model</h1>
+      <h1>{multiple ? "Kitty's local models" : "Download Kitty's memory model"}</h1>
       <p className="muted">
-        This runs on your phone and handles background memory recall — it doesn&apos;t generate chat
-        replies.
+        {android
+          ? "This runs on your phone and handles background memory recall — it doesn't generate chat replies."
+          : multiple
+            ? 'Optional small models that run privately on this computer — no API cost. You can download them now or later in Settings → Helper models.'
+            : 'Long chats get summarized so they stay fast. With this model it happens privately on this computer instead of costing chat tokens.'}
       </p>
 
-      <h2>Memory</h2>
-      <p className="muted">Lets Kitty remember how you work across conversations.</p>
-      <ModelDownloadCard role="embedding" onInstalledChange={setEmbedding} />
+      {showEmbedding && (
+        <div className="wizard-model-card-group">
+          <h2>Memory</h2>
+          <p className="muted">
+            Lets Kitty remember how you work across conversations with real semantic recall.
+          </p>
+          <ModelDownloadCard
+            role="embedding"
+            onInstalledChange={setEmbedding}
+            onBusyChange={setEmbeddingBusy}
+          />
+        </div>
+      )}
 
-      {!embedding && (
+      {showSummarizer && (
+        <div className="wizard-model-card-group">
+          <h2>Summarizer (recommended)</h2>
+          <p className="muted">
+            Folds long chats and writes titles privately on this computer instead of paying your
+            chat provider to do it.
+          </p>
+          <ModelDownloadCard
+            role="chat"
+            onInstalledChange={setSummarizer}
+            onBusyChange={setSummarizerBusy}
+          />
+        </div>
+      )}
+
+      {!allInstalled && (
         <p className="muted">
-          Optional — you can skip and add it later from Settings. Chat works without it; memory
-          activates once downloaded.
+          {anyBusy
+            ? 'Your download will keep running in the background — you can continue right away.'
+            : 'Optional — chat works without these, and you can download them anytime in Settings → Helper models.'}
         </p>
       )}
 
       <div className="wizard-actions">
         {onBack && <button onClick={onBack}>Back</button>}
-        {embedding ? (
+        {allInstalled ? (
           <button className="primary" onClick={onNext}>
             Continue
+          </button>
+        ) : anyBusy ? (
+          <button className="primary" onClick={onNext}>
+            Continue in background
           </button>
         ) : (
           <button onClick={onSkip}>Skip for now</button>

@@ -1,9 +1,10 @@
 // Pure helpers shared by Providers.tsx (the list) and ProviderForm.tsx (the
 // add/edit modal): network-tier classification, context-length detents, the
-// blank profile, and which models a fresh fetch starts with checked.
+// blank profile, checklist filtering, and which models a fresh fetch starts
+// with checked.
 
-import { DEFAULT_URL } from '@/lib/provider_defaults';
-import type { NetworkTier, ProviderProfile, ProviderType } from '@/lib/types';
+import { DEFAULT_URL, isFirstPartyProvider } from '@/lib/provider_defaults';
+import type { ModelInfo, NetworkTier, ProviderProfile, ProviderType } from '@/lib/types';
 
 /** Provider types at a fixed, well-known endpoint: their base URL is never
     shown. `local`, `custom_openai` and `ollama` need an editable one. */
@@ -18,11 +19,57 @@ export function canSaveProvider(profile: Pick<ProviderProfile, 'models' | 'enabl
   return profile.models.some((m) => m.trim() && profile.enabled_models.includes(m));
 }
 
+/** Whether clicking Save on a provider whose models haven't been fetched yet
+    can automatically fetch, pick the suggested model, and save in one step. */
+export function canAutoFetchOnSave(
+  profile: Pick<ProviderProfile, 'id' | 'provider_type' | 'base_url' | 'models'>,
+  secret: string
+): boolean {
+  if (profile.models.length > 0) return false;
+  if (profile.provider_type === 'local') return false;
+  if (!hasFixedEndpoint(profile.provider_type) && !profile.base_url.trim()) return false;
+  const needsKey = profile.provider_type !== 'ollama';
+  const keyOptional = profile.provider_type === 'custom_openai' || profile.id !== '';
+  return !needsKey || keyOptional || secret.trim().length > 0;
+}
+
+/** Whether a provider type should start marked trusted (first-party hosted
+    services or loopback servers). */
+export function defaultTrustedFor(providerType: ProviderType, baseUrl: string): boolean {
+  return isFirstPartyProvider(providerType) || isLocal(baseUrl);
+}
+
+export type ChecklistFilter = 'all' | 'checked' | 'vision' | 'affordable';
+
+/** Filter a provider's ranked model checklist by search text and quick-filter
+    chip. Pure. */
+export function filterChecklistModels(
+  models: ModelInfo[],
+  query: string,
+  chip: ChecklistFilter,
+  enabledModels: string[],
+  visionMarks: string[]
+): ModelInfo[] {
+  const q = query.trim().toLowerCase();
+  const enabledSet = new Set(enabledModels);
+  const visionSet = new Set(visionMarks);
+  return models.filter((m) => {
+    if (chip === 'checked' && !enabledSet.has(m.model)) return false;
+    if (chip === 'vision' && !(m.vision || visionSet.has(m.model))) return false;
+    if (chip === 'affordable' && m.price_tier !== 'free' && m.price_tier !== '$') return false;
+    if (!q) return true;
+    return m.name.toLowerCase().includes(q) || m.model.toLowerCase().includes(q);
+  });
+}
+
 /** Above this many models a fresh fetch starts with only the suggested model
     checked: a long catalog (OpenRouter, OpenAI) would otherwise flood every
     model menu. A short list (a self-hosted server, Anthropic) starts all
     checked. */
 export const CHECK_ALL_UP_TO = 20;
+
+/** Confirm before "Check all" selects more than this many models at once. */
+export const CHECK_ALL_CONFIRM_OVER = 25;
 
 /** The models checked after a fetch: what was checked before and is still
     listed, plus — for a provider with nothing checked yet — every model of a
@@ -96,7 +143,7 @@ export const blank = (): ProviderProfile => ({
   model_ids: {},
   vision_models: [],
   context_lengths: {},
-  is_trusted: false,
+  is_trusted: isFirstPartyProvider('openrouter'),
   temperature: null,
   top_p: null,
   top_k: null,

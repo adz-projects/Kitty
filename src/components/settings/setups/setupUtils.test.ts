@@ -4,6 +4,7 @@ import {
   blankSetup,
   checkedModels,
   duplicateOf,
+  hasCustomSetupOptions,
   modelKey,
   moved,
   droppedAt,
@@ -59,9 +60,25 @@ describe('setup helpers', () => {
     expect(groups[0].models.map((m) => m.model)).toEqual(['x', 'z']);
   });
 
-  it('starts a new setup on the first checked model', () => {
-    const s = blankSetup([account('a', [info('y', false), info('x', true)])]);
-    expect(s).toMatchObject({ id: '', provider_id: 'a', model: 'x', name: 'X' });
+  it('starts a new setup on the first unused checked model', () => {
+    const accounts = [account('a', [info('y', false), info('x', true), info('z', true)])];
+    const s1 = blankSetup(accounts);
+    expect(s1).toMatchObject({ id: '', provider_id: 'a', model: 'x', name: 'X' });
+
+    const s2 = blankSetup(accounts, [setup('1', 'a', 'x')]);
+    expect(s2).toMatchObject({ id: '', provider_id: 'a', model: 'z', name: 'Z' });
+
+    // Falls back to the first checked model when all already have setups.
+    const s3 = blankSetup(accounts, [setup('1', 'a', 'x'), setup('2', 'a', 'z')]);
+    expect(s3).toMatchObject({ id: '', provider_id: 'a', model: 'x', name: 'X' });
+  });
+
+  it('detects customized setup options', () => {
+    expect(hasCustomSetupOptions({})).toBe(false);
+    expect(hasCustomSetupOptions({ subagent_role: 'allowed' })).toBe(false);
+    expect(hasCustomSetupOptions({ context_length: 32768 })).toBe(true);
+    expect(hasCustomSetupOptions({ system_prompt: 'Be concise.' })).toBe(true);
+    expect(hasCustomSetupOptions({ subagent_role: 'preferred' })).toBe(true);
   });
 
   it('round-trips a model key whose id has slashes and colons', () => {

@@ -338,6 +338,7 @@ pub fn run() {
             commands::custom_openai_context_length,
             commands::openrouter_credits,
             commands::discover_provider_models,
+            commands::scan_local_servers,
             commands::list_local_models,
             commands::get_models_disk_free,
             commands::delete_local_model,

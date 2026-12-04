@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import type { DebateSeat, ModelInfo, ProviderAccountView } from '@/lib/types';
 import { modelLabel, modelTitle } from '@/lib/models';
+import { ModelPicker, splitCheckedGroups } from '@/components/shared/ModelPicker';
 
 /** Settings → Specialists → debater → Edit → Debate panel: the models a
     `/debate` may seat its personas on. Any model a provider lists can sit
@@ -37,6 +38,12 @@ export function DebatePanel() {
   }, [accounts]);
 
   const account = accounts.find((a) => a.id === providerId);
+  // One list per account, not per render: a fresh array would re-run the
+  // picker's filtering on every keystroke elsewhere in this panel.
+  const pickerGroups = useMemo(
+    () => (account ? splitCheckedGroups(account.model_infos) : []),
+    [account]
+  );
 
   const save = async (next: DebateSeat[]) => {
     try {
@@ -103,14 +110,18 @@ export function DebatePanel() {
             </option>
           ))}
         </select>
-        <select value={model} disabled={!account} onChange={(e) => setModel(e.target.value)}>
-          <option value="">Model…</option>
-          {account?.model_infos.map((m) => (
-            <option key={m.model} value={m.model} title={modelTitle(m)}>
-              {modelLabel(m)}
-            </option>
-          ))}
-        </select>
+        <div style={{ flex: 1, minWidth: 200 }}>
+          <ModelPicker
+            groups={pickerGroups}
+            value={model}
+            optionKey={(m) => m.model}
+            selected={account?.model_infos.find((m) => m.model === model) ?? null}
+            placeholder="Model…"
+            disabled={!account}
+            ariaLabel="Debate seat model"
+            onSelect={(m) => setModel(m)}
+          />
+        </div>
         <input
           value={name}
           placeholder="Name (optional)"

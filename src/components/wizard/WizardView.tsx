@@ -7,16 +7,14 @@ import { SupportModelsStep } from './SupportModelsStep';
 import { isAndroid } from '@/lib/platform';
 import { ApiKeyStep } from './ApiKeyStep';
 import { ConfigureStep } from './ConfigureStep';
-import { ModelDownloadStep } from './ModelDownloadStep';
 import { DoneStep } from './DoneStep';
 
-type StepId = 'apikey' | 'configure' | 'embedding' | 'summarizer' | 'support' | 'done';
+type StepId = 'apikey' | 'configure' | 'support' | 'done';
 
 /** Android's fixed sequence, with no path fork (docs/ANDROID.md §8.3).
  *
- * Android never runs chat locally (D18): what a phone actually needs is both
- * things in order — the memory model Kitty runs itself, then a provider for
- * chat.
+ * Android never runs chat locally (D18): what a phone actually needs is a
+ * provider for chat, then the optional memory model Kitty runs itself.
  *
  * `configure` is dropped too: it sets a default context folder and a global
  * hotkey, neither of which Android has. */
@@ -28,29 +26,16 @@ export function androidSteps(): { id: StepId; label: string }[] {
   ];
 }
 
-/** Desktop's fixed sequence.
+/** Desktop's streamlined 4-step sequence.
  *
- * There used to be a first-screen fork ("run models on this computer, or use
- * your own API key?"), because Kitty could run chat entirely in-process via
- * llama.cpp. That local-chat engine is gone — replaced by LiteRT, which does
- * only embeddings (and, on Windows, compaction summarization), never chat —
- * so "on this computer" was never a real answer for chat and offering it sent
- * a newcomer down a dead path (a "local" provider Kitty can no longer serve).
- * Every install needs a provider, so the wizard just asks for one. */
-export function desktopSteps(adaptivePathwayEnabled: boolean): { id: StepId; label: string }[] {
-  // Its embeddings run on the in-process LiteRT engine regardless of which
-  // provider serves chat, so this is offered unconditionally when the pathway
-  // engine is on — not gated on how the user connects for chat.
-  const embedding = adaptivePathwayEnabled
-    ? [{ id: 'embedding' as const, label: 'Learning model' }]
-    : [];
+ * Combines the optional local helper downloads (memory embedder + summarizer)
+ * into a single `support` step so onboarding never stretches across two
+ * separate download screens. */
+export function desktopSteps(): { id: StepId; label: string }[] {
   return [
     { id: 'apikey', label: 'Connect' },
     { id: 'configure', label: 'Configure' },
-    ...embedding,
-    // Optional but recommended (decision #62): summarizing long chats on this
-    // computer instead of paying the chat provider to do it.
-    { id: 'summarizer', label: 'Summarizer' },
+    { id: 'support', label: 'Kitty’s models' },
     { id: 'done', label: 'Done' },
   ];
 }
@@ -67,7 +52,7 @@ export function repairStepIndex(
     broken === 'provider'
       ? find('apikey')
       : broken === 'models'
-        ? Math.max(find('embedding'), find('support'))
+        ? find('support')
         : broken === 'engine'
           ? find('done')
           : -1;
@@ -76,9 +61,8 @@ export function repairStepIndex(
 
 /** First-run wizard (also Settings → Setup & Repair).
  *
- * Desktop and Android both run a single fixed sequence now — see
- * `desktopSteps`/`androidSteps` for why there's no local-vs-API-key fork on
- * either platform. */
+ * Desktop and Android both run a single fixed sequence — see
+ * `desktopSteps`/`androidSteps`. */
 export function WizardView() {
   // Mode rides on the route (`routeStore` owns the `route://goto`
   // subscription), so opening Setup & Repair and being deep-linked into repair
@@ -115,7 +99,7 @@ export function WizardView() {
         setCfg(c);
         if (mode !== 'repair') return;
         // Every step is open in repair, and it starts at the broken one.
-        const steps = isAndroid() ? androidSteps() : desktopSteps(c.adaptive_pathway_enabled);
+        const steps = isAndroid() ? androidSteps() : desktopSteps();
         setCompletedThrough(steps.length);
         void ipc
           .validateSetup()
@@ -142,7 +126,7 @@ export function WizardView() {
   if (loadError) {
     return (
       <div className="window-root wizard">
-        <p className="error">Couldn't load setup: {loadError}</p>
+        <p className="error">Couldn&apos;t load setup: {loadError}</p>
       </div>
     );
   }
@@ -155,7 +139,7 @@ export function WizardView() {
     );
   }
 
-  const steps = isAndroid() ? androidSteps() : desktopSteps(cfg.adaptive_pathway_enabled);
+  const steps = isAndroid() ? androidSteps() : desktopSteps();
   const current = steps[stepIndex]?.id ?? steps[0]?.id;
 
   const next = () => setStepIndex((i) => Math.min(i + 1, steps.length - 1));
@@ -169,7 +153,7 @@ export function WizardView() {
     <div className="window-root wizard">
       {saveError && (
         <p className="error" onClick={() => setSaveError(null)}>
-          Couldn't save: {saveError}
+          Couldn&apos;t save: {saveError}
         </p>
       )}
       <div className="wizard-steps">
@@ -194,6 +178,8 @@ export function WizardView() {
 
       {current === 'support' && (
         <SupportModelsStep
+          showEmbedding={isAndroid() || cfg.adaptive_pathway_enabled}
+          showSummarizer={!isAndroid()}
           onBack={stepIndex > 0 ? back : undefined}
           onNext={nextAndMark}
           onSkip={nextAndMark}
@@ -201,35 +187,13 @@ export function WizardView() {
       )}
       {current === 'apikey' && (
         <ApiKeyStep
-          onBack={isAndroid() && stepIndex === 0 ? undefined : back}
+          onBack={stepIndex > 0 ? back : undefined}
           onNext={nextAndMark}
           repair={repair}
         />
       )}
       {current === 'configure' && (
         <ConfigureStep cfg={cfg} saveCfg={saveCfg} onBack={back} onNext={nextAndMark} />
-      )}
-      {current === 'embedding' && (
-        <ModelDownloadStep
-          role="embedding"
-          title="Memory model"
-          blurb="Lets Kitty remember how you work across sessions with real semantic recall."
-          skipNote="Optional — without it, chat works as normal and memory stays off."
-          onBack={back}
-          onNext={nextAndMark}
-          onSkip={nextAndMark}
-        />
-      )}
-      {current === 'summarizer' && (
-        <ModelDownloadStep
-          role="chat"
-          title="Summarizer model (recommended)"
-          blurb="Long chats get summarized so they don't run out of room. With this model it happens here on your computer — private, and free. Without it, your chat provider does it, which costs tokens."
-          skipNote="Optional — you can download it later in Settings → Helper models."
-          onBack={back}
-          onNext={nextAndMark}
-          onSkip={nextAndMark}
-        />
       )}
       {current === 'done' && <DoneStep onBack={back} />}
     </div>

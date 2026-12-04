@@ -16,6 +16,7 @@ import { ProviderForm } from './providers/ProviderForm';
 import { blank, hostOf, isLocal } from './providers/providerUtils';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { Banner } from '@/components/shared/Banner';
+import { useRouteStore } from '@/stores/routeStore';
 
 /** The stored provider inside an account view (the form edits only that). */
 function profileOf(p: ProviderAccountView): ProviderProfile {
@@ -25,15 +26,19 @@ function profileOf(p: ProviderAccountView): ProviderProfile {
 }
 
 /** Settings → Providers: the services Kitty talks to, each with its key and
-    the models checked for use in setups (Settings → Setups). */
+    the models checked for use in chats (Settings → Models). */
 export function Providers({ highlight }: { highlight: string | null }) {
+  const goto = useRouteStore((s) => s.goto);
   const [accounts, setAccounts] = useState<ProviderAccountView[]>([]);
   const [cards, setCards] = useState<ProviderView[]>([]);
   const [editing, setEditing] = useState<ProviderProfile | null>(null);
   const [secret, setSecret] = useState('');
-  const [confirmUntrusted, setConfirmUntrusted] = useState(false);
+  const [autoAddToChat, setAutoAddToChat] = useState(true);
+  const [pendingProfile, setPendingProfile] = useState<ProviderProfile | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ text: string; linkToModels?: boolean } | null>(null);
   const [credits, setCredits] = useState<
     Record<
       string,
@@ -64,37 +69,65 @@ export function Providers({ highlight }: { highlight: string | null }) {
   const startNew = () => {
     setEditing({ ...blank(), name: 'OpenRouter' });
     setSecret('');
+    setAutoAddToChat(true);
+    setFormError('');
   };
 
-  const doSave = async () => {
-    if (!editing) return;
+  const doSave = async (profileToSave: ProviderProfile) => {
+    setSaving(true);
+    setFormError('');
     try {
       const hadDefault = cards.some((c) => c.active);
-      await ipc.upsertProvider(editing, secret || null);
+      const beforeIds = new Set(cards.map((c) => c.id));
+      await ipc.upsertProvider(profileToSave, secret.trim() || null, autoAddToChat);
       setEditing(null);
-      setConfirmUntrusted(false);
+      setPendingProfile(null);
       setSecret('');
-      await refresh();
+      const [list, now] = await Promise.all([ipc.listProviderAccounts(), ipc.listProviders()]);
+      setAccounts(list);
+      setCards(now);
+      const added = now.filter((c) => !beforeIds.has(c.id));
       if (!hadDefault) {
-        const now = await ipc.listProviders();
         const def = now.find((c) => c.active);
         if (def) {
-          setNotice(
-            `Kitty added ${def.info.name} under Models and chose it for new chats. Add more there.`
-          );
+          setNotice({
+            text:
+              added.length > 1
+                ? `Added ${added.length} models to your chat menu and set ${def.name} as the default.`
+                : `Added ${def.name} to your chat menu and set it as the default.`,
+            linkToModels: true,
+          });
         }
+      } else if (added.length > 0) {
+        setNotice({
+          text:
+            added.length === 1
+              ? `Added ${added[0].name} to your chat menu.`
+              : `Added ${added.length} models to your chat menu.`,
+          linkToModels: true,
+        });
+      } else if (!autoAddToChat) {
+        setNotice({
+          text: `Saved ${profileToSave.name}. Add its checked models under Models whenever you’re ready.`,
+          linkToModels: true,
+        });
       }
     } catch (e) {
-      setError(String(e));
+      setPendingProfile(null);
+      setFormError(String(e));
+    } finally {
+      setSaving(false);
     }
   };
 
-  const onSave = () => {
-    if (!editing) return;
+  const onSave = (profileToSave: ProviderProfile) => {
     // Saving a non-local provider the user hasn't marked trusted requires an
-    // explicit acknowledgement (Round-2 item 18 — was tier===remote).
-    if (!editing.is_trusted && !isLocal(editing.base_url)) setConfirmUntrusted(true);
-    else void doSave();
+    // explicit acknowledgement (Round-2 item 18).
+    if (!profileToSave.is_trusted && !isLocal(profileToSave.base_url)) {
+      setPendingProfile(profileToSave);
+    } else {
+      void doSave(profileToSave);
+    }
   };
 
   const onDelete = async (p: ProviderAccountView) => {
@@ -113,11 +146,11 @@ export function Providers({ highlight }: { highlight: string | null }) {
       if (hadDefault) {
         const now = await ipc.listProviders();
         const def = now.find((c) => c.id === next);
-        setNotice(
-          def
+        setNotice({
+          text: def
             ? `${def.name} is now the default model for new chats.`
-            : 'There is no default model now. Add a provider to start new chats.'
-        );
+            : 'There is no default model now. Add a provider to start new chats.',
+        });
       }
     } catch (e) {
       setError(String(e));
@@ -144,12 +177,19 @@ export function Providers({ highlight }: { highlight: string | null }) {
         <Banner
           tone="ok"
           actions={
-            <button className="link" onClick={() => setNotice('')}>
-              Dismiss
-            </button>
+            <>
+              {notice.linkToModels && (
+                <button className="link" onClick={() => goto('settings', { section: 'setups' })}>
+                  Open Models
+                </button>
+              )}
+              <button className="link" onClick={() => setNotice(null)}>
+                Dismiss
+              </button>
+            </>
           }
         >
-          {notice}
+          {notice.text}
         </Banner>
       )}
       <div className="provider-list">
@@ -188,7 +228,7 @@ export function Providers({ highlight }: { highlight: string | null }) {
                   {checked} of {p.models.length} model{p.models.length === 1 ? '' : 's'} checked ·{' '}
                   {(() => {
                     const n = cards.filter((c) => c.info.provider_id === p.id).length;
-                    return `${n} in use under Models`;
+                    return `${n} in chat menu`;
                   })()}
                   {['custom_openai', 'ollama', 'local'].includes(p.provider_type) &&
                     ` · ${p.base_url}`}
@@ -240,6 +280,8 @@ export function Providers({ highlight }: { highlight: string | null }) {
                   onClick={() => {
                     setEditing(profileOf(p));
                     setSecret('');
+                    setAutoAddToChat(true);
+                    setFormError('');
                   }}
                   title="Edit — key, settings, and which models are checked"
                   aria-label={`Edit ${p.name}`}
@@ -264,28 +306,36 @@ export function Providers({ highlight }: { highlight: string | null }) {
           profile={editing}
           secret={secret}
           setups={cards.map((c) => c.setup)}
+          autoAddToChat={autoAddToChat}
+          onAutoAddToChat={setAutoAddToChat}
+          saving={saving}
+          saveError={formError}
           onChange={setEditing}
           onSecret={setSecret}
-          onCancel={() => setEditing(null)}
+          onCancel={() => {
+            setEditing(null);
+            setFormError('');
+          }}
           onSave={onSave}
         />
       )}
 
-      {confirmUntrusted && editing && (
-        <Modal
-          title="This provider isn’t marked trusted"
-          onClose={() => setConfirmUntrusted(false)}
-        >
+      {pendingProfile && (
+        <Modal title="This provider isn’t marked trusted" onClose={() => setPendingProfile(null)}>
           <p>
             Prompts, file contents, and tool outputs may be transmitted to{' '}
-            <strong>{hostOf(editing.base_url)}</strong> — an unverified third party. Mark it trusted
-            in the form if you control it.
+            <strong>{hostOf(pendingProfile.base_url)}</strong> — an unverified third party. Mark it
+            trusted in the form if you control it.
           </p>
           <div className="row">
-            <button className="primary" onClick={() => void doSave()}>
-              I understand — save anyway
+            <button
+              className="primary"
+              disabled={saving}
+              onClick={() => void doSave(pendingProfile)}
+            >
+              {saving ? 'Saving…' : 'I understand — save anyway'}
             </button>
-            <button onClick={() => setConfirmUntrusted(false)}>Cancel</button>
+            <button onClick={() => setPendingProfile(null)}>Cancel</button>
           </div>
         </Modal>
       )}

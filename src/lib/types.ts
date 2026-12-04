@@ -230,6 +230,15 @@ export type ProviderType =
   | 'deepinfra'
   | 'custom_openai';
 
+/** A model server answering on this computer (`scan_local_servers`). */
+export interface LocalServer {
+  kind: 'ollama' | 'lmstudio' | 'llama_server';
+  label: string;
+  provider_type: ProviderType;
+  base_url: string;
+  model_count: number;
+}
+
 export interface ProviderProfile {
   id: string;
   name: string;

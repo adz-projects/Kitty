@@ -137,6 +137,29 @@ pub async fn test_connection_with_key(
                     req = req.bearer_auth(key);
                 }
                 match req.send().await {
+                    // A custom endpoint typed without `/v1` (e.g. Ollama or
+                    // llama-server root) answers 404 on `/models` — retry
+                    // `/v1/models` automatically before reporting failure.
+                    Ok(resp)
+                        if resp.status() == reqwest::StatusCode::NOT_FOUND
+                            && profile.provider_type == "custom_openai" =>
+                    {
+                        if let Some(v1_base) = endpoint::with_v1_fallback(&base) {
+                            let mut v1_req = client
+                                .get(format!("{v1_base}/models"))
+                                .timeout(Duration::from_secs(10));
+                            if let Some(key) = key.clone() {
+                                v1_req = v1_req.bearer_auth(key);
+                            }
+                            if let Ok(v1_resp) = v1_req.send().await {
+                                if v1_resp.status().is_success() {
+                                    return Ok(());
+                                }
+                                return Err(format!("{v1_base} returned {}", v1_resp.status()));
+                            }
+                        }
+                        return Err(format!("{base} returned {}", resp.status()));
+                    }
                     // A reachable endpoint that rejects us is a *different*
                     // problem from an unreachable one, and trying the other
                     // scheme won't fix a bad key — report it and stop.
@@ -348,6 +371,25 @@ mod tests {
             .await;
 
         let p = profile(&unconfigured_id(), "deepinfra", &server.url(), vec![]);
+        let result = test_connection(&p).await;
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn custom_openai_without_v1_falls_back_to_v1_models_on_404() {
+        let mut server = mockito::Server::new_async().await;
+        let _root = server
+            .mock("GET", "/models")
+            .with_status(404)
+            .create_async()
+            .await;
+        let _v1 = server
+            .mock("GET", "/v1/models")
+            .with_status(200)
+            .create_async()
+            .await;
+
+        let p = profile(&unconfigured_id(), "custom_openai", &server.url(), vec![]);
         let result = test_connection(&p).await;
         assert_eq!(result, Ok(()));
     }

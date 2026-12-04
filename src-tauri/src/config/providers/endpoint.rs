@@ -29,6 +29,21 @@ pub fn candidates(input: &str) -> Vec<String> {
     vec![format!("https://{trimmed}"), format!("http://{trimmed}")]
 }
 
+/// Append `/v1` to an OpenAI-compatible base URL that does not already carry
+/// it, so a user typing `http://localhost:11434` or `http://192.168.1.5:8080`
+/// works without knowing whether the server mounts `/models` or `/v1/models`.
+pub fn with_v1_fallback(base: &str) -> Option<String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/v1") || lower.contains("/v1/") {
+        return None;
+    }
+    Some(format!("{trimmed}/v1"))
+}
+
 /// A reqwest failure, said in words a user can act on.
 ///
 /// reqwest's own `Display` is written for developers: "builder error",
@@ -137,6 +152,21 @@ mod tests {
                 "http://myhost:8080/v1".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn with_v1_fallback_appends_only_when_missing() {
+        assert_eq!(
+            with_v1_fallback("http://localhost:11434"),
+            Some("http://localhost:11434/v1".to_string())
+        );
+        assert_eq!(
+            with_v1_fallback("http://192.168.1.5:8080/"),
+            Some("http://192.168.1.5:8080/v1".to_string())
+        );
+        assert_eq!(with_v1_fallback("http://localhost:11434/v1"), None);
+        assert_eq!(with_v1_fallback("https://api.example.com/v1/openai"), None);
+        assert_eq!(with_v1_fallback(""), None);
     }
 
     #[test]

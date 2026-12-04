@@ -5,9 +5,11 @@ import { priceHint } from '@/lib/models';
 import type { ProviderAccountView, ProviderView, Setup } from '@/lib/types';
 import { CopyIcon } from '@/components/icons/CopyIcon';
 import { PencilIcon } from '@/components/icons/PencilIcon';
+import { StarIcon } from '@/components/icons/StarIcon';
 import { TrashIcon } from '@/components/icons/TrashIcon';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { Banner } from '@/components/shared/Banner';
+import { useRouteStore } from '@/stores/routeStore';
 import { SetupForm } from './setups/SetupForm';
 import {
   blankSetup,
@@ -18,14 +20,17 @@ import {
   setupTitle,
 } from './setups/setupUtils';
 
-/** Settings → Models (internally "setups"): what chats run on. Each is a checked model with a
-    name, a thinking level, a context length and a system prompt; the chat's
-    model menu lists them in this order. */
+/** Settings → Models (internally "setups"): what chats run on. Each is a
+    checked model with a name, a thinking level, a context length and a system
+    prompt; the chat's model menu lists them in this order. */
 export function Setups({ highlight }: { highlight: string | null }) {
+  const goto = useRouteStore((s) => s.goto);
   const [cards, setCards] = useState<ProviderView[]>([]);
   const [accounts, setAccounts] = useState<ProviderAccountView[]>([]);
   const [editing, setEditing] = useState<Setup | null>(null);
+  const [makeDefault, setMakeDefault] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
   const [settingDefault, setSettingDefault] = useState(false);
   const [needsDefault, setNeedsDefault] = useState(false);
   const [error, setError] = useState('');
@@ -55,13 +60,17 @@ export function Setups({ highlight }: { highlight: string | null }) {
   const save = async () => {
     if (!editing) return;
     setSaving(true);
-    setError('');
+    setFormError('');
     try {
-      await ipc.upsertSetup(editing);
+      const saved = await ipc.upsertSetup(editing);
+      if (makeDefault && !editing.id) {
+        await ipc.setDefaultProvider(saved.id);
+      }
       setEditing(null);
+      setMakeDefault(false);
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setFormError(String(e));
     } finally {
       setSaving(false);
     }
@@ -145,27 +154,32 @@ export function Setups({ highlight }: { highlight: string | null }) {
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <h1>Models</h1>
         <div className="row">
-          <button
-            onClick={() => void redetectAll()}
-            disabled={redetecting || cards.length === 0}
-            title="Check again which thinking levels each model offers"
-          >
-            {redetecting ? 'Re-detecting…' : 'Re-detect thinking levels'}
-          </button>
-          <button
-            className="primary"
-            onClick={() => setEditing(blankSetup(accounts))}
-            disabled={!hasModels}
-            title={hasModels ? undefined : 'Add a provider and check a model first'}
-          >
-            Add model
-          </button>
+          {hasModels ? (
+            <button
+              className="primary"
+              onClick={() => {
+                setEditing(
+                  blankSetup(
+                    accounts,
+                    cards.map((c) => c.setup)
+                  )
+                );
+                setMakeDefault(false);
+                setFormError('');
+              }}
+            >
+              Add model
+            </button>
+          ) : (
+            <button className="primary" onClick={() => goto('settings', { section: 'providers' })}>
+              Add a provider
+            </button>
+          )}
         </div>
       </div>
       <p className="muted">
-        The models your chats can use: each is one of your providers&apos; models, with your own
-        name for it and optional settings (how hard it thinks, its context size, a system prompt).
-        Drag ⠿ to set the order the chat&apos;s model menu shows them in.
+        The models shown in your chat menu: customize a model&apos;s name, thinking level, context
+        size, or system prompt, or duplicate one for a separate persona. Drag ⠿ to reorder.
       </p>
       {error && <div className="chat-error">{error}</div>}
       {notice && (
@@ -183,40 +197,49 @@ export function Setups({ highlight }: { highlight: string | null }) {
       {needsDefault && (
         <Banner tone="warn">
           Your default ran on this device, which Kitty no longer supports. Choose another default
-          setup below.
+          model below.
         </Banner>
       )}
 
-      <label className="field default-model-field">
-        <span>Default model for new chats</span>
-        <select
-          value={active?.id ?? ''}
-          disabled={settingDefault || usable.length === 0}
-          onChange={(e) => void onDefault(e.target.value)}
-          title={active ? setupTitle(active) : undefined}
-        >
-          {!active && (
-            <option value="" disabled>
-              {usable.length === 0 ? 'Add a model first' : 'Choose a model'}
-            </option>
-          )}
-          {usable.map((c) => (
-            <option key={c.id} value={c.id} title={setupTitle(c)}>
-              {c.name}
-            </option>
-          ))}
-        </select>
-        <small className="muted">
-          {settingDefault ? 'Checking the model…' : 'Chats already open keep their own model.'}
-        </small>
-      </label>
+      {usable.length > 0 && (
+        <label className="field default-model-field">
+          <span>Default model for new chats</span>
+          <select
+            value={active?.id ?? ''}
+            disabled={settingDefault}
+            onChange={(e) => void onDefault(e.target.value)}
+            title={active ? setupTitle(active) : undefined}
+          >
+            {!active && (
+              <option value="" disabled>
+                Choose a model
+              </option>
+            )}
+            {usable.map((c) => (
+              <option key={c.id} value={c.id} title={setupTitle(c)}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <small className="muted">
+            {settingDefault ? 'Checking the model…' : 'Chats already open keep their own model.'}
+          </small>
+        </label>
+      )}
 
       <div className="provider-list">
         {cards.length === 0 && (
           <p className="muted">
-            {hasModels
-              ? 'No models yet. Add one to start chatting.'
-              : 'No models yet. Add a provider and check the models you want first.'}
+            {hasModels ? (
+              'No models in your chat menu yet. Click Add model above to add one.'
+            ) : (
+              <>
+                No models yet.{' '}
+                <button className="link" onClick={() => goto('settings', { section: 'providers' })}>
+                  Connect a provider first →
+                </button>
+              </>
+            )}
           </p>
         )}
         {cards.map((c, i) => {
@@ -290,7 +313,7 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 </div>
                 {c.disabled_reason === 'model_unavailable' && (
                   <div className="chat-error">
-                    Its model is no longer checked under Providers. Edit the setup to choose
+                    Its model is no longer checked under Providers. Edit this model to choose
                     another.
                   </div>
                 )}
@@ -299,6 +322,18 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 )}
               </div>
               <div className="row provider-row-actions">
+                {!c.active && !c.disabled_reason && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled={settingDefault}
+                    onClick={() => void onDefault(c.id)}
+                    title={`Make ${c.name} the default for new chats`}
+                    aria-label={`Set ${c.name} as default`}
+                  >
+                    <StarIcon filled={false} />
+                  </button>
+                )}
                 {cards.length > 1 && (
                   <>
                     <button
@@ -325,7 +360,11 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 )}
                 <button
                   className="icon-button"
-                  onClick={() => setEditing({ ...c.setup })}
+                  onClick={() => {
+                    setEditing({ ...c.setup });
+                    setMakeDefault(false);
+                    setFormError('');
+                  }}
                   title="Edit"
                   aria-label={`Edit ${c.name}`}
                 >
@@ -333,7 +372,11 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 </button>
                 <button
                   className="icon-button"
-                  onClick={() => setEditing(duplicateOf(c.setup))}
+                  onClick={() => {
+                    setEditing(duplicateOf(c.setup));
+                    setMakeDefault(false);
+                    setFormError('');
+                  }}
                   title="Duplicate"
                   aria-label={`Duplicate ${c.name}`}
                 >
@@ -353,12 +396,32 @@ export function Setups({ highlight }: { highlight: string | null }) {
         })}
       </div>
 
+      {cards.length > 0 && (
+        <div className="row" style={{ marginTop: 4 }}>
+          <button
+            type="button"
+            className="link"
+            onClick={() => void redetectAll()}
+            disabled={redetecting}
+            title="Check again which thinking levels each model offers"
+          >
+            {redetecting ? 'Re-detecting thinking levels…' : 'Re-detect thinking levels'}
+          </button>
+        </div>
+      )}
+
       {editing && (
         <SetupForm
           setup={editing}
           accounts={accounts}
+          makeDefault={makeDefault}
+          onMakeDefault={setMakeDefault}
+          saveError={formError}
           onChange={setEditing}
-          onCancel={() => setEditing(null)}
+          onCancel={() => {
+            setEditing(null);
+            setFormError('');
+          }}
           onSave={() => void save()}
           saving={saving}
         />

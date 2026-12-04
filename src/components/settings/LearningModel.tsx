@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { isAndroid } from '@/lib/platform';
 import type { LearningModelSetting, ProviderAccountView } from '@/lib/types';
-import { modelLabel, modelTitle } from '@/lib/models';
+import { ModelPicker, splitCheckedGroups } from '@/components/shared/ModelPicker';
 
 type Kind = LearningModelSetting['kind'];
 
@@ -64,6 +64,12 @@ export function LearningModel() {
 
   const account =
     draft.kind === 'provider' ? accounts.find((a) => a.id === draft.provider_id) : undefined;
+  // One list per account, not per render: a fresh array would re-run the
+  // picker's filtering on every keystroke elsewhere in this panel.
+  const pickerGroups = useMemo(
+    () => (account ? splitCheckedGroups(account.model_infos) : []),
+    [account]
+  );
   const incomplete = draft.kind === 'provider' && (!draft.provider_id || !draft.model);
   const dirty = !sameLearningModel(draft, saved);
   const android = isAndroid();
@@ -128,24 +134,31 @@ export function LearningModel() {
                 </option>
               ))}
             </select>
-            <select
-              value={draft.model}
-              disabled={busy || !account}
-              onChange={(e) =>
-                setDraft({
-                  kind: 'provider',
-                  provider_id: draft.provider_id,
-                  model: e.target.value,
-                })
-              }
-            >
-              <option value="">Model…</option>
-              {account?.model_infos.map((m) => (
-                <option key={m.model} value={m.model} title={modelTitle(m)}>
-                  {modelLabel(m)}
-                </option>
-              ))}
-            </select>
+            <div style={{ flex: 1, minWidth: 200 }}>
+              <ModelPicker
+                groups={pickerGroups}
+                value={draft.model}
+                optionKey={(m) => m.model}
+                selected={account?.model_infos.find((m) => m.model === draft.model) ?? null}
+                unavailableLabel={
+                  draft.model &&
+                  account &&
+                  !account.model_infos.some((m) => m.model === draft.model)
+                    ? draft.model
+                    : null
+                }
+                placeholder="Model…"
+                disabled={busy || !account}
+                ariaLabel="Memory learning model"
+                onSelect={(model) =>
+                  setDraft({
+                    kind: 'provider',
+                    provider_id: draft.provider_id,
+                    model,
+                  })
+                }
+              />
+            </div>
           </div>
         )}
       </div>
