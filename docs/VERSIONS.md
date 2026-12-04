@@ -243,6 +243,14 @@ command or script>` key before answering `allow`; the tool reports that
 result and removes the key. An engine without the server makes `/ssh` refuse
 with the "engine is older" message.
 
+Daemon **2.12.1** (Kitty 1.5.0). A fix, API version stays 2: the
+OpenAI-compatible provider adds `/v1` to a base URL only when its path does
+not already end in a version segment (`api_root`). `{base}/v1/chat/completions`
+is unchanged for every base that worked before; a versioned base such as Z.ai's
+`https://api.z.ai/api/paas/v4` is now the API root as given, where it used to
+become `…/v4/v1/chat/completions`. Kitty 1.5.0 offers Z.ai in Add provider and
+relies on this; on an older engine a Z.ai card lists its models but cannot chat.
+
 Also additive: a fourth schedule kind, `calendar`: `cron` holds a 5-field
 crontab rule evaluated in the daemon's local time (`croner`), driven like the
 timer kinds from a persisted `next_run_at`, so it keeps its clock time across
