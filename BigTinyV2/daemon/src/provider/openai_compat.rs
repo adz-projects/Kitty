@@ -142,6 +142,31 @@ const DIRECT_PROBE_TTL: Duration = Duration::from_secs(60);
 /// background anyway, so this only bounds how often that refresh runs.
 const DIRECT_PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(600);
 
+/// The URL under which `chat/completions` and `models` sit.
+///
+/// A plain base (`http://host:8080`, `https://api.openai.com`) gets the
+/// conventional `/v1`. A base whose path already ends in an API version
+/// segment (`/v1`, Z.ai's `/api/paas/v4`, `/compatible-mode/v1`) is the root
+/// as given: appending `/v1` to it would build a path the service does not
+/// serve.
+pub(super) fn api_root(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let last = base.rsplit('/').next().unwrap_or("");
+    let has_scheme_only = base
+        .split("://")
+        .nth(1)
+        .map_or(true, |rest| !rest.contains('/'));
+    let versioned = !has_scheme_only
+        && last.len() > 1
+        && last.starts_with('v')
+        && last[1..].chars().all(|c| c.is_ascii_digit());
+    if versioned {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
 /// `scheme://host:port` of a URL, for keying the direct-probe cache and
 /// building the probe request. Falls back to the whole string if it does not
 /// parse, which only makes the cache key coarser.
@@ -346,7 +371,8 @@ impl OpenAICompatibleProvider {
                 }
                 None => match result.first_mut() {
                     Some(first) if first["role"] == "system" => {
-                        let joined = format!("{}\n\n{text}", first["content"].as_str().unwrap_or(""));
+                        let joined =
+                            format!("{}\n\n{text}", first["content"].as_str().unwrap_or(""));
                         first["content"] = Value::String(joined);
                     }
                     _ => result.insert(0, serde_json::json!({"role": "system", "content": text})),
@@ -474,7 +500,11 @@ impl OpenAICompatibleProvider {
         };
         match cached {
             Some((ok, at)) => {
-                let ttl = if ok { DIRECT_PROBE_TTL } else { DIRECT_PROBE_NEGATIVE_TTL };
+                let ttl = if ok {
+                    DIRECT_PROBE_TTL
+                } else {
+                    DIRECT_PROBE_NEGATIVE_TTL
+                };
                 if at.elapsed() >= ttl {
                     // Stale: answer from the last verdict now and refresh it
                     // on the side, rather than holding this request for up to
@@ -561,7 +591,7 @@ impl Provider for OpenAICompatibleProvider {
         schema: SchemaDirective,
     ) -> Result<Pin<Box<dyn Stream<Item = Delta> + Send>>, ProviderError> {
         let model = self.resolve_model(model.as_deref());
-        let url = format!("{}/v1/chat/completions", self.config.base_url);
+        let url = format!("{}/chat/completions", api_root(&self.config.base_url));
         // Self-hosted chat templates (llama.cpp `llama-server`'s Qwen3, some
         // Ollama templates) raise "System message must be at the beginning of
         // conversation" on any system message that isn't first — but the
@@ -736,7 +766,7 @@ impl Provider for OpenAICompatibleProvider {
     }
 
     async fn discover_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let url = format!("{}/v1/models", self.config.base_url);
+        let url = format!("{}/models", api_root(&self.config.base_url));
         let resp = self
             .client
             .get(&url)
@@ -783,7 +813,7 @@ impl Provider for OpenAICompatibleProvider {
     }
 
     async fn check_health(&self) -> HealthStatus {
-        let url = format!("{}/v1/models", self.config.base_url);
+        let url = format!("{}/models", api_root(&self.config.base_url));
         let start = std::time::Instant::now();
 
         // A per-request timeout, not the shared client's default — `self.client`
@@ -2617,6 +2647,37 @@ mod sse_tests {
         assert!(provider.direct_is_reachable(&server.url()).await);
         probe.assert_async().await;
         chat.assert_async().await;
+    }
+
+    #[test]
+    fn api_root_appends_v1_only_to_an_unversioned_base() {
+        assert_eq!(api_root("http://host:8080"), "http://host:8080/v1");
+        assert_eq!(
+            api_root("https://api.deepseek.com/"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            api_root("https://box.ts.net/openai"),
+            "https://box.ts.net/openai/v1"
+        );
+        assert_eq!(
+            api_root("https://api.z.ai/api/paas/v4"),
+            "https://api.z.ai/api/paas/v4"
+        );
+        assert_eq!(
+            api_root("https://api.moonshot.ai/v1/"),
+            "https://api.moonshot.ai/v1"
+        );
+        assert_eq!(
+            api_root("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        );
+        // A host whose name merely looks like a version is not a path.
+        assert_eq!(api_root("http://v2"), "http://v2/v1");
+        assert_eq!(
+            api_root("https://api.example.com/video"),
+            "https://api.example.com/video/v1"
+        );
     }
 
     #[test]
