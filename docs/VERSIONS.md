@@ -243,6 +243,14 @@ command or script>` key before answering `allow`; the tool reports that
 result and removes the key. An engine without the server makes `/ssh` refuse
 with the "engine is older" message.
 
+Daemon **2.12.2** (Kitty 1.5.1). A fix, API version stays 2: a
+`request_more_steps` call at a step-budget checkpoint is answered in-process
+with a synthetic tool result, so the transcript keeps a valid
+`assistant(tool_calls) -> tool(result)` exchange. It used to be stripped
+without a result, leaving a bare trailing assistant message that a provider
+rejected or read as finished, which ended the turn. A checkpoint that bounced
+other calls back still offers `request_more_steps` on the next step.
+
 Daemon **2.12.1** (Kitty 1.5.0). A fix, API version stays 2: the
 OpenAI-compatible provider adds `/v1` to a base URL only when its path does
 not already end in a version segment (`api_root`). `{base}/v1/chat/completions`
