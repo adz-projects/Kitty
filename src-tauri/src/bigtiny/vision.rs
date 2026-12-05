@@ -79,11 +79,23 @@ async fn discover(
             .await
             .ok()
             .flatten(),
-        // A llama.cpp/LM Studio server exposes no agreed capability field, and
-        // guessing from `/props` would be inventing a signal rather than
-        // reading one. These are exactly the profiles the manual override
-        // exists for.
-        "custom_openai" => None,
+        // The server's own `/models` listing first (llama-server reports
+        // `input_modalities` and `capabilities`). A hosted API that lists bare
+        // ids falls back to the catalog; a server the user runs never does,
+        // since its build may lack the projector the hosted one ships with.
+        "custom_openai" => {
+            match crate::commands::custom_openai_accepts_images(base_url, model).await {
+                Some(found) => Some(found),
+                None if crate::config::providers::catalog_window_applies(
+                    provider_type,
+                    base_url,
+                ) =>
+                {
+                    catalog_accepts_images(app, model).await
+                }
+                None => None,
+            }
+        }
         // Hosted providers go through the OpenRouter catalog, the app's
         // existing universal capability source — already cached in `AppState`.
         _ => catalog_accepts_images(app, model).await,
@@ -145,6 +157,24 @@ pub async fn ensure_vision_cached(app: &AppHandle, card_id: &str) {
         tracing::warn!("failed to persist discovered vision capability: {e}");
     }
     tracing::info!(card_id, model, found, "discovered model vision support");
+}
+
+/// Discover every setup's vision support in the background, so a setup saved
+/// before discovery existed (or whose server was down then) is right before
+/// its first chat, not only after. A card with a remembered verdict costs one
+/// map lookup; a found verdict is saved, which tells every window to refresh.
+pub fn spawn_discover_all(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let ids: Vec<String> = {
+            let state = app.state::<AppState>();
+            let cfg = state.config.lock().unwrap();
+            cfg.cards().into_iter().map(|c| c.id).collect()
+        };
+        for id in ids {
+            ensure_vision_cached(&app, &id).await;
+        }
+    });
 }
 
 /// The verdict for one profile, read from an already-taken `Config` snapshot.

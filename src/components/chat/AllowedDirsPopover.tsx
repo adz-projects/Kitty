@@ -26,7 +26,13 @@ export function AllowedDirsPopover({
 }) {
   const [open, setOpen] = useState(false);
   const { dirs, revoke, error } = useAllowedDirs(sessionId, open);
-  const { triggerRef, popoverRef, style } = usePopoverPosition(open, () => setOpen(false));
+  // Positioned when the panel is actually rendered, not when the hover
+  // begins: the list loads after `open` turns true, so measuring on `open`
+  // alone found no panel on a chat's first hover, and the panel then fell
+  // back to the class's own `position: absolute` inside the pill, hanging
+  // off the window's left edge and clipped to a narrow strip.
+  const shown = open && dirs !== null;
+  const { triggerRef, popoverRef, style } = usePopoverPosition(shown, () => setOpen(false));
 
   // `usePopoverPosition` places the panel four pixels clear of the pill, and
   // closing on the pill's own `mouseleave` meant that gap closed the popover
@@ -66,7 +72,7 @@ export function AllowedDirsPopover({
       }}
     >
       {children}
-      {open && dirs && (
+      {shown && dirs && (
         <div
           ref={popoverRef}
           className="mode-popover allowed-dirs-popover"

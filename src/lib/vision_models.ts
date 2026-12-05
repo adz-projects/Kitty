@@ -21,7 +21,7 @@ const VISION_PATTERNS: RegExp[] = [
   /\bo3\b/i,
   /\bo4\b/i,
   /claude-3/i,
-  /claude-(sonnet|opus|haiku)-4/i,
+  /claude-(sonnet|opus|haiku|fable)-([4-9]|\d{2})/i,
   /gemini/i,
   /pixtral/i,
   /llama-3\.2.*vision/i,
@@ -44,6 +44,9 @@ const VISION_PATTERNS: RegExp[] = [
   // above), it dropped the separate "-VL" suffix naming convention those
   // patterns rely on, so it needs its own explicit entry.
   /qwen3\.6/i,
+  // Qwen4 is natively multimodal (a llama-server reports
+  // `input_modalities: ["text","image","video"]` for `qwen4-35b-a3b`).
+  /qwen-?4/i,
 ];
 
 const NON_VISION_OVERRIDES: RegExp[] = [/o1-mini/i, /o3-mini/i, /o4-mini/i];

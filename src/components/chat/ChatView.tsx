@@ -1,7 +1,7 @@
 import { ResearchProgressCard } from './ResearchProgressCard';
 import { useEffect, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
-import { ipc, onFileDrop, pickFolder } from '@/lib/ipc';
+import { ipc, onConfigChanged, onFileDrop, pickFolder } from '@/lib/ipc';
 import { humanizeChatError, useChatStore } from '@/stores/chatStore';
 import { useStackStore } from '@/stores/stackStore';
 import { useArtifactsStore } from '@/stores/artifactsStore';
@@ -108,6 +108,10 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   useEffect(() => {
     bindEvents();
     void refreshProvider();
+    // A setup's image support can be discovered after the window opened
+    // (startup probes run in the background); the save announces it.
+    const un = onConfigChanged(() => void refreshProvider());
+    return () => void un.then((fn) => fn());
   }, [bindEvents, refreshProvider]);
 
   // The chat's `outputs` listing, for the cards under its answers (and the

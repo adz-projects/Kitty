@@ -83,7 +83,14 @@ async fn card_views(
             network_tier: card.network_tier(),
             has_secret: secrets.get(&provider.id).copied().unwrap_or(false),
             active: cfg.active_provider_id.as_deref() == Some(&card.id),
-            accepts_images: crate::bigtiny::vision::vision_for_profile(cfg, &card),
+            // Until discovery has run, a hosted model the catalog says reads
+            // images is taken at its word (the model lists already show it
+            // as "vision"); a self-hosted one waits for its own server.
+            accepts_images: crate::bigtiny::vision::vision_for_profile(cfg, &card).or_else(|| {
+                (info.vision
+                    && providers::catalog_window_applies(&card.provider_type, &card.base_url))
+                .then_some(true)
+            }),
             tools_supported: card.tools_supported(catalog),
             effort: crate::bigtiny::effort::summary_for_profile(cfg, &card, detecting),
             info,
@@ -373,6 +380,76 @@ fn vision_from_show(json: &serde_json::Value) -> Option<bool> {
             .filter_map(|c| c.as_str())
             .any(|c| c.eq_ignore_ascii_case("vision") || c.eq_ignore_ascii_case("multimodal")),
     )
+}
+
+/// Best-effort vision probe for a `custom_openai` server, from its own model
+/// listing. A llama.cpp server (and others copying OpenRouter's shape) lists
+/// `architecture.input_modalities` per entry in `data`, and llama-server adds
+/// an Ollama-style `models[].capabilities` array (`"multimodal"`). Kitty fell
+/// back to the name patterns for every such server, so a self-hosted vision
+/// model the patterns didn't know refused images it reads.
+///
+/// Tries `{base}/models`, then `{base}/v1/models` when the base carries no
+/// `/v1`. `None` when neither answers with a recognizable field, so a hosted
+/// API that lists bare ids falls through to the catalog.
+pub async fn custom_openai_accepts_images(base_url: &str, model: &str) -> Option<bool> {
+    let base = base_url.trim().trim_end_matches('/');
+    let mut urls = vec![format!("{base}/models")];
+    if let Some(v1) = crate::config::providers::endpoint::with_v1_fallback(base) {
+        urls.push(format!("{v1}/models"));
+    }
+    let client = crate::util::http_client();
+    for url in urls {
+        let Ok(resp) = client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(found) = vision_from_models_list(&json, model) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Read one model's image support out of an OpenAI-compatible `/models`
+/// listing: `data[].architecture.input_modalities` first, then llama-server's
+/// `models[].capabilities`. Split out pure so it is testable without a server.
+fn vision_from_models_list(json: &serde_json::Value, model: &str) -> Option<bool> {
+    let same = |entry: &serde_json::Value, keys: &[&str]| {
+        keys.iter().any(|k| {
+            entry
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id.eq_ignore_ascii_case(model))
+        })
+    };
+    let from_data = json
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|list| list.iter().find(|e| same(e, &["id"])))
+        .and_then(|e| e.pointer("/architecture/input_modalities"))
+        .and_then(|m| m.as_array())
+        .map(|mods| {
+            mods.iter()
+                .filter_map(|m| m.as_str())
+                .any(|m| m.eq_ignore_ascii_case("image"))
+        });
+    if from_data.is_some() {
+        return from_data;
+    }
+    json.get("models")
+        .and_then(|d| d.as_array())
+        .and_then(|list| list.iter().find(|e| same(e, &["model", "name"])))
+        .and_then(vision_from_show)
 }
 
 /// Pull `<arch>.context_length` out of an Ollama `/api/show` `model_info`
@@ -1079,6 +1156,35 @@ mod tests {
             vision_from_show(&serde_json::json!({"capabilities": "vision"})),
             None
         );
+    }
+
+    /// The shape a llama-server serving a vision model actually returns.
+    #[test]
+    fn vision_from_models_list_reads_a_llama_server_listing() {
+        let body = serde_json::json!({
+            "models": [{"name": "qwen4-35b-a3b", "model": "qwen4-35b-a3b",
+                        "capabilities": ["completion", "multimodal"]}],
+            "object": "list",
+            "data": [{"id": "qwen4-35b-a3b",
+                      "architecture": {"input_modalities": ["text", "image", "video"]}}]
+        });
+        assert_eq!(vision_from_models_list(&body, "qwen4-35b-a3b"), Some(true));
+        assert_eq!(vision_from_models_list(&body, "other"), None);
+
+        let text_only = serde_json::json!({
+            "data": [{"id": "m", "architecture": {"input_modalities": ["text"]}}]
+        });
+        assert_eq!(vision_from_models_list(&text_only, "m"), Some(false));
+
+        let caps_only = serde_json::json!({
+            "models": [{"model": "m", "capabilities": ["completion"]}],
+            "data": [{"id": "m"}]
+        });
+        assert_eq!(vision_from_models_list(&caps_only, "m"), Some(false));
+
+        // A hosted API listing bare ids answers nothing.
+        let bare = serde_json::json!({"data": [{"id": "m", "object": "model"}]});
+        assert_eq!(vision_from_models_list(&bare, "m"), None);
     }
 
     #[test]

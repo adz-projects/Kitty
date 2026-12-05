@@ -9,6 +9,9 @@ describe('supportsImages', () => {
       'gemini-2.0-flash',
       'llava:13b',
       'qwen2-vl:7b',
+      'claude-opus-5-5',
+      'claude-fable-5-2',
+      'qwen4-35b-a3b',
     ]) {
       expect(supportsImages(m)).toBe(true);
     }

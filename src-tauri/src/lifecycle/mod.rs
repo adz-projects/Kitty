@@ -311,6 +311,8 @@ pub(crate) async fn install_handle(app: &AppHandle, handle: crate::state::Daemon
     if let Err(e) = crate::bigtiny::providers::sync_all_providers(app).await {
         tracing::warn!("bigtiny provider sync failed: {e}");
     }
+    // Which setups read images, before the user reaches for an attach button.
+    crate::bigtiny::vision::spawn_discover_all(app);
     // Self-heal the bundled plugins' MCP-server registrations (command path
     // across an update/reinstall, enabled state matching Settings) —
     // deferred to the background if the daemon's own startup probe hasn't
