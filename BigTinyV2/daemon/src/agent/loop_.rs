@@ -976,11 +976,13 @@ fn decide_turn_mode(
     wrapup_issued: bool,
     wrapup_due: bool,
     deadline_due: bool,
+    budget_pending: bool,
 ) -> TurnMode {
+    let step_due = budget_pending || (step > 0 && step % 20 == 0);
     if wrapup_issued {
         // Already fired once; the unconditional `break` in the completion
         // block is what normally ends the turn, this is the belt.
-        if step > 0 && step % 20 == 0 {
+        if step_due {
             return TurnMode::StepNudge;
         }
         return TurnMode::Normal;
@@ -989,11 +991,22 @@ fn decide_turn_mode(
         TurnMode::WrapUp(WrapUpReason::Deadline)
     } else if wrapup_due {
         TurnMode::WrapUp(WrapUpReason::Context)
-    } else if step > 0 && step % 20 == 0 {
+    } else if step_due {
         TurnMode::StepNudge
     } else {
         TurnMode::Normal
     }
+}
+
+/// Synthetic tool result returned for `request_more_steps` so the transcript
+/// keeps a valid `assistant(tool_calls) -> tool(result)` exchange instead of
+/// ending on a bare assistant message (which providers reject or treat as
+/// finished).
+fn budget_grant_message(max_steps: i64) -> String {
+    format!(
+        "Granted {BUDGET_EXTENSION_STEPS} additional steps (step limit is now {max_steps}). \
+         Continue with the task."
+    )
 }
 
 /// Pure: how a wrap-up turn's output is persisted.
@@ -3225,6 +3238,10 @@ impl AgentLoop {
         let mut wrapup_issued = false;
         // Latch for the one step-limit extension outstanding specialists earn.
         let mut specialist_extension_granted = false;
+        // True after a step-budget checkpoint bounced other tool calls back so
+        // the very next iteration keeps offering `request_more_steps` instead
+        // of dropping it because `step % 20` moved on to 21.
+        let mut budget_pending = false;
         // Reasoning spend across the whole run, and the latch it trips.
         //
         // Per *run*, not per response: `MAX_TURN_CONTENT_CHARS` already bounds
@@ -3455,6 +3472,7 @@ impl AgentLoop {
             }
             // Progressive budget check
             let mut in_budget_check = false;
+            let mut pushed_budget_nudge = false;
             let mut in_wrapup = false;
             // Same two outcomes as the `provider_takes_tools` slice shadowing
             // this replaced: the full converted set, or nothing at all.
@@ -3515,7 +3533,7 @@ impl AgentLoop {
 
             // Exactly one intervention per iteration, chosen here rather than
             // by two independent `if`s — see `decide_turn_mode`.
-            match decide_turn_mode(step, wrapup_issued, wrapup_due, deadline_due) {
+            match decide_turn_mode(step, wrapup_issued, wrapup_due, deadline_due, budget_pending) {
                 TurnMode::WrapUp(reason) => {
                     // Only the context valve can misfire this way; a deadline
                     // that has already passed at step 0 is a fan-out element at
@@ -3599,16 +3617,27 @@ impl AgentLoop {
                 // completed tool-loop iteration, so `step % 20 == 0` lands on the
                 // 20th, 40th, 60th... iteration reliably.
                 TurnMode::StepNudge => {
-                    messages.push(control_message(BUDGET_SYSTEM_MESSAGE));
+                    if !budget_pending {
+                        messages.push(control_message(BUDGET_SYSTEM_MESSAGE));
+                        pushed_budget_nudge = true;
+                    }
                     in_budget_check = true;
-                    tools_for_turn.push(json!({
-                        "type": "function",
-                        "function": {
-                            "name": BUDGET_TOOL,
-                            "description": "Request additional steps to continue the current task",
-                            "parameters": {"type": "object", "properties": {}}
-                        }
-                    }));
+                    let already_offered = tools_for_turn.iter().any(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            == Some(BUDGET_TOOL)
+                    });
+                    if !already_offered {
+                        tools_for_turn.push(json!({
+                            "type": "function",
+                            "function": {
+                                "name": BUDGET_TOOL,
+                                "description": "Request additional steps to continue the current task",
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        }));
+                    }
                 }
                 TurnMode::Normal => {}
             }
@@ -3701,7 +3730,10 @@ impl AgentLoop {
                         // nudge would be asking the model to keep going into a
                         // window that has no room left anyway.
                         if in_budget_check {
-                            messages.pop();
+                            if pushed_budget_nudge {
+                                messages.pop();
+                                pushed_budget_nudge = false;
+                            }
                             in_budget_check = false;
                         }
                         messages.push(control_message(WRAPUP_SYSTEM_MESSAGE));
@@ -4102,7 +4134,7 @@ impl AgentLoop {
                 }
             };
 
-            let (content_buf, mut turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
+            let (content_buf, turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
 
             // Reasoning accounting. This — not the wire fields — is what makes
             // the cap real: three of the five dialects have no budget field at
@@ -4265,6 +4297,7 @@ impl AgentLoop {
             }
 
             // Budget check handling
+            let mut budget_granted_this_step = false;
             if in_budget_check {
                 let has_budget = turn_tool_calls.iter().any(|tc| {
                     tc.function.get("name").and_then(|v| v.as_str()) == Some(BUDGET_TOOL)
@@ -4272,7 +4305,9 @@ impl AgentLoop {
                 let has_other = turn_tool_calls.iter().any(|tc| {
                     tc.function.get("name").and_then(|v| v.as_str()) != Some(BUDGET_TOOL)
                 });
-                messages.pop(); // Remove budget system message
+                if pushed_budget_nudge {
+                    messages.pop(); // Remove budget system message
+                }
 
                 if has_other && !has_budget {
                     let err: String =
@@ -4308,6 +4343,7 @@ impl AgentLoop {
                         ABORTED_FOR_STEP_BUDGET,
                     ));
                     messages.push(control_message(err.clone()));
+                    budget_pending = true;
                     step += 1;
                     if let Err(e) = self.context.save_messages(session_id, &mut messages).await {
                         tracing::warn!("failed to save messages for session {session_id}: {e}");
@@ -4316,21 +4352,19 @@ impl AgentLoop {
                 }
 
                 if has_budget {
-                    turn_tool_calls.retain(|tc| {
-                        tc.function.get("name").and_then(|v| v.as_str()) != Some(BUDGET_TOOL)
-                    });
+                    budget_pending = false;
+                    budget_granted_this_step = true;
                     // Actually grant the extension the model was told it got —
-                    // previously this only stripped the call, so the turn
-                    // still hard-stopped at the original max_steps regardless.
-                    // Re-clamp to the ceiling on EVERY grant: the ceiling is
-                    // only applied to the initial value above, so an
-                    // unbounded chain of `request_more_steps` calls would
-                    // otherwise push `max_steps` past it, defeating the
-                    // spend guard entirely.
+                    // previously this stripped the call without emitting a tool
+                    // result, leaving a bare trailing assistant message (which
+                    // providers reject or treat as finished) and even breaking
+                    // immediately when `finish_reason` was `stop`/`end_turn`.
+                    // Keeping `request_more_steps` in `turn_tool_calls` and
+                    // answering it synthetically below preserves a valid
+                    // `assistant(tool_calls) -> tool(result)` exchange.
                     max_steps = (max_steps + BUDGET_EXTENSION_STEPS as i64).min(MAX_STEPS_CEILING);
-                }
-
-                if turn_tool_calls.is_empty() {
+                } else if turn_tool_calls.is_empty() {
+                    budget_pending = false;
                     let finishing = finish_reason.as_deref() == Some("stop")
                         || finish_reason.as_deref() == Some("end_turn");
                     if finishing
@@ -4457,24 +4491,59 @@ impl AgentLoop {
                 continue;
             }
 
-            // Execute tool calls concurrently (bounded by max_concurrent_tool_calls)
+            // Execute tool calls concurrently (bounded by max_concurrent_tool_calls).
+            // Any synthetic `request_more_steps` call is answered in-process here
+            // rather than routed through HITL/MCP, granting the extension if it
+            // was not already granted in the budget-check block above.
             let tool_images: dashmap::DashMap<String, Vec<crate::models::mcp::ToolResultImage>> =
                 dashmap::DashMap::new();
-            let tool_results = self
-                .execute_tools(
+            let mut real_calls: Vec<ToolCall> = Vec::with_capacity(turn_tool_calls.len());
+            let mut is_budget_call: Vec<bool> = Vec::with_capacity(turn_tool_calls.len());
+            for tc in &turn_tool_calls {
+                let budget =
+                    tc.function.get("name").and_then(|v| v.as_str()) == Some(BUDGET_TOOL);
+                is_budget_call.push(budget);
+                if budget {
+                    if !budget_granted_this_step {
+                        budget_pending = false;
+                        budget_granted_this_step = true;
+                        max_steps =
+                            (max_steps + BUDGET_EXTENSION_STEPS as i64).min(MAX_STEPS_CEILING);
+                    }
+                } else {
+                    real_calls.push(tc.clone());
+                }
+            }
+            let real_results = if real_calls.is_empty() {
+                Vec::new()
+            } else {
+                self.execute_tools(
                     session_id,
-                    &turn_tool_calls,
+                    &real_calls,
                     allowed_dirs,
                     session_cwd,
                     event_tx,
                     &tool_images,
                 )
-                .await;
+                .await
+            };
+            let mut real_iter = real_results.into_iter();
+            let budget_reply = budget_grant_message(max_steps);
+            let tool_results: Vec<String> = is_budget_call
+                .iter()
+                .map(|&budget| {
+                    if budget {
+                        budget_reply.clone()
+                    } else {
+                        real_iter.next().unwrap_or_default()
+                    }
+                })
+                .collect();
 
-            // A step that called exactly one distinct tool continues (or
-            // starts) a run; a step that fanned out across several tools is
-            // not the shape this is about and resets it.
-            let distinct: std::collections::BTreeSet<&str> = turn_tool_calls
+            // A step that called exactly one distinct non-budget tool continues
+            // (or starts) a run; a step that fanned out across several tools or
+            // only requested more steps is not the shape this is about.
+            let distinct: std::collections::BTreeSet<&str> = real_calls
                 .iter()
                 .filter_map(|tc| tc.function.get("name").and_then(|v| v.as_str()))
                 .collect();
@@ -6734,21 +6803,49 @@ mod wrapup_valve_tests {
 
     #[test]
     fn an_ordinary_step_gets_no_intervention() {
-        assert_eq!(decide_turn_mode(0, false, false, false), TurnMode::Normal);
-        assert_eq!(decide_turn_mode(7, false, false, false), TurnMode::Normal);
+        assert_eq!(
+            decide_turn_mode(0, false, false, false, false),
+            TurnMode::Normal
+        );
+        assert_eq!(
+            decide_turn_mode(7, false, false, false, false),
+            TurnMode::Normal
+        );
         // Step 0 never trips the step nudge, whatever the modulus says.
-        assert_eq!(decide_turn_mode(0, true, false, false), TurnMode::Normal);
+        assert_eq!(
+            decide_turn_mode(0, true, false, false, false),
+            TurnMode::Normal
+        );
     }
 
     #[test]
     fn the_step_nudge_still_fires_on_multiples_of_twenty() {
         assert_eq!(
-            decide_turn_mode(20, false, false, false),
+            decide_turn_mode(20, false, false, false, false),
             TurnMode::StepNudge
         );
         assert_eq!(
-            decide_turn_mode(40, false, false, false),
+            decide_turn_mode(40, false, false, false, false),
             TurnMode::StepNudge
+        );
+    }
+
+    #[test]
+    fn a_pending_budget_check_stays_active_on_the_next_step() {
+        // After step 20 bounced other tool calls back, step 21 must still offer
+        // `request_more_steps` rather than dropping back to Normal.
+        assert_eq!(
+            decide_turn_mode(21, false, false, false, true),
+            TurnMode::StepNudge
+        );
+        // Context and deadline exhaustion still outrank a pending step check.
+        assert_eq!(
+            decide_turn_mode(21, false, true, false, true),
+            TurnMode::WrapUp(WrapUpReason::Context)
+        );
+        assert_eq!(
+            decide_turn_mode(21, false, false, true, true),
+            TurnMode::WrapUp(WrapUpReason::Deadline)
         );
     }
 
@@ -6759,7 +6856,7 @@ mod wrapup_valve_tests {
     #[test]
     fn context_exhaustion_outranks_the_step_nudge() {
         assert_eq!(
-            decide_turn_mode(20, false, true, false),
+            decide_turn_mode(20, false, true, false, false),
             TurnMode::WrapUp(WrapUpReason::Context)
         );
     }
@@ -6771,7 +6868,7 @@ mod wrapup_valve_tests {
     #[test]
     fn the_valve_can_fire_before_any_tool_has_run() {
         assert_eq!(
-            decide_turn_mode(0, false, true, false),
+            decide_turn_mode(0, false, true, false, false),
             TurnMode::WrapUp(WrapUpReason::Context)
         );
     }
@@ -6781,8 +6878,14 @@ mod wrapup_valve_tests {
     /// latch's meaning against a later refactor that removes the break.)
     #[test]
     fn the_latch_prevents_a_second_wrap_up() {
-        assert_eq!(decide_turn_mode(7, true, true, false), TurnMode::Normal);
-        assert_eq!(decide_turn_mode(20, true, true, false), TurnMode::StepNudge);
+        assert_eq!(
+            decide_turn_mode(7, true, true, false, false),
+            TurnMode::Normal
+        );
+        assert_eq!(
+            decide_turn_mode(20, true, true, false, false),
+            TurnMode::StepNudge
+        );
     }
 
     /// Running out of time outranks running out of context, which outranks the
@@ -6793,11 +6896,11 @@ mod wrapup_valve_tests {
     #[test]
     fn the_deadline_outranks_every_other_intervention() {
         assert_eq!(
-            decide_turn_mode(20, false, true, true),
+            decide_turn_mode(20, false, true, true, false),
             TurnMode::WrapUp(WrapUpReason::Deadline)
         );
         assert_eq!(
-            decide_turn_mode(20, false, false, true),
+            decide_turn_mode(20, false, false, true, false),
             TurnMode::WrapUp(WrapUpReason::Deadline)
         );
         // And, like the context valve, it is reachable before any tool has
@@ -6805,7 +6908,7 @@ mod wrapup_valve_tests {
         // essentially no budget and should write what it can rather than open
         // a tool it will be killed in the middle of.
         assert_eq!(
-            decide_turn_mode(0, false, false, true),
+            decide_turn_mode(0, false, false, true, false),
             TurnMode::WrapUp(WrapUpReason::Deadline)
         );
     }
@@ -6816,9 +6919,12 @@ mod wrapup_valve_tests {
     /// worse failure than a slow one.
     #[test]
     fn a_turn_without_a_deadline_is_untouched() {
-        assert_eq!(decide_turn_mode(5, false, false, false), TurnMode::Normal);
         assert_eq!(
-            decide_turn_mode(20, false, false, false),
+            decide_turn_mode(5, false, false, false, false),
+            TurnMode::Normal
+        );
+        assert_eq!(
+            decide_turn_mode(20, false, false, false, false),
             TurnMode::StepNudge
         );
     }
@@ -6827,7 +6933,10 @@ mod wrapup_valve_tests {
     /// and been answered, a second pass must not do it again.
     #[test]
     fn the_latch_covers_the_deadline_arm() {
-        assert_eq!(decide_turn_mode(7, true, false, true), TurnMode::Normal);
+        assert_eq!(
+            decide_turn_mode(7, true, false, true, false),
+            TurnMode::Normal
+        );
     }
 
     /// At the 300s default the reserve is the flat two minutes -- a wrap-up
