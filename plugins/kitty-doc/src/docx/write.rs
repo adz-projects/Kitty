@@ -38,7 +38,8 @@ const REL_HYPERLINK: &str =
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 const REL_FOOTNOTES: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes";
-const REL_FOOTER: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
+const REL_FOOTER: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
 
 pub enum WriteMode {
     Create,
@@ -307,31 +308,40 @@ struct Fmt {
     strike: bool,
 }
 
-/// Emphasis-only inline rendering of `text` under `fmt`: `**bold**`, `*italic*`
-/// and `~~strikethrough~~`, each of which may contain the others. Anything
-/// else is literal text carrying `fmt`.
-fn emphasis_runs(text: &str, fmt: Fmt) -> String {
+/// Emphasis inline rendering of `text` under `fmt`: `**bold**`, `*italic*`
+/// and `~~strikethrough~~`, each of which may contain the others, and links
+/// inside them (`**see [x](u)**`), which become hyperlinks carrying `fmt`.
+/// Anything else is literal text carrying `fmt` (and `style`, when given).
+fn emphasis_runs(text: &str, fmt: Fmt, style: Option<&str>, links: &mut LinkCollector) -> String {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(~~.+?~~|\*\*.*?\*\*|\*.*?\*)").unwrap());
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(\[[^\]]*\]\([^)\s]*\)|~~.+?~~|\*\*.*?\*\*|\*.*?\*)").unwrap()
+    });
 
     let mut out = String::new();
     let mut last = 0;
     for m in re.find_iter(text) {
         if m.start() > last {
-            out.push_str(&run_fmt(&text[last..m.start()], fmt, None));
+            out.push_str(&run_fmt(&text[last..m.start()], fmt, style));
         }
-        out.push_str(&emphasis_token(m.as_str(), fmt));
+        let token = m.as_str();
+        match parse_markdown_link(token) {
+            Some((label, url)) if style.is_none() => {
+                out.push_str(&link_or_plain_fmt(label, url, fmt, links))
+            }
+            _ => out.push_str(&emphasis_token(token, fmt, style, links)),
+        }
         last = m.end();
     }
     if last < text.len() {
-        out.push_str(&run_fmt(&text[last..], fmt, None));
+        out.push_str(&run_fmt(&text[last..], fmt, style));
     }
     out
 }
 
 /// One matched emphasis token (`~~x~~`, `**x**` or `*x*`), rendered with the
 /// matching format added to `fmt`. Anything that is not one of those is text.
-fn emphasis_token(token: &str, fmt: Fmt) -> String {
+fn emphasis_token(token: &str, fmt: Fmt, style: Option<&str>, links: &mut LinkCollector) -> String {
     if token.starts_with("~~") && token.ends_with("~~") && token.len() >= 5 {
         emphasis_runs(
             &token[2..token.len() - 2],
@@ -339,9 +349,16 @@ fn emphasis_token(token: &str, fmt: Fmt) -> String {
                 strike: true,
                 ..fmt
             },
+            style,
+            links,
         )
     } else if token.starts_with("**") && token.ends_with("**") && token.len() >= 4 {
-        emphasis_runs(&token[2..token.len() - 2], Fmt { bold: true, ..fmt })
+        emphasis_runs(
+            &token[2..token.len() - 2],
+            Fmt { bold: true, ..fmt },
+            style,
+            links,
+        )
     } else if token.starts_with('*') && token.ends_with('*') && token.len() >= 2 {
         emphasis_runs(
             &token[1..token.len() - 1],
@@ -349,9 +366,11 @@ fn emphasis_token(token: &str, fmt: Fmt) -> String {
                 italic: true,
                 ..fmt
             },
+            style,
+            links,
         )
     } else {
-        run_fmt(token, fmt, None)
+        run_fmt(token, fmt, style)
     }
 }
 
@@ -389,7 +408,7 @@ fn render_inline_runs(text: &str, ctx: &mut RenderCtx) -> String {
                 Some("CodeChar"),
             ));
         } else if token.starts_with("~~") || token.starts_with('*') {
-            out.push_str(&emphasis_token(token, Fmt::default()));
+            out.push_str(&emphasis_token(token, Fmt::default(), None, &mut ctx.links));
         } else {
             out.push_str(&plain_run(token));
         }
@@ -532,19 +551,26 @@ fn footnote_reference_run(id: u32) -> String {
 /// A real hyperlink when the target is one we are willing to write, otherwise
 /// the markdown rendered as ordinary text.
 fn link_or_plain(label: &str, url: &str, links: &mut LinkCollector) -> String {
+    link_or_plain_fmt(label, url, Fmt::default(), links)
+}
+
+/// `link_or_plain` under the emphasis around the link (`**[x](u)**`); the
+/// label's own emphasis (`[**x**](u)`) is honoured too.
+fn link_or_plain_fmt(label: &str, url: &str, fmt: Fmt, links: &mut LinkCollector) -> String {
     if !is_safe_link_target(url) {
         // Keep the URL visible rather than dropping it: the reader can still
         // see where it was meant to point and judge it themselves.
-        return plain_run(&format!("{label} ({url})"));
+        return run_fmt(&format!("{label} ({url})"), fmt, None);
     }
     let rel_id = links.add(url.trim());
     // An empty label would render as an invisible, unclickable link; show the
     // target instead, which is what a bare URL in prose looks like anyway.
-    let shown = if label.trim().is_empty() { url } else { label };
-    format!(
-        r#"<w:hyperlink r:id="{rel_id}">{}</w:hyperlink>"#,
-        run(shown, false, false, Some("Hyperlink"))
-    )
+    let runs = if label.trim().is_empty() {
+        run_fmt(url, fmt, Some("Hyperlink"))
+    } else {
+        emphasis_runs(label, fmt, Some("Hyperlink"), links)
+    };
+    format!(r#"<w:hyperlink r:id="{rel_id}">{runs}</w:hyperlink>"#)
 }
 
 fn plain_run(text: &str) -> String {
@@ -1699,6 +1725,37 @@ mod tests {
             "{core}"
         );
         assert!(core.contains("<dc:language>en-US</dc:language>"), "{core}");
+    }
+
+    #[test]
+    fn a_link_inside_bold_is_a_bold_hyperlink() {
+        let mut c = RenderCtx::with_links(LinkCollector::starting_at(FIRST_FREE_REL_ID), None);
+        let xml = render_inline_runs("see **the [docs](https://example.com/x) page** now", &mut c);
+        assert!(!xml.contains("]("), "{xml}");
+        assert!(xml.contains(r#"<w:hyperlink r:id="rId3">"#), "{xml}");
+        assert!(
+            xml.contains(r#"<w:rPr><w:rStyle w:val="Hyperlink"/><w:b/></w:rPr><w:t xml:space="preserve">docs</w:t>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<w:rPr><w:b/></w:rPr><w:t xml:space="preserve">the </w:t>"#),
+            "{xml}"
+        );
+
+        // Bold wrapped round the whole link, and bold inside its label.
+        for md in [
+            "**[docs](https://example.com/x)**",
+            "[**docs**](https://example.com/x)",
+        ] {
+            let mut c = RenderCtx::with_links(LinkCollector::starting_at(FIRST_FREE_REL_ID), None);
+            let xml = render_inline_runs(md, &mut c);
+            assert!(!xml.contains('*') && !xml.contains("]("), "{md}: {xml}");
+            assert!(xml.contains(r#"<w:hyperlink r:id="rId3">"#), "{md}: {xml}");
+            assert!(
+                xml.contains(r#"<w:rStyle w:val="Hyperlink"/><w:b/>"#),
+                "{md}: {xml}"
+            );
+        }
     }
 
     #[test]
