@@ -1,0 +1,808 @@
+{
+  "about": "Memorabilia recall eval for a domain-concentrated (specialist) store: an AI-and-education researcher. Synthetic: every person, company, study, school, product and model is fictional. About 70% of claims are AI and education (industry, policy, assessment, pedagogy), about 15% are an adjacent technical sub-domain that shares vocabulary (local model weights, quantization, VRAM, GPU throughput), and about 15% are unrelated. Shapes follow a real store: claims of ~10-25 words, roughly half attributed, ~150-word documents carrying several claims each. `marlow_local` deliberately mixes one education claim with hardware claims in one chunk, to measure a chunk lending its score to claims that do not match. Case kinds: direct, near_miss (a core-domain question phrased with technical or commercial words; the adjacent sub-domain is forbidden), negative (an off-topic or uncovered question; `max_items: 0` means nothing at all may inject). Same format and runner as memorabilia_cases.json. Documents carry a `group` (core, adjacent, unrelated; `claim_groups` overrides per claim). `sessions` are multi-turn chats replayed as the agent loop recalls; each turn lists the document ids whose claims would help it (`relevant`).",
+  "documents": [
+    {
+      "id": "edtech_funding",
+      "source_entity": "edmarket.example",
+      "source_name": "edmarket.example/ai-tutoring-funding-2026",
+      "source_type": "Scraped",
+      "captured_at": "2026-09-02T10:00:00Z",
+      "text": "Venture investment in AI tutoring companies reached 4.1 billion dollars in the first half of 2026, according to the market tracker EdMarket Signal, more than the whole of 2024. Most of the money went to companies selling directly to families rather than to schools, because household subscriptions close faster than district contracts. Analyst Renata Okafor argues that this pushes start-ups to optimise for parent-visible metrics such as homework completion rather than learning gains. EdMarket also counts 37 AI tutoring start-ups that closed or were acquired in the same period, mostly firms that relied on reselling a single frontier model without their own curriculum.",
+      "claims": [
+        "Venture investment in AI tutoring companies reached 4.1 billion dollars in the first half of 2026.",
+        "Most AI tutoring venture money in 2026 went to companies selling to families rather than to schools.",
+        "Renata Okafor argues that consumer-funded AI tutors optimise for homework completion rather than learning gains.",
+        "Thirty-seven AI tutoring start-ups closed or were acquired in the first half of 2026, mostly resellers of a single frontier model."
+      ],
+      "attributions": {
+        "Renata Okafor argues that consumer-funded AI tutors optimise for homework completion rather than learning gains.": [
+          "Renata Okafor",
+          "argues"
+        ],
+        "Venture investment in AI tutoring companies reached 4.1 billion dollars in the first half of 2026.": [
+          "EdMarket Signal",
+          "reports"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "free_tiers",
+      "source_entity": "policyreview.example",
+      "source_name": "policyreview.example/free-ai-for-schools",
+      "source_type": "Scraped",
+      "captured_at": "2026-10-11T10:00:00Z",
+      "text": "Three of the largest AI labs now give their assistants to schools free of charge under education programmes. The policy researcher Tomas Lindqvist argues that the offers work like loss leaders: students who learn on one assistant tend to keep using it, and the labs gain a generation of future paying users. Lindqvist points out that the free tiers usually exclude the administrative controls districts need, which pushes schools onto paid enterprise plans after the first year. A survey of 210 district technology leaders found that 58 percent had accepted at least one free AI programme without a written exit plan.",
+      "claims": [
+        "Three of the largest AI labs give their assistants to schools free of charge under education programmes.",
+        "Tomas Lindqvist argues that free AI programmes for schools act as loss leaders that capture future paying users.",
+        "Free education tiers of AI assistants usually exclude the administrative controls districts need, pushing schools onto paid plans.",
+        "In a survey of 210 district technology leaders, 58 percent had accepted a free AI programme without a written exit plan."
+      ],
+      "attributions": {
+        "Tomas Lindqvist argues that free AI programmes for schools act as loss leaders that capture future paying users.": [
+          "Tomas Lindqvist",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "procurement",
+      "source_entity": "k12buyers.example",
+      "source_name": "k12buyers.example/ai-licence-pricing",
+      "source_type": "Scraped",
+      "captured_at": "2026-08-19T10:00:00Z",
+      "text": "School districts buying AI assistants in 2026 paid a median of 6 dollars per student per year, according to a review of 140 public contracts by the purchasing cooperative K12 Buyers Network. Contracts priced per teacher instead of per student were roughly a third cheaper but capped student use. Most districts paid out of federal technology grants rather than general budgets, which the cooperative warns will leave a funding gap when the grants end in 2028. Only one contract in five specified what happens to district data when the contract ends.",
+      "claims": [
+        "School districts paid a median of 6 dollars per student per year for AI assistants in 2026.",
+        "AI assistant contracts priced per teacher were about a third cheaper than per-student contracts but capped student use.",
+        "Most districts funded AI assistant licences from federal technology grants that end in 2028.",
+        "Only one in five district AI contracts specified what happens to district data when the contract ends."
+      ],
+      "attributions": {
+        "School districts paid a median of 6 dollars per student per year for AI assistants in 2026.": [
+          "K12 Buyers Network",
+          "reports"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "industry_consolidation",
+      "source_entity": "edmarket.example/consolidation",
+      "source_name": "edmarket.example/lab-edtech-partnerships",
+      "source_type": "Scraped",
+      "captured_at": "2026-11-03T10:00:00Z",
+      "text": "The education technology industry is consolidating around partnerships with a handful of AI labs. Learning-management platforms that once built their own features now license an assistant from a lab and resell it inside their product. Quillstone, the largest platform by enrolment, signed an exclusive deal with one lab in March 2026, and two rivals followed within months. Economist Hana Varga argues that this concentrates pricing power in the labs, since a platform cannot switch models without rebuilding the features teachers rely on.",
+      "claims": [
+        "Learning-management platforms increasingly license an assistant from an AI lab and resell it inside their product.",
+        "Quillstone, the largest learning platform by enrolment, signed an exclusive deal with one AI lab in March 2026.",
+        "Hana Varga argues that edtech partnerships concentrate pricing power in AI labs because platforms cannot easily switch models."
+      ],
+      "attributions": {
+        "Hana Varga argues that edtech partnerships concentrate pricing power in AI labs because platforms cannot easily switch models.": [
+          "Hana Varga",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "teacher_workload",
+      "source_entity": "teachersurvey.example",
+      "source_name": "teachersurvey.example/ai-planning-time",
+      "source_type": "Scraped",
+      "captured_at": "2026-05-27T10:00:00Z",
+      "text": "In a survey of 3,400 secondary teachers, those who used an AI assistant for lesson planning reported saving a median of 2.5 hours a week. The savings were concentrated in producing worksheets and differentiated reading passages; marking took as long as before, because teachers checked AI-suggested grades by hand. A quarter of teachers said the time saved was absorbed by new administrative tasks. Researchers at the fictional Aldgate Institute caution that the figures are self-reported and that no observation study has yet confirmed them.",
+      "claims": [
+        "Secondary teachers using an AI assistant for lesson planning reported saving a median of 2.5 hours a week.",
+        "Teachers' AI time savings came from worksheets and differentiated readings, not from marking.",
+        "A quarter of teachers said time saved by AI was absorbed by new administrative tasks.",
+        "Aldgate Institute researchers caution that teacher time savings from AI are self-reported and unconfirmed by observation."
+      ],
+      "attributions": {
+        "Aldgate Institute researchers caution that teacher time savings from AI are self-reported and unconfirmed by observation.": [
+          "Aldgate Institute",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "oral_exams",
+      "source_entity": "unipolicy.example",
+      "source_name": "unipolicy.example/assessment-after-ai",
+      "source_type": "Scraped",
+      "captured_at": "2026-06-30T10:00:00Z",
+      "text": "Universities are redesigning assessment in response to generative AI. At Harrowgate University, every first-year module now includes at least one short oral examination in which students explain and defend their submitted work. Supervised in-class writing has replaced take-home essays in most humanities courses there. The university's assessment lead, Priyanka Desai, reports that oral examinations take about twice as much staff time per student but surface misunderstandings that written work hid.",
+      "claims": [
+        "Harrowgate University requires at least one short oral examination in every first-year module because of generative AI.",
+        "Supervised in-class writing has replaced take-home essays in most humanities courses at Harrowgate University.",
+        "Priyanka Desai reports that oral examinations take about twice as much staff time per student as written assessment."
+      ],
+      "attributions": {
+        "Priyanka Desai reports that oral examinations take about twice as much staff time per student as written assessment.": [
+          "Priyanka Desai",
+          "reports"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "detectors",
+      "source_entity": "integritylab.example",
+      "source_name": "integritylab.example/detector-audit",
+      "source_type": "Scraped",
+      "captured_at": "2026-04-14T10:00:00Z",
+      "text": "An audit of four commercial AI-writing detectors by the fictional Integrity Lab found false-positive rates between 4 and 19 percent on essays written entirely by students. Essays by non-native English speakers were flagged roughly three times as often as those by native speakers. Two of the vendors had marketed their tools to schools as more than 99 percent accurate. The lab recommends that a detector score never be used as the sole evidence in a misconduct case.",
+      "claims": [
+        "Four commercial AI-writing detectors falsely flagged between 4 and 19 percent of essays written entirely by students.",
+        "AI-writing detectors flagged essays by non-native English speakers about three times as often as native speakers' essays.",
+        "Integrity Lab recommends that an AI-detector score never be the sole evidence in an academic misconduct case."
+      ],
+      "attributions": {
+        "Four commercial AI-writing detectors falsely flagged between 4 and 19 percent of essays written entirely by students.": [
+          "Integrity Lab",
+          "reports"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "national_guidance",
+      "source_entity": "ministry.example",
+      "source_name": "ministry.example/ai-in-schools-guidance",
+      "source_type": "Scraped",
+      "captured_at": "2026-02-09T10:00:00Z",
+      "text": "The education ministry of the fictional Republic of Valdora issued national guidance on AI in schools in February 2026. Pupils under 13 may use AI assistants only under direct teacher supervision, and schools must publish which AI tools they use and for what purpose. The guidance bans AI-only grading of any work that counts toward a national qualification. Teachers' unions welcomed the grading ban but criticised the absence of funding for training.",
+      "claims": [
+        "Valdora's national guidance allows pupils under 13 to use AI assistants only under direct teacher supervision.",
+        "Valdora requires schools to publish which AI tools they use and for what purpose.",
+        "Valdora bans AI-only grading of work that counts toward a national qualification."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "hint_tutor",
+      "source_entity": "learnsci.example",
+      "source_name": "learnsci.example/hint-vs-answer",
+      "source_type": "Scraped",
+      "captured_at": "2026-03-21T10:00:00Z",
+      "text": "A randomised trial with 1,150 lower-secondary maths students compared an AI tutor that gave full worked answers with one restricted to graduated hints. Students on the answer-giving tutor finished more practice problems but scored 11 points lower on a later unassisted test. The hint-only group matched a control group that used no AI. Lead author Samuel Achterberg argues that tutors should be designed to withhold answers until a student has made a genuine attempt.",
+      "claims": [
+        "Students using an answer-giving AI tutor scored 11 points lower on a later unassisted maths test than hint-only users.",
+        "Students whose AI tutor gave only graduated hints did as well as a control group without AI.",
+        "Samuel Achterberg argues that AI tutors should withhold answers until a student has made a genuine attempt."
+      ],
+      "attributions": {
+        "Samuel Achterberg argues that AI tutors should withhold answers until a student has made a genuine attempt.": [
+          "Samuel Achterberg",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "metacognition",
+      "source_entity": "learnsci.example/calibration",
+      "source_name": "learnsci.example/ai-confidence-calibration",
+      "source_type": "Scraped",
+      "captured_at": "2026-07-08T10:00:00Z",
+      "text": "University students who drafted essays with an AI assistant rated their own understanding of the topic higher than students who wrote unaided, yet performed worse on a follow-up quiz. Researchers call this an illusion of competence: fluent text produced with help is mistaken for one's own mastery. Asking students to explain their draft aloud before submitting removed most of the gap between confidence and performance.",
+      "claims": [
+        "Students who drafted essays with AI rated their understanding higher but scored worse on a follow-up quiz.",
+        "Researchers describe students mistaking AI-assisted fluent text for their own mastery as an illusion of competence.",
+        "Asking students to explain their draft aloud before submitting removed most of the gap between confidence and performance."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "equity_gap",
+      "source_entity": "equitywatch.example",
+      "source_name": "equitywatch.example/ai-access-gap",
+      "source_type": "Scraped",
+      "captured_at": "2026-09-25T10:00:00Z",
+      "text": "Schools in the wealthiest fifth of districts were four times as likely as the poorest fifth to provide students with a paid AI assistant, according to the fictional EquityWatch census of 2,000 schools. In poorer districts students relied on free consumer tiers with usage limits and advertising. EquityWatch director Luis Carvalho argues that unequal access to capable AI will widen attainment gaps unless states fund licences centrally.",
+      "claims": [
+        "Schools in the wealthiest fifth of districts were four times as likely as the poorest to provide a paid AI assistant.",
+        "Students in poorer districts relied on free consumer AI tiers with usage limits and advertising.",
+        "Luis Carvalho argues that unequal access to capable AI will widen attainment gaps unless states fund licences centrally."
+      ],
+      "attributions": {
+        "Luis Carvalho argues that unequal access to capable AI will widen attainment gaps unless states fund licences centrally.": [
+          "Luis Carvalho",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "teacher_training",
+      "source_entity": "teachersurvey.example/training",
+      "source_name": "teachersurvey.example/ai-professional-development",
+      "source_type": "Scraped",
+      "captured_at": "2026-10-02T10:00:00Z",
+      "text": "Only 31 percent of teachers in the fictional Northvale region had received any formal training on using AI in the classroom by autumn 2026. Of those trained, most attended a single session run by a vendor, which focused on product features rather than pedagogy. Teachers who completed a term-long course were twice as likely to redesign assignments around AI rather than ban it.",
+      "claims": [
+        "Only 31 percent of Northvale teachers had received formal training on classroom AI by autumn 2026.",
+        "Most teacher AI training in Northvale was a single vendor-run session focused on product features.",
+        "Teachers who completed a term-long AI course were twice as likely to redesign assignments rather than ban AI."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "ai_literacy",
+      "source_entity": "curriculum.example",
+      "source_name": "curriculum.example/ai-literacy-framework",
+      "source_type": "Scraped",
+      "captured_at": "2026-01-15T10:00:00Z",
+      "text": "The fictional Open Curriculum Alliance published an AI literacy framework for ages 11 to 18 in January 2026. It organises AI literacy into four strands: how AI systems are built from data, how to evaluate their outputs, how they are used in society, and how to use them responsibly. The framework deliberately avoids naming products, so that lessons do not date as tools change.",
+      "claims": [
+        "The Open Curriculum Alliance's AI literacy framework for ages 11 to 18 has four strands.",
+        "The AI literacy framework covers how AI is built from data, evaluating outputs, societal use and responsible use.",
+        "The Open Curriculum Alliance framework avoids naming AI products so lessons do not date."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "employer_demand",
+      "source_entity": "labourmarket.example",
+      "source_name": "labourmarket.example/ai-skills-degrees",
+      "source_type": "Scraped",
+      "captured_at": "2026-08-05T10:00:00Z",
+      "text": "Employer demand for AI skills is reshaping university programmes. The number of undergraduate degrees advertising applied AI content rose by 70 percent between 2024 and 2026 in a fictional sample of 400 universities. Several AI companies now co-design modules and provide cloud credits, which the sociologist Ines Moreau argues gives the industry undue influence over what counts as an AI education.",
+      "claims": [
+        "Undergraduate degrees advertising applied AI content rose by 70 percent between 2024 and 2026.",
+        "Several AI companies co-design university modules and provide cloud credits to programmes.",
+        "Ines Moreau argues that AI companies co-designing university modules gives the industry undue influence over AI education."
+      ],
+      "attributions": {
+        "Ines Moreau argues that AI companies co-designing university modules gives the industry undue influence over AI education.": [
+          "Ines Moreau",
+          "argues"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "student_data",
+      "source_entity": "privacyedu.example",
+      "source_name": "privacyedu.example/student-data-training",
+      "source_type": "Scraped",
+      "captured_at": "2026-11-12T10:00:00Z",
+      "text": "A review of 60 education contracts with AI vendors found that 22 allowed the vendor to use de-identified student interactions to improve its models. Privacy advocates note that de-identified chat logs can often be re-identified from writing style and personal details. The fictional Student Data Coalition is lobbying for a rule that student data from school platforms may never be used for model training.",
+      "claims": [
+        "22 of 60 reviewed education contracts allowed AI vendors to use de-identified student interactions to improve their models.",
+        "Privacy advocates note that de-identified student chat logs can often be re-identified from writing style.",
+        "The Student Data Coalition is lobbying to ban using school platform student data for AI model training."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "ai_feedback",
+      "source_entity": "writingresearch.example",
+      "source_name": "writingresearch.example/ai-feedback-revision",
+      "source_type": "Scraped",
+      "captured_at": "2026-06-12T10:00:00Z",
+      "text": "In a study of 800 students revising argumentative essays, feedback generated by an AI assistant led to more revisions than teacher feedback, but the revisions were mostly surface edits to wording and grammar. Teacher feedback produced fewer but deeper changes to argument structure. Combining brief AI feedback on mechanics with teacher comments on argument gave the largest gains in final essay quality.",
+      "claims": [
+        "AI-generated feedback led students to revise more often than teacher feedback, but mostly with surface edits.",
+        "Teacher feedback produced fewer but deeper changes to the structure of students' arguments.",
+        "Combining AI feedback on mechanics with teacher comments on argument gave the largest gains in essay quality."
+      ],
+      "group": "core"
+    },
+    {
+      "id": "adoption_survey",
+      "source_entity": "edmarket.example/adoption",
+      "source_name": "edmarket.example/classroom-ai-adoption",
+      "source_type": "Scraped",
+      "captured_at": "2026-10-28T10:00:00Z",
+      "text": "Most classroom AI use in 2026 runs through general-purpose assistants rather than tools built for education, according to an EdMarket Signal survey of 1,900 teachers. Two thirds of teachers who use AI with students say they use the same assistant they use at home. Purpose-built tutoring products were used mainly in mathematics. The survey found little use of AI in primary schools outside reading support.",
+      "claims": [
+        "Most classroom AI use in 2026 runs through general-purpose assistants rather than education-specific tools.",
+        "Two thirds of teachers who use AI with students use the same assistant they use at home.",
+        "Purpose-built AI tutoring products are used mainly in mathematics classrooms."
+      ],
+      "attributions": {
+        "Most classroom AI use in 2026 runs through general-purpose assistants rather than education-specific tools.": [
+          "EdMarket Signal",
+          "reports"
+        ]
+      },
+      "group": "core"
+    },
+    {
+      "id": "marlow_local",
+      "source_entity": "districtit.example",
+      "source_name": "districtit.example/marlow-on-prem-tutor",
+      "source_type": "Scraped",
+      "captured_at": "2026-09-30T10:00:00Z",
+      "text": "Marlow Unified School District decided to run its AI tutor on its own servers so that student conversations never leave the district. The IT team chose the open-weights Corvid-27B model quantized to 4 bits, which needs about 16 GB of VRAM for the weights alone. To serve 300 concurrent students with an 8,000-token context, the district bought two GPUs with 24 GB of VRAM each, because the KV cache for that many sessions does not fit on one card. The hardware cost 9,000 dollars, which the district says is less than three years of a per-student cloud licence.",
+      "claims": [
+        "Marlow Unified School District runs its AI tutor on its own servers so student conversations never leave the district.",
+        "Corvid-27B quantized to 4 bits needs about 16 GB of VRAM for its weights alone.",
+        "Serving 300 concurrent students with an 8,000-token context required two GPUs with 24 GB of VRAM each.",
+        "The KV cache for hundreds of concurrent sessions does not fit on a single 24 GB card."
+      ],
+      "group": "core",
+      "claim_groups": {
+        "Corvid-27B quantized to 4 bits needs about 16 GB of VRAM for its weights alone.": "adjacent",
+        "Serving 300 concurrent students with an 8,000-token context required two GPUs with 24 GB of VRAM each.": "adjacent",
+        "The KV cache for hundreds of concurrent sessions does not fit on a single 24 GB card.": "adjacent"
+      }
+    },
+    {
+      "id": "vram_sizing",
+      "source_entity": "localmodels.example",
+      "source_name": "localmodels.example/does-it-fit",
+      "source_type": "Scraped",
+      "captured_at": "2026-10-17T10:00:00Z",
+      "text": "A rough rule for whether a local model fits on a GPU: the weights need about half a byte per parameter at 4-bit quantization and one byte per parameter at 8-bit, plus room for the KV cache, which grows linearly with context length. A 27-billion-parameter model at 4-bit therefore needs about 14 to 16 GB before any context. A 12-billion-parameter model at 8-bit fits comfortably in a 16 GB card with a 32,000-token context. Running out of VRAM forces layers onto system memory, which can cut generation speed by a factor of ten.",
+      "claims": [
+        "At 4-bit quantization a model's weights need about half a byte of VRAM per parameter.",
+        "A 27-billion-parameter model at 4-bit needs about 14 to 16 GB of VRAM before any context.",
+        "A 12-billion-parameter model at 8-bit fits in a 16 GB VRAM card with a 32,000-token context.",
+        "The KV cache grows linearly with context length and must fit in VRAM alongside the weights.",
+        "Offloading layers to system memory when VRAM runs out can cut generation speed tenfold."
+      ],
+      "group": "adjacent"
+    },
+    {
+      "id": "quantization",
+      "source_entity": "localmodels.example/quant",
+      "source_name": "localmodels.example/q4-vs-q8",
+      "source_type": "Scraped",
+      "captured_at": "2026-09-14T10:00:00Z",
+      "text": "Benchmarks of the fictional Corvid model family show that 8-bit quantization is nearly lossless, within half a point of full precision on reasoning tests. 4-bit quantization costs between two and five points, with the largest losses on long multi-step arithmetic. Importance-weighted 4-bit formats recover about half of that loss at no extra memory cost. Below 4 bits, quality drops sharply for models under 30 billion parameters.",
+      "claims": [
+        "8-bit quantization of Corvid models stays within half a point of full precision on reasoning tests.",
+        "4-bit quantization costs Corvid models between two and five points, most on multi-step arithmetic.",
+        "Importance-weighted 4-bit quantization formats recover about half of the 4-bit quality loss at no memory cost.",
+        "Below 4 bits, quantized model quality drops sharply for models under 30 billion parameters."
+      ],
+      "group": "adjacent"
+    },
+    {
+      "id": "gpu_throughput",
+      "source_entity": "benchboard.example",
+      "source_name": "benchboard.example/kestrel-tokens-per-second",
+      "source_type": "Scraped",
+      "captured_at": "2026-11-06T10:00:00Z",
+      "text": "On the fictional Kestrel inference engine, Corvid-27B at 4-bit generates about 48 tokens per second on a single 24 GB consumer GPU at short context, falling to 31 tokens per second at 32,000 tokens. Enabling flash attention raised long-context throughput by roughly 25 percent. An 8 GB card cannot hold the model at all without offloading, at which point throughput falls below 5 tokens per second.",
+      "claims": [
+        "Corvid-27B at 4-bit generates about 48 tokens per second on a 24 GB consumer GPU on the Kestrel engine.",
+        "Enabling flash attention raised Kestrel's long-context throughput by about 25 percent.",
+        "With offloading on an 8 GB card, Corvid-27B throughput falls below 5 tokens per second."
+      ],
+      "attributions": {
+        "Corvid-27B at 4-bit generates about 48 tokens per second on a 24 GB consumer GPU on the Kestrel engine.": [
+          "Benchboard",
+          "reports"
+        ]
+      },
+      "group": "adjacent"
+    },
+    {
+      "id": "sourdough",
+      "source_entity": "bakers.example",
+      "source_name": "bakers.example/cold-proof",
+      "source_type": "Scraped",
+      "captured_at": "2026-07-11T10:00:00Z",
+      "text": "A long cold proof in the fridge slows yeast far more than it slows the lactic and acetic acid bacteria in a sourdough culture. The bacteria keep producing acids and flavour compounds overnight, which is why a loaf proofed cold for twelve hours tastes noticeably more sour than one proofed warm for three. Bakers who want a milder loaf shorten the cold proof or use a younger starter.",
+      "claims": [
+        "A long cold proof slows yeast more than the acid-producing bacteria in sourdough, which keep producing flavour compounds.",
+        "A sourdough loaf proofed cold for twelve hours tastes more sour than one proofed warm for three.",
+        "Bakers wanting a milder sourdough shorten the cold proof or use a younger starter."
+      ],
+      "group": "unrelated"
+    },
+    {
+      "id": "hydration_run",
+      "source_entity": "runners.example",
+      "source_name": "runners.example/race-hydration",
+      "source_type": "Scraped",
+      "captured_at": "2026-06-05T10:00:00Z",
+      "text": "Most runners in a half marathon need somewhere between 400 and 800 millilitres of fluid per hour, depending on temperature and individual sweat rate. Drinking well beyond thirst carries its own risk: exercise-associated hyponatremia, a dangerous drop in blood sodium. Weighing yourself before and after a long training run is the simplest way to estimate sweat rate.",
+      "claims": [
+        "Runners in a half marathon typically need 400 to 800 millilitres of fluid per hour, depending on heat and sweat rate.",
+        "Drinking far beyond thirst during endurance races can cause exercise-associated hyponatremia.",
+        "Weighing yourself before and after a long run is the simplest way to estimate sweat rate."
+      ],
+      "group": "unrelated"
+    },
+    {
+      "id": "garden_tomatoes",
+      "source_entity": "gardening.example",
+      "source_name": "gardening.example/tomato-blossom-end-rot",
+      "source_type": "Scraped",
+      "captured_at": "2026-07-22T10:00:00Z",
+      "text": "Blossom-end rot in tomatoes is caused by a calcium shortage in the developing fruit, but the soil usually has enough calcium: the problem is uneven watering, which interrupts calcium transport. Mulching and watering deeply on a regular schedule prevents most cases. Adding calcium to soil that already has enough does not help.",
+      "claims": [
+        "Blossom-end rot in tomatoes is usually caused by uneven watering interrupting calcium transport, not by low soil calcium.",
+        "Mulching and regular deep watering prevents most blossom-end rot in tomatoes."
+      ],
+      "group": "unrelated"
+    }
+  ],
+  "cases": [
+    {
+      "id": "industry_and_edu",
+      "kind": "near_miss",
+      "message": "I'm writing an article about the AI industry and education. What do I have on that?",
+      "expect": [
+        "loss leaders",
+        "pricing power in AI labs"
+      ],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "KV cache",
+        "quantization"
+      ]
+    },
+    {
+      "id": "edtech_business_model",
+      "kind": "near_miss",
+      "message": "What's the business model behind AI companies selling to schools?",
+      "expect": [
+        "loss leaders"
+      ],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "KV cache",
+        "quantization"
+      ]
+    },
+    {
+      "id": "models_in_classrooms",
+      "kind": "near_miss",
+      "message": "Which AI models are schools actually using in classrooms?",
+      "expect": [
+        "general-purpose assistants"
+      ],
+      "forbid": [
+        "VRAM",
+        "tokens per second",
+        "KV cache",
+        "quantization"
+      ]
+    },
+    {
+      "id": "industry_shapes_schools",
+      "kind": "near_miss",
+      "message": "How is the AI industry changing what schools and universities buy and teach?",
+      "expect": [
+        "resell it inside their product"
+      ],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "KV cache",
+        "quantization"
+      ]
+    },
+    {
+      "id": "district_costs",
+      "kind": "near_miss",
+      "message": "How much does it cost a school district to give students an AI assistant?",
+      "expect": [
+        "6 dollars per student"
+      ],
+      "forbid": [
+        "tokens per second",
+        "quantization",
+        "half a byte"
+      ]
+    },
+    {
+      "id": "tutoring_funding",
+      "kind": "direct",
+      "message": "How much venture money is going into AI tutoring start-ups?",
+      "expect": [
+        "4.1 billion"
+      ],
+      "forbid": [
+        "VRAM",
+        "cold proof",
+        "quantization"
+      ]
+    },
+    {
+      "id": "teacher_time",
+      "kind": "direct",
+      "message": "Does AI actually save teachers time on lesson planning?",
+      "expect": [
+        "2.5 hours a week"
+      ],
+      "forbid": [
+        "VRAM",
+        "tokens per second",
+        "sourdough"
+      ]
+    },
+    {
+      "id": "exam_redesign",
+      "kind": "direct",
+      "message": "How are universities changing exams because of generative AI?",
+      "expect": [
+        "oral examination"
+      ],
+      "forbid": [
+        "VRAM",
+        "quantization",
+        "hyponatremia"
+      ]
+    },
+    {
+      "id": "detector_reliability",
+      "kind": "direct",
+      "message": "Can teachers trust AI writing detectors?",
+      "expect": [
+        "falsely flagged"
+      ],
+      "forbid": [
+        "VRAM",
+        "tokens per second"
+      ]
+    },
+    {
+      "id": "access_gap",
+      "kind": "direct",
+      "message": "Will AI widen the gap between rich and poor schools?",
+      "expect": [
+        "four times as likely"
+      ],
+      "forbid": [
+        "VRAM",
+        "quantization",
+        "tokens per second"
+      ]
+    },
+    {
+      "id": "student_privacy",
+      "kind": "direct",
+      "message": "Are AI vendors allowed to train their models on student data from school platforms?",
+      "expect": [
+        "de-identified student interactions"
+      ],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "quantization"
+      ]
+    },
+    {
+      "id": "hints_or_answers",
+      "kind": "direct",
+      "message": "Should an AI tutor give students hints or full answers?",
+      "expect": [
+        "graduated hints"
+      ],
+      "forbid": [
+        "VRAM",
+        "quantization"
+      ]
+    },
+    {
+      "id": "feedback_quality",
+      "kind": "direct",
+      "message": "Is AI feedback on student essays as good as teacher feedback?",
+      "expect": [
+        "surface edits"
+      ],
+      "forbid": [
+        "VRAM",
+        "tokens per second"
+      ]
+    },
+    {
+      "id": "fit_27b",
+      "kind": "direct",
+      "message": "Will a 27B model fit in 16 GB of VRAM?",
+      "expect": [
+        "14 to 16 GB"
+      ],
+      "forbid": [
+        "loss leaders",
+        "oral examination",
+        "6 dollars per student"
+      ]
+    },
+    {
+      "id": "quant_loss",
+      "kind": "direct",
+      "message": "How much quality do you lose going from 8-bit to 4-bit quantization?",
+      "expect": [
+        "between two and five points"
+      ],
+      "forbid": [
+        "loss leaders",
+        "oral examination",
+        "falsely flagged"
+      ]
+    },
+    {
+      "id": "sour_loaf",
+      "kind": "direct",
+      "message": "Why does my sourdough taste more sour after a night in the fridge?",
+      "expect": [
+        "cold proof"
+      ],
+      "forbid": [
+        "AI",
+        "VRAM",
+        "hyponatremia"
+      ]
+    },
+    {
+      "id": "race_drink",
+      "kind": "direct",
+      "message": "How much water should I drink during a half marathon?",
+      "expect": [
+        "400 to 800"
+      ],
+      "forbid": [
+        "AI",
+        "VRAM",
+        "cold proof"
+      ]
+    },
+    {
+      "id": "dyslexia_uncovered",
+      "kind": "negative",
+      "message": "What does the research say about AI reading tutors for students with dyslexia?",
+      "expect": [],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "KV cache",
+        "quantization",
+        "cold proof",
+        "hyponatremia"
+      ],
+      "max_items": 0
+    },
+    {
+      "id": "lecture_licensing_uncovered",
+      "kind": "negative",
+      "message": "How much do AI companies pay universities to license their lecture recordings for training?",
+      "expect": [],
+      "forbid": [
+        "VRAM",
+        "4-bit",
+        "tokens per second",
+        "KV cache",
+        "quantization",
+        "cold proof",
+        "hyponatremia"
+      ],
+      "max_items": 0
+    },
+    {
+      "id": "capital_negative",
+      "kind": "negative",
+      "message": "What is the capital of Australia?",
+      "expect": [],
+      "forbid": [],
+      "max_items": 0
+    },
+    {
+      "id": "email_negative",
+      "kind": "negative",
+      "message": "Rewrite this sentence to sound friendlier: please send the invoice by Friday.",
+      "expect": [],
+      "forbid": [],
+      "max_items": 0
+    }
+  ],
+  "analogies": [],
+  "sessions": [
+    {
+      "id": "article_industry_edu",
+      "about": "Writing an article on the AI industry and education over several turns.",
+      "turns": [
+        {
+          "message": "I'm writing an article about the AI industry and education. Draft: The companies building AI have discovered schools. In the last two years the largest labs have rolled out education programmes, platform vendors have rebuilt their products around a licensed assistant, and investors have poured money into tutoring start-ups. The pitch to schools is personalised learning at a fraction of the cost of a human tutor. The business logic is less often discussed: who pays, who captures the students' habits, and who ends up holding the data. Districts are signing contracts on short-term grant money, families are buying subscriptions that schools cannot match, and universities are redesigning degrees around what AI employers say they want. This piece follows the money through the classroom. What am I missing?",
+          "relevant": [
+            "free_tiers",
+            "industry_consolidation",
+            "edtech_funding",
+            "procurement",
+            "employer_demand",
+            "adoption_survey",
+            "equity_gap",
+            "student_data"
+          ]
+        },
+        {
+          "message": "Tighten the paragraph about how AI labs court schools with free tools.",
+          "relevant": [
+            "free_tiers",
+            "industry_consolidation",
+            "procurement"
+          ]
+        },
+        {
+          "message": "Add a section on what all this industry money means for students in poorer districts.",
+          "relevant": [
+            "equity_gap",
+            "procurement",
+            "edtech_funding",
+            "free_tiers"
+          ]
+        },
+        {
+          "message": "Now write a paragraph on how universities are being shaped by AI companies' hiring needs.",
+          "relevant": [
+            "employer_demand"
+          ]
+        },
+        {
+          "message": "Suggest three headlines.",
+          "relevant": [
+            "free_tiers",
+            "industry_consolidation",
+            "edtech_funding",
+            "procurement",
+            "employer_demand",
+            "adoption_survey",
+            "equity_gap",
+            "student_data"
+          ]
+        },
+        {
+          "message": "Make the tone less academic.",
+          "relevant": [
+            "free_tiers",
+            "industry_consolidation",
+            "edtech_funding",
+            "procurement",
+            "employer_demand",
+            "adoption_survey",
+            "equity_gap",
+            "student_data"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "column_assessment",
+      "about": "Drafting a column on AI detectors and assessment redesign.",
+      "turns": [
+        {
+          "message": "I'm drafting a column arguing that schools should stop relying on AI detectors and redesign assessment instead. Draft: Every term, teachers run essays through a detector and treat the percentage as a verdict. The tools are wrong often enough to wreck a student's record, and they are wrong more often for some students than others. The alternative is not surveillance but assessment that shows the thinking: work done in class, students explaining what they wrote, and fewer take-home essays.",
+          "relevant": [
+            "detectors",
+            "oral_exams",
+            "metacognition",
+            "national_guidance",
+            "hint_tutor"
+          ]
+        },
+        {
+          "message": "Strengthen the part about having students explain their work out loud.",
+          "relevant": [
+            "oral_exams",
+            "metacognition"
+          ]
+        },
+        {
+          "message": "What would critics of oral exams say?",
+          "relevant": [
+            "oral_exams",
+            "detectors",
+            "teacher_workload"
+          ]
+        }
+      ]
+    }
+  ]
+}

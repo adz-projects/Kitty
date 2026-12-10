@@ -4,9 +4,11 @@
 //! a per-case table and summary rates, and fails only on setup errors -- or on
 //! any miss when `MEMORY_EVAL_STRICT=1`.
 //!
-//! The labelled cases are data: `docs/memory-eval/pathway_cases.json` and
-//! `docs/memory-eval/memorabilia_cases.json` (override with
-//! `MEMORY_EVAL_PATHWAY` / `MEMORY_EVAL_MEMORABILIA`). Memorabilia documents
+//! The labelled cases are data: `docs/memory-eval/pathway_cases.json`,
+//! `docs/memory-eval/memorabilia_cases.json` (a topically diverse store) and
+//! `docs/memory-eval/memorabilia_specialist_cases.json` (a domain-concentrated
+//! one); override with `MEMORY_EVAL_PATHWAY` / `MEMORY_EVAL_MEMORABILIA` /
+//! `MEMORY_EVAL_MEMORABILIA_SPECIALIST`. Memorabilia documents
 //! carry scripted claims, so extraction quality is out of scope here; this
 //! measures what recall injects.
 //!
@@ -261,10 +263,39 @@ struct MemFixture {
     /// Claim pairs (substrings) the scripted model confirms as analogies.
     #[serde(default)]
     analogies: Vec<(String, String)>,
+    /// Multi-turn chats replayed the way the engine recalls in production.
+    #[serde(default)]
+    sessions: Vec<MemSession>,
+}
+
+/// One chat: each turn is recalled as the agent loop does it (the message's
+/// topic, the previous message's topic, and the items already shown in the
+/// chat left out), and every injected item is classed as relevant to the
+/// turn, another item of the core domain, adjacent, or unrelated.
+#[derive(Deserialize)]
+struct MemSession {
+    id: String,
+    turns: Vec<MemTurn>,
+}
+
+#[derive(Deserialize)]
+struct MemTurn {
+    message: String,
+    /// Document ids whose claims would help this turn.
+    #[serde(default)]
+    relevant: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct MemDocument {
+    #[serde(default)]
+    id: String,
+    /// `core`, `adjacent` or `unrelated` (session reports only).
+    #[serde(default)]
+    group: Option<String>,
+    /// Per-claim overrides of `group`, for a document that mixes them.
+    #[serde(default)]
+    claim_groups: HashMap<String, String>,
     source_entity: String,
     source_name: String,
     source_type: String,
@@ -304,6 +335,48 @@ struct MemCase {
     expect_indirect: Vec<String>,
     #[serde(default)]
     forbid: Vec<String>,
+    /// The most items recall may inject (`0`: nothing at all may inject).
+    #[serde(default)]
+    max_items: Option<usize>,
+}
+
+/// The Memorabilia fixtures to run, labelled: the balanced fixture
+/// (`MEMORY_EVAL_MEMORABILIA` overrides it) and the domain-concentrated one
+/// (`MEMORY_EVAL_MEMORABILIA_SPECIALIST`). Thresholds are global, so both run
+/// under the same configuration.
+fn memorabilia_fixtures() -> Vec<(&'static str, MemFixture)> {
+    [
+        ("balanced", "MEMORY_EVAL_MEMORABILIA", "memorabilia_cases.json"),
+        ("specialist", "MEMORY_EVAL_MEMORABILIA_SPECIALIST", "memorabilia_specialist_cases.json"),
+    ]
+    .into_iter()
+    .map(|(label, var, file)| {
+        let fx = serde_json::from_str(&fixture(var, file)).unwrap_or_else(|e| panic!("fixture {file}: {e}"));
+        (label, fx)
+    })
+    .collect()
+}
+
+/// How concentrated a set of vectors is: their mean pairwise cosine, and the
+/// length of the mean of the unit vectors (1.0 when all are identical). A
+/// topically diverse store scores lower on both than a specialist one.
+fn concentration(vs: &[Vec<f32>]) -> (f32, f32) {
+    let unit: Vec<Vec<f32>> = vs
+        .iter()
+        .map(|v| {
+            let n = dot32(v, v).sqrt().max(f32::EPSILON);
+            v.iter().map(|x| x / n).collect()
+        })
+        .collect();
+    let (mut sum, mut n) = (0.0f32, 0usize);
+    for i in 0..unit.len() {
+        for j in i + 1..unit.len() {
+            sum += dot32(&unit[i], &unit[j]);
+            n += 1;
+        }
+    }
+    let mean = mean_vec(&unit);
+    (if n == 0 { 0.0 } else { sum / n as f32 }, dot32(&mean, &mean).sqrt())
 }
 
 /// Answers each extraction call with the claims scripted for the chunk's
@@ -368,20 +441,38 @@ impl memorabilia::traits::StructuredChat for ScriptedChat {
 
 /// The production adapter's shape (`memorabilia_host::SharedSemanticEmbedder`),
 /// minus the hash fallback: an eval run with the embedder down is a setup
-/// error, not a data point.
+/// error, not a data point. Vectors are cached by text, because every case
+/// re-ingests the whole fixture into a fresh store and the model is
+/// deterministic.
 struct LiveEmbedder {
     inner: Arc<dyn SemanticEmbedder>,
     tag: String,
+    cache: std::sync::Mutex<HashMap<String, Vec<f32>>>,
+}
+
+impl LiveEmbedder {
+    fn new(inner: Arc<dyn SemanticEmbedder>, tag: String) -> Self {
+        Self { inner, tag, cache: Default::default() }
+    }
+
+    async fn vector(&self, text: &str) -> Vec<f32> {
+        memorabilia::traits::Embedder::embed(self, text).await.expect("embed").0
+    }
 }
 
 #[async_trait]
 impl memorabilia::traits::Embedder for LiveEmbedder {
     async fn embed(&self, text: &str) -> Result<(Vec<f32>, String), String> {
-        self.inner
+        if let Some(v) = self.cache.lock().unwrap().get(text) {
+            return Ok((v.clone(), self.tag.clone()));
+        }
+        let v = self
+            .inner
             .embed(text)
             .await
-            .map(|v| (v, self.tag.clone()))
-            .ok_or_else(|| "LiteRT embedder did not answer".to_string())
+            .ok_or_else(|| "LiteRT embedder did not answer".to_string())?;
+        self.cache.lock().unwrap().insert(text.to_string(), v.clone());
+        Ok((v, self.tag.clone()))
     }
 
     fn model_tag(&self) -> &str {
@@ -392,17 +483,31 @@ impl memorabilia::traits::Embedder for LiveEmbedder {
 #[tokio::test]
 #[ignore]
 async fn memory_eval_memorabilia() {
-    use memorabilia::engine::Engine;
-    use memorabilia::learn::IngestInput;
-
     let Some((embedder, space)) = live_embedder() else { return };
-    let fx: MemFixture =
-        serde_json::from_str(&fixture("MEMORY_EVAL_MEMORABILIA", "memorabilia_cases.json")).expect("fixture");
     let dim = embedder
         .embed("dimension probe")
         .await
         .expect("the LiteRT embedder did not answer; check the model paths")
         .len();
+    let mem_embedder = Arc::new(LiveEmbedder::new(embedder.clone(), space.clone()));
+    let mut all_clean = true;
+    for (label, fx) in memorabilia_fixtures() {
+        all_clean &= run_memorabilia_fixture(label, &fx, &mem_embedder, &space, dim).await;
+    }
+    if strict() {
+        assert!(all_clean, "MEMORY_EVAL_STRICT: not every case is clean");
+    }
+}
+
+/// Run one fixture's cases, print its table and summary, and return whether
+/// every case was clean.
+async fn run_memorabilia_fixture(
+    label: &str,
+    fx: &MemFixture,
+    mem_embedder: &Arc<LiveEmbedder>,
+    space: &str,
+    dim: usize,
+) -> bool {
     let by_source: HashMap<String, Value> = fx
         .documents
         .iter()
@@ -433,13 +538,116 @@ async fn memory_eval_memorabilia() {
     let abstracts: HashMap<String, String> =
         fx.documents.iter().flat_map(|d| d.abstracts.clone()).collect();
     let chat = Arc::new(ScriptedChat { by_source, abstracts, analogies: fx.analogies.clone() });
-    let mem_embedder = Arc::new(LiveEmbedder { inner: embedder.clone(), tag: space.clone() });
     let config = memorabilia::config::Config {
         embedding_dim: dim,
-        embedding_model: space.clone(),
+        embedding_model: space.to_string(),
         ..Default::default()
     };
 
+    let mut claim_vecs = Vec::new();
+    for c in fx.documents.iter().flat_map(|d| &d.claims) {
+        claim_vecs.push(mem_embedder.vector(c).await);
+    }
+    let (pairwise, mean_len) = concentration(&claim_vecs);
+    println!(
+        "\n=== memorabilia / {label}: {} documents, {} claims; claim concentration: mean pairwise cosine {pairwise:.3}, |mean| {mean_len:.3} ===",
+        fx.documents.len(),
+        claim_vecs.len()
+    );
+    let ctx = StoreCtx { chat, embedder: mem_embedder.clone(), config };
+
+    // Cold: a fresh store per case, as before (no floor history).
+    let mut all_clean = run_cases(label, "cold", fx, &ctx, None).await;
+
+    // Warm: one store whose self-tuning floor has history, as a store in use
+    // has. Every case and session message is recalled once to log its cut,
+    // then the log is folded as the nightly pass does.
+    let warm = open_store(fx, &ctx).await;
+    for m in fx.cases.iter().map(|c| c.message.as_str()).chain(
+        fx.sessions.iter().flat_map(|s| s.turns.iter().map(|t| t.message.as_str())),
+    ) {
+        if let Some(topic) = crate::agent::memorabilia_harvest::topic_query(m) {
+            let _ = warm.recall(&topic).await;
+        }
+    }
+    memorabilia::recall::cut_log::fold_pending(&warm.db, ctx.config.recall_ewma_alpha)
+        .await
+        .expect("fold the cut log");
+    let chunk_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, space).await;
+    let claim_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, &format!("claims::{space}")).await;
+    println!(
+        "\nwarm floor history: chunk EWMA {chunk_ewma:?}, claim EWMA {claim_ewma:?} (hard floor {}, slack {}, cold claim floor {})",
+        ctx.config.recall_min_cosine,
+        ctx.config.recall_ewma_slack,
+        ctx.config.recall_min_cosine + 0.08
+    );
+    all_clean &= run_cases(label, "warm", fx, &ctx, Some(&warm)).await;
+
+    if !fx.sessions.is_empty() {
+        run_sessions(label, "cold", fx, &ctx, None).await;
+        run_sessions(label, "warm", fx, &ctx, Some(&warm)).await;
+    }
+    all_clean
+}
+
+/// What every store a fixture opens is built from.
+struct StoreCtx {
+    chat: Arc<ScriptedChat>,
+    embedder: Arc<LiveEmbedder>,
+    config: memorabilia::config::Config,
+}
+
+/// A fresh in-memory store holding the fixture: ingested, extracted by the
+/// scripted model, and through the overnight analogy step.
+async fn open_store(fx: &MemFixture, ctx: &StoreCtx) -> Arc<memorabilia::engine::Engine> {
+    use memorabilia::learn::IngestInput;
+    let engine = memorabilia::engine::Engine::open_at(
+        "sqlite::memory:",
+        ctx.config.clone(),
+        ctx.chat.clone(),
+        ctx.embedder.clone(),
+    )
+    .await
+    .expect("engine");
+    for d in &fx.documents {
+        engine
+            .ingest(&IngestInput {
+                content: d.text.clone(),
+                source_type: d.source_type.clone(),
+                source_name: d.source_name.clone(),
+                source_entity: d.source_entity.clone(),
+                captured_at: d.captured_at.clone(),
+                intent: None,
+            })
+            .await;
+    }
+    for _ in 0..50 {
+        let o = engine.drain_extraction(NOW).await;
+        assert_eq!(o.failed, 0, "scripted extraction failed");
+        if o.attempted == 0 {
+            break;
+        }
+    }
+    // The overnight step that follows extraction (analogy edges, 4.7).
+    engine.build_analogies(&|| true).await;
+    engine
+}
+
+/// The proposition id the store gives a claim.
+fn node_id(claim: &str) -> String {
+    format!("p_{}", &memorabilia::text::sha256_hex(&memorabilia::text::normalize_text(claim))[..24])
+}
+
+/// Run the single-question cases on fresh stores (`warm = None`) or on one
+/// warmed store, print the table and summary, and return whether every case
+/// was clean.
+async fn run_cases(
+    label: &str,
+    mode: &str,
+    fx: &MemFixture,
+    ctx: &StoreCtx,
+    warm: Option<&memorabilia::engine::Engine>,
+) -> bool {
     #[derive(Default)]
     struct Tally {
         hit: usize,
@@ -448,41 +656,23 @@ async fn memory_eval_memorabilia() {
         forbid: usize,
         clean: usize,
         cases: usize,
+        items: usize,
+        over_max: usize,
     }
     let mut by_kind: std::collections::BTreeMap<String, Tally> = Default::default();
     let (mut ind_hit, mut ind_total) = (0, 0);
-    println!("\n{:<20} {:<10} {:>3}  missed / leaked", "case", "kind", "n");
+    println!("\n--- {label} / {mode}: single questions ---");
+    println!("{:<28} {:<10} {:>3}  missed / leaked", "case", "kind", "n");
     for case in &fx.cases {
-        // A fresh store per case: recall's relevance-floor EWMA would
-        // otherwise carry one case's cut into the next.
-        let engine = Engine::open_at("sqlite::memory:", config.clone(), chat.clone(), mem_embedder.clone())
-            .await
-            .expect("engine");
-        for d in &fx.documents {
-            engine
-                .ingest(&IngestInput {
-                    content: d.text.clone(),
-                    source_type: d.source_type.clone(),
-                    source_name: d.source_name.clone(),
-                    source_entity: d.source_entity.clone(),
-                    captured_at: d.captured_at.clone(),
-                    intent: None,
-                })
-                .await;
-        }
-        for _ in 0..50 {
-            let o = engine.drain_extraction(NOW).await;
-            assert_eq!(o.failed, 0, "scripted extraction failed");
-            if o.attempted == 0 {
-                break;
+        // Cold: a fresh store per case, so no case's cut reaches another.
+        let fresh;
+        let engine = match warm {
+            Some(e) => e,
+            None => {
+                fresh = open_store(fx, ctx).await;
+                &fresh
             }
-        }
-        // The overnight step that follows extraction (analogy edges, 4.7).
-        let analogies = engine.build_analogies(&|| true).await;
-        if case.id == fx.cases[0].id {
-            println!("analogy pass: {analogies:?}");
-        }
-
+        };
         let block = engine.recall(&case.message).await.unwrap_or_default();
         let lines: Vec<&str> = block.lines().filter(|l| l.starts_with("- [")).collect();
         let present = |needle: &str| lines.iter().any(|l| l.contains(needle));
@@ -490,6 +680,7 @@ async fn memory_eval_memorabilia() {
         let leaked: Vec<&str> = case.forbid.iter().filter(|s| present(s)).map(String::as_str).collect();
         let ind_missed: Vec<&str> =
             case.expect_indirect.iter().filter(|s| !present(s)).map(String::as_str).collect();
+        let over = case.max_items.is_some_and(|m| lines.len() > m);
         ind_total += case.expect_indirect.len();
         ind_hit += case.expect_indirect.len() - ind_missed.len();
 
@@ -499,7 +690,10 @@ async fn memory_eval_memorabilia() {
         t.hit += case.expect.len() - missed.len();
         t.forbid += case.forbid.len();
         t.leak += leaked.len();
-        if missed.is_empty() && leaked.is_empty() && ind_missed.is_empty() {
+        t.items += lines.len();
+        t.over_max += usize::from(over);
+        let clean = missed.is_empty() && leaked.is_empty() && ind_missed.is_empty() && !over;
+        if clean {
             t.clean += 1;
         }
         let mut notes = Vec::new();
@@ -512,29 +706,152 @@ async fn memory_eval_memorabilia() {
         if !leaked.is_empty() {
             notes.push(format!("+[{}]", leaked.join("; ")));
         }
+        if over {
+            notes.push(format!("+{} items (max {})", lines.len(), case.max_items.unwrap_or(0)));
+        }
         println!(
-            "{:<20} {:<10} {:>3}  {}",
+            "{:<28} {:<10} {:>3}  {}",
             case.id,
             case.kind,
             lines.len(),
             if notes.is_empty() { "ok".into() } else { notes.join(" ") }
         );
+        // What a failing case injected, so a leak can be traced to its claim.
+        if !clean {
+            for l in &lines {
+                let short: String = l.chars().take(130).collect();
+                println!("      {short}");
+            }
+        }
     }
-    println!("\nmemorabilia recall over {} cases:", fx.cases.len());
+    println!("memorabilia / {label} / {mode}: recall over {} cases", fx.cases.len());
     let mut all_clean = true;
     for (kind, t) in &by_kind {
         all_clean &= t.clean == t.cases;
         println!(
-            "  {kind:<10} expected {:<14} leaked {:<14} clean {}",
+            "  {kind:<10} expected {:<14} leaked {:<14} clean {:<12} items/turn {:.1}{}",
             rate(t.hit, t.total),
             rate(t.leak, t.forbid),
-            rate(t.clean, t.cases)
+            rate(t.clean, t.cases),
+            t.items as f64 / t.cases.max(1) as f64,
+            if t.over_max > 0 { format!("  over max_items {}", t.over_max) } else { String::new() }
         );
     }
     println!("  indirect targets reached : {}", rate(ind_hit, ind_total));
-    if strict() {
-        assert!(all_clean, "MEMORY_EVAL_STRICT: not every case is clean");
+    all_clean
+}
+
+/// Replay each session the way the agent loop recalls (`memorabilia_recall`
+/// in `agent/loop_.rs`): the turn's topic (or the previous message's when the
+/// turn has none), steered by the previous message's topic, leaving out the
+/// items already shown in the chat. Reports what share of injected items
+/// were relevant to the turn and what the rest were.
+async fn run_sessions(
+    label: &str,
+    mode: &str,
+    fx: &MemFixture,
+    ctx: &StoreCtx,
+    warm: Option<&memorabilia::engine::Engine>,
+) {
+    use crate::agent::memorabilia_harvest::topic_query;
+
+    // proposition id -> (document id, group)
+    let mut owner: HashMap<String, (String, String)> = HashMap::new();
+    for d in &fx.documents {
+        let group = d.group.clone().unwrap_or_else(|| "core".into());
+        for c in &d.claims {
+            let g = d.claim_groups.get(c).cloned().unwrap_or_else(|| group.clone());
+            owner.insert(node_id(c), (d.id.clone(), g));
+        }
     }
+    let classes = ["relevant", "core-other", "adjacent", "unrelated"];
+    let mut grand = [0usize; 4];
+    println!("\n--- {label} / {mode}: sessions (items per turn: relevant / other core / adjacent / unrelated) ---");
+    for s in &fx.sessions {
+        let fresh;
+        let engine = match warm {
+            Some(e) => e,
+            None => {
+                fresh = open_store(fx, ctx).await;
+                &fresh
+            }
+        };
+        let mut shown: HashSet<String> = HashSet::new();
+        let mut previous: Option<&str> = None;
+        let mut totals = [0usize; 4];
+        println!("{}", s.id);
+        for (i, turn) in s.turns.iter().enumerate() {
+            let previous_topic = previous.and_then(topic_query);
+            let topic = topic_query(&turn.message).or_else(|| previous_topic.clone());
+            previous = Some(turn.message.as_str());
+            let recalled = match &topic {
+                Some(t) => engine.recall_turn_excluding(t, previous_topic.as_deref(), &shown).await,
+                None => None,
+            };
+            let Some(recalled) = recalled else {
+                println!("  turn {}: nothing injected{}", i + 1, if topic.is_none() { " (no topic)" } else { "" });
+                continue;
+            };
+            let mut counts = [0usize; 4];
+            let mut misses = Vec::new();
+            for id in &recalled.item_ids {
+                let (doc, group) = owner.get(id).cloned().unwrap_or_else(|| ("?".into(), "unrelated".into()));
+                let class = if turn.relevant.contains(&doc) {
+                    0
+                } else {
+                    match group.as_str() {
+                        "core" => 1,
+                        "adjacent" => 2,
+                        _ => 3,
+                    }
+                };
+                counts[class] += 1;
+                if class > 0 {
+                    let line = recalled
+                        .text
+                        .lines()
+                        .find(|l| l.contains(id.as_str()))
+                        .unwrap_or_default();
+                    misses.push(format!("[{}:{doc}] {}", classes[class], line.chars().take(110).collect::<String>()));
+                }
+            }
+            shown.extend(recalled.item_ids.iter().cloned());
+            for (t, c) in totals.iter_mut().zip(counts) {
+                *t += c;
+            }
+            println!(
+                "  turn {}: {} items  {} / {} / {} / {}",
+                i + 1,
+                recalled.item_ids.len(),
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3]
+            );
+            for m in misses {
+                println!("      {m}");
+            }
+        }
+        let n: usize = totals.iter().sum();
+        println!(
+            "  total {n} items: relevant {}, other core {}, adjacent {}, unrelated {}",
+            rate(totals[0], n),
+            rate(totals[1], n),
+            rate(totals[2], n),
+            rate(totals[3], n)
+        );
+        for (g, t) in grand.iter_mut().zip(totals) {
+            *g += t;
+        }
+    }
+    let n: usize = grand.iter().sum();
+    println!(
+        "memorabilia / {label} / {mode} sessions: {n} items; relevant {}, other core {}, adjacent {}, unrelated {}",
+        rate(grand[0], n),
+        rate(grand[1], n),
+        rate(grand[2], n),
+        rate(grand[3], n)
+    );
 }
 
 /// Sanity check for the evals above: does the embedder itself rank the
@@ -697,33 +1014,58 @@ async fn memory_eval_relevance_floor() {
     }
     sweep("pathway", &pairs, fx.cases.len());
 
-    // Memorabilia: each document is one chunk; a document is expected when it
-    // holds an expected claim (direct cases only -- indirect targets are not
-    // a floor's job), forbidden when it holds a forbidden one.
-    let mx: MemFixture =
-        serde_json::from_str(&fixture("MEMORY_EVAL_MEMORABILIA", "memorabilia_cases.json")).expect("fixture");
-    let mut docs = Vec::new();
-    for d in &mx.documents {
-        docs.push((d, embedder.embed(&d.text).await.expect("embed")));
-    }
-    let mean = mean_vec(&docs.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>());
-    let holds = |d: &MemDocument, needles: &[String]| needles.iter().any(|n| d.claims.iter().any(|c| c.contains(n.as_str())));
-    let mut pairs = Vec::new();
-    for (ci, case) in mx.cases.iter().enumerate() {
-        let q = embedder.embed(&case.message).await.expect("embed");
-        let off_topic = case.kind == "negative";
-        for (d, v) in &docs {
-            let label = if holds(d, &case.expect) {
-                Some(true)
-            } else if holds(d, &case.forbid) {
-                Some(false)
-            } else {
-                None
-            };
-            pairs.push(FloorPair { raw: cos32(&q, v), centered: centered(&q, v, &mean), label, off_topic, case: ci });
+    for (fx_label, mx) in memorabilia_fixtures() {
+        // Chunk level: each document is one chunk; a document is expected
+        // when it holds an expected claim (indirect targets are not a floor's
+        // job), forbidden when it holds a forbidden one.
+        let mut docs = Vec::new();
+        for d in &mx.documents {
+            docs.push((d, embedder.embed(&d.text).await.expect("embed")));
         }
+        let mean = mean_vec(&docs.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>());
+        let holds = |d: &MemDocument, needles: &[String]| needles.iter().any(|n| d.claims.iter().any(|c| c.contains(n.as_str())));
+        // Claim level: each claim on its own, centred on the claim pool's
+        // mean as the claim channel is.
+        let mut claims = Vec::new();
+        for c in mx.documents.iter().flat_map(|d| &d.claims) {
+            claims.push((c.as_str(), embedder.embed(c).await.expect("embed")));
+        }
+        let claim_mean = mean_vec(&claims.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>());
+        let mut doc_pairs = Vec::new();
+        let mut claim_pairs = Vec::new();
+        for (ci, case) in mx.cases.iter().enumerate() {
+            let q = embedder.embed(&case.message).await.expect("embed");
+            let off_topic = case.kind == "negative";
+            for (d, v) in &docs {
+                let label = if holds(d, &case.expect) {
+                    Some(true)
+                } else if holds(d, &case.forbid) {
+                    Some(false)
+                } else {
+                    None
+                };
+                doc_pairs.push(FloorPair { raw: cos32(&q, v), centered: centered(&q, v, &mean), label, off_topic, case: ci });
+            }
+            for (c, v) in &claims {
+                let label = if case.expect.iter().any(|n| c.contains(n.as_str())) {
+                    Some(true)
+                } else if case.forbid.iter().any(|n| c.contains(n.as_str())) {
+                    Some(false)
+                } else {
+                    None
+                };
+                claim_pairs.push(FloorPair {
+                    raw: cos32(&q, v),
+                    centered: centered(&q, v, &claim_mean),
+                    label,
+                    off_topic,
+                    case: ci,
+                });
+            }
+        }
+        sweep(&format!("memorabilia/{fx_label} chunks"), &doc_pairs, mx.cases.len());
+        sweep(&format!("memorabilia/{fx_label} claims"), &claim_pairs, mx.cases.len());
     }
-    sweep("memorabilia", &pairs, mx.cases.len());
 }
 } // mod litert_recall
 

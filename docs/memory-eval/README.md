@@ -38,6 +38,46 @@ With EmbeddingGemma 2 after Phases 2-4 (November 2026):
 - Memorabilia: direct 8/8, indirect 1/1 (all 3 analogy targets reached),
   superseded 1/1, nothing leaked.
 
+### Specialist fixture
+
+`memorabilia_specialist_cases.json` is a domain-concentrated store (an
+AI-and-education researcher, about 15% local-model hardware and 15%
+unrelated topics), so the user's own mean is the core domain. Cases add a
+`near_miss` kind (a core-domain question phrased with technical or
+commercial words) and `max_items` (`0`: nothing may inject).
+`memory_eval_memorabilia` runs it after the balanced fixture, and prints each
+fixture's claim concentration (mean pairwise cosine, length of the mean unit
+vector) for comparison with a real store.
+
+Baseline with EmbeddingGemma 2 and production defaults (2026-12-09):
+
+- Balanced: direct 8/8, superseded 1/1, nothing leaked, negatives clean;
+  indirect now reaches 2 of 3 analogy targets (`comfort_indirect` misses
+  one). Concentration 0.634 / 0.812.
+- Specialist: direct 11/12, near-miss 2/6 expected, nothing leaked, all 4
+  negatives clean. Concentration 0.699 / 0.838 (a real hardware-heavy
+  store measured 0.720 / 0.847). Three near-miss questions and one direct
+  one inject nothing at all: the failure is silence, not leakage.
+- Floor sweep, claim level: raw cosine separates both fixtures at about
+  0.70-0.72 (balanced 100% expected, 2% leaked; specialist 100%, 0.3%).
+  Centred on the store's own mean, the specialist fixture does worse (best
+  100% / 6%, and no off-topic question stays clean at any floor that keeps
+  the expected claims).
+
+Each fixture also runs **warm** (one store whose self-tuning floor has been
+given history and folded, as a store in use has) and, when it has
+`sessions`, replays multi-turn chats the way the agent loop recalls: the
+message's topic, steered by the previous message's, leaving out items already
+shown in the chat. Each injected item is classed as relevant to the turn,
+other core-domain, adjacent or unrelated (documents carry a `group`, and
+`claim_groups` for one that mixes them). On 2026-12-09 warm results matched
+cold exactly, and the two specialist sessions injected 7 items, all
+relevant. The synthetic store does not reproduce the near-misses a real
+specialist store shows; see `MEMORABILIA_RELEVANCE_PLAN.md`, F5.
+
+These cases use direct ingest; overnight intake's larger chunks are not yet
+covered (`MEMORABILIA_RELEVANCE_PLAN.md`, Phase 0).
+
 `[Worth challenging]` is expected only where a `stance` belief is expected,
 because it never challenges context or preferences.
 
