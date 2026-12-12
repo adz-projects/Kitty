@@ -243,6 +243,17 @@ command or script>` key before answering `allow`; the tool reports that
 result and removes the key. An engine without the server makes `/ssh` refuse
 with the "engine is older" message.
 
+Daemon **2.13.0** (Kitty 1.5.2). Additive, API version stays 2:
+`GET`/`POST /api/memorabilia/migration` report and start moving a store built
+under an earlier embedding model (EmbeddingGemma 1) into the live space
+(`BigTinyV2/API.md`). Kitty 1.5.2 offers it in a hub banner, "Do it now" or
+"Ask again in 2 hours", with the engine's estimate, then shows progress; on
+an older engine the route is missing and the banner never shows. Memorabilia
+recall in this engine: the overnight pass migrates the same rows; a claim no
+longer borrows its chunk's score above its own; recall's queries are planned
+with statistics (median 1.4 s → 0.47 s on a 9,000-claim store); one-off
+lookups are stored as transient (`MEMORABILIA_RELEVANCE_PLAN.md`, F6–F9).
+
 Daemon **2.12.2** (Kitty 1.5.1). A fix, API version stays 2: a
 `request_more_steps` call at a step-budget checkpoint is answered in-process
 with a synthetic tool result, so the transcript keeps a valid
