@@ -8,6 +8,7 @@ import type { EngineRestartState, RestartBlocker } from '@/lib/types';
 import type { V1Data, V1ImportSummary } from '@/lib/ipc';
 import { useSessionStore } from '@/stores/sessionStore';
 import { CURATED_MODELS } from '@/lib/curated_models';
+import { MemoryMigrationBanner } from './MemoryMigrationBanner';
 
 /** Set once the user has answered the LFM3 offer, so it is made once. */
 const SUMMARIZER_OFFER_KEY = 'kitty.summarizer-lfm3-offer';
@@ -164,6 +165,7 @@ export function HubBanners() {
 
   return (
     <>
+      <MemoryMigrationBanner />
       {offerLfm3 && (
         <Banner
           tone="ok"

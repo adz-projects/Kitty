@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ipc } from '@/lib/ipc';
+import { ipc, type MemoryMigration } from '@/lib/ipc';
+import {
+  durationText,
+  pendingCount,
+  progressText,
+  reachablePercent,
+} from '@/components/hub/MemoryMigrationBanner';
 import type { MemorabiliaStats } from '@/lib/types';
 import { STALL_HOURS, describeAge, isStalled } from './memoryHealth';
 
@@ -9,12 +15,16 @@ export function MemorabiliaHealth({ refreshKey = 0 }: { refreshKey?: number }) {
   const [stats, setStats] = useState<MemorabiliaStats | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  // How much recall can reach; null when the engine predates the readout.
+  const [migration, setMigration] = useState<MemoryMigration | null>(null);
+  const [startError, setStartError] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
       const s = await ipc.getMemorabiliaStats();
+      setMigration(await ipc.getMemoryMigration().catch(() => null));
       if (s && typeof (s as { active?: unknown }).active === 'number') {
         setStats(s);
       } else {
@@ -34,6 +44,27 @@ export function MemorabiliaHealth({ refreshKey = 0 }: { refreshKey?: number }) {
   }, [load, refreshKey]);
 
   const highCount = stats?.by_importance?.high ?? 0;
+
+  // While an update runs, re-read its progress.
+  useEffect(() => {
+    if (!migration?.running) return;
+    const timer = window.setInterval(() => {
+      void ipc
+        .getMemoryMigration()
+        .then(setMigration)
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [migration?.running]);
+
+  const updateNow = async () => {
+    setStartError('');
+    try {
+      setMigration((await ipc.startMemoryMigration()).status);
+    } catch (e) {
+      setStartError(String(e));
+    }
+  };
 
   return (
     <div className="mem-card">
@@ -86,6 +117,28 @@ export function MemorabiliaHealth({ refreshKey = 0 }: { refreshKey?: number }) {
               </span>
             </div>
           </div>
+
+          {migration && migration.running && (
+            <div className="memory-stall" role="status">
+              {progressText(migration)}
+            </div>
+          )}
+          {migration && !migration.running && migration.needed && (
+            <div className="memory-stall" role="status">
+              Kitty can find {reachablePercent(stats.active + stats.chunks_active, migration)}% of
+              this memory: {pendingCount(migration).toLocaleString()} items were saved with an older
+              embedding model.{' '}
+              {migration.estimate_seconds != null &&
+                `Updating them takes ${durationText(migration.estimate_seconds)}. `}
+              <button className="link" onClick={() => void updateNow()}>
+                Update now
+              </button>
+              {startError && <div className="muted">{startError}</div>}
+            </div>
+          )}
+          {migration && !migration.running && !migration.needed && migration.live_space && (
+            <p className="muted">All of it can be found with the current embedding model.</p>
+          )}
 
           {stats.extraction &&
             isStalled(stats.extraction.pending, stats.extraction.last_extracted_at) && (

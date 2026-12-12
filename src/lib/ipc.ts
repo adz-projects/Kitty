@@ -837,12 +837,31 @@ export const ipc = {
     }),
   /** Check &, if corrupt, rebuild the factual-memory DB (Memorabilia Health). */
   recoverMemorabiliaDb: () => invoke<DbRecoverReport>('recover_memorabilia_db'),
+  /** Memory stored under an earlier embedding model; null when memorabilia is off. */
+  getMemoryMigration: () => invoke<MemoryMigration | null>('get_memory_migration'),
+  /** Move that memory into the current model now, in the background. */
+  startMemoryMigration: () =>
+    invoke<{ started: boolean; status: MemoryMigration }>('start_memory_migration'),
   /** Sync Android status/nav bar icon contrast with Kitty's active theme. */
   setSystemBarsAppearance: (light: boolean) =>
     invoke<void>('set_system_bars_appearance', { light }),
   /** Read Android system accessibility font scale (`1.0` on desktop). */
   getFontScale: () => invoke<number>('get_font_scale'),
 };
+
+/** `GET /api/memorabilia/migration`: memory the current embedding model
+    cannot reach until it is embedded again. */
+export interface MemoryMigration {
+  live_space: string;
+  chunks_pending: number;
+  claims_pending: number;
+  needed: boolean;
+  running: boolean;
+  migrated: number;
+  started_with: number;
+  estimate_seconds: number | null;
+  last_error: string | null;
+}
 
 /** Result of a plugin-DB recovery (`recover_pathway_db`/`recover_memorabilia_db`).
  *  Mirrors the daemon's `RecoverReport` (see `plugins/db_recover.rs`). */

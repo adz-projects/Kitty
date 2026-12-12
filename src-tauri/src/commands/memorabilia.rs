@@ -51,6 +51,35 @@ pub async fn erase_all_facts(app: AppHandle) -> Result<(), String> {
         })
 }
 
+/// How much of the factual memory was stored under an earlier embedding model
+/// (EmbeddingGemma 1) and so cannot be found until it is moved, with an
+/// estimate in seconds. `Ok(None)` when memorabilia is off or the engine
+/// predates the route (2.13.0), so the hub shows nothing.
+#[tauri::command]
+pub async fn get_memory_migration(app: AppHandle) -> Result<Option<Value>, String> {
+    let client = ensure_client(&app)?;
+    match crate::bigtiny::memorabilia::migration_status(&client).await {
+        Ok(v) if v.get("error").is_none() && v.get("needed").is_some() => Ok(Some(v)),
+        Ok(_) => Ok(None),
+        Err(e) => {
+            tracing::debug!("memory migration status unavailable: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// Start moving the factual memory into the current embedding model now.
+#[tauri::command]
+pub async fn start_memory_migration(app: AppHandle) -> Result<Value, String> {
+    let client = ensure_client(&app)?;
+    crate::bigtiny::memorabilia::start_migration(&client)
+        .await
+        .map_err(|e| {
+            tracing::warn!("starting the memory migration failed: {e}");
+            "Could not start updating your memory. Try again, or check the error log.".to_string()
+        })
+}
+
 /// Check &, if corrupt, repair the factual-memory DB (Settings → Memorabilia
 /// Health "Check & repair database"). Salvages what still reads into a fresh
 /// file, leaving a timestamped backup. Returns `{integrity_ok, rebuilt,

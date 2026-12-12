@@ -39,6 +39,20 @@ pub async fn erase_all(client: &BigTinyClient) -> Result<Value, String> {
     client.delete("/api/memorabilia/items").await
 }
 
+/// `GET /api/memorabilia/migration` — rows stored under an earlier embedding
+/// model, with a time estimate. Long timeout: the first call with rows
+/// pending times a few embeddings.
+pub async fn migration_status(client: &BigTinyClient) -> Result<Value, String> {
+    client.get_json_long("/api/memorabilia/migration").await
+}
+
+/// `POST /api/memorabilia/migration` — move those rows now, in the background.
+pub async fn start_migration(client: &BigTinyClient) -> Result<Value, String> {
+    client
+        .post_json("/api/memorabilia/migration", &json!({}))
+        .await
+}
+
 /// `POST /api/memorabilia/recover` — integrity-check the factual-memory DB
 /// and, if corrupt, rebuild it in place (salvaging what still reads, leaving a
 /// backup). Uses the long-timeout POST because a rebuild can take a moment.

@@ -375,6 +375,8 @@ pub fn run() {
             commands::delete_memorabilia_item,
             commands::set_memorabilia_session_paused,
             commands::recover_memorabilia_db,
+            commands::get_memory_migration,
+            commands::start_memory_migration,
             commands::get_kitty_wasm_enabled,
             commands::set_kitty_wasm_enabled,
             commands::get_visualizations_enabled,

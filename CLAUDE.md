@@ -141,6 +141,10 @@ binaries still match their source (CI runs it). Full detail in
   reinforced only when a turn actually uses them, and are linked by analogy
   overnight for indirect recall. On desktop,
   adaptive-pathway's learning moves into the window too.
+  Recall searches only the live embedding space: a store built under
+  EmbeddingGemma 1 is moved over overnight, and the hub offers to do it at
+  once ("Do it now" / "Ask again in 2 hours", with the engine's estimate;
+  `MemoryMigrationBanner`, `/api/memorabilia/migration`).
 
   Both memory engines run only when the embedding model is on disk **and** the
   user has them on; Kitty switches them per app, at once
