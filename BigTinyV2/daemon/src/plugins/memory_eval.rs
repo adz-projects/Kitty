@@ -491,8 +491,41 @@ async fn memory_eval_memorabilia() {
         .len();
     let mem_embedder = Arc::new(LiveEmbedder::new(embedder.clone(), space.clone()));
     let mut all_clean = true;
-    for (label, fx) in memorabilia_fixtures() {
-        all_clean &= run_memorabilia_fixture(label, &fx, &mem_embedder, &space, dim).await;
+    // `MEMORY_EVAL_CENTERINGS`: scoring set-ups to compare, `;`-separated,
+    // each `method[:recall_min_cosine]` (e.g. `user;neutral:0.20`). Default:
+    // the shipped configuration only.
+    let setups: Vec<(Option<String>, Option<f64>)> = match env("MEMORY_EVAL_CENTERINGS") {
+        Some(list) => list
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let (m, f) = s.split_once(':').map_or((s, None), |(m, f)| (m, f.parse().ok()));
+                (Some(m.to_string()), f)
+            })
+            .collect(),
+        None => vec![(None, None)],
+    };
+    for (method, min) in &setups {
+        for (label, fx) in memorabilia_fixtures() {
+            let mut config = memorabilia::config::Config {
+                embedding_dim: dim,
+                embedding_model: space.clone(),
+                ..Default::default()
+            };
+            if let Some(m) = method {
+                config.recall_centering = m.clone();
+            }
+            if let Some(f) = min {
+                config.recall_min_cosine = *f;
+            }
+            let label = match (method, min) {
+                (None, _) => label.to_string(),
+                (Some(m), None) => format!("{label} [{m}]"),
+                (Some(m), Some(f)) => format!("{label} [{m}, floor {f}]"),
+            };
+            all_clean &= run_memorabilia_fixture(&label, &fx, &mem_embedder, config).await;
+        }
     }
     if strict() {
         assert!(all_clean, "MEMORY_EVAL_STRICT: not every case is clean");
@@ -505,8 +538,7 @@ async fn run_memorabilia_fixture(
     label: &str,
     fx: &MemFixture,
     mem_embedder: &Arc<LiveEmbedder>,
-    space: &str,
-    dim: usize,
+    config: memorabilia::config::Config,
 ) -> bool {
     let by_source: HashMap<String, Value> = fx
         .documents
@@ -538,12 +570,6 @@ async fn run_memorabilia_fixture(
     let abstracts: HashMap<String, String> =
         fx.documents.iter().flat_map(|d| d.abstracts.clone()).collect();
     let chat = Arc::new(ScriptedChat { by_source, abstracts, analogies: fx.analogies.clone() });
-    let config = memorabilia::config::Config {
-        embedding_dim: dim,
-        embedding_model: space.to_string(),
-        ..Default::default()
-    };
-
     let mut claim_vecs = Vec::new();
     for c in fx.documents.iter().flat_map(|d| &d.claims) {
         claim_vecs.push(mem_embedder.vector(c).await);
@@ -573,8 +599,15 @@ async fn run_memorabilia_fixture(
     memorabilia::recall::cut_log::fold_pending(&warm.db, ctx.config.recall_ewma_alpha)
         .await
         .expect("fold the cut log");
-    let chunk_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, space).await;
-    let claim_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, &format!("claims::{space}")).await;
+    // The floor history's key for this centring method (`recall::floor_space`).
+    let space = &ctx.config.embedding_model;
+    let floor_key = match ctx.config.recall_centering.as_str() {
+        "neutral" => format!("{space}::neutral"),
+        "none" => format!("{space}::raw"),
+        _ => space.clone(),
+    };
+    let chunk_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, &floor_key).await;
+    let claim_ewma = memorabilia::recall::cut_log::snapshot(&warm.db, &format!("claims::{floor_key}")).await;
     println!(
         "\nwarm floor history: chunk EWMA {chunk_ewma:?}, claim EWMA {claim_ewma:?} (hard floor {}, slack {}, cold claim floor {})",
         ctx.config.recall_min_cosine,
@@ -854,6 +887,126 @@ async fn run_sessions(
     );
 }
 
+/// Replay real messages against a copy of a real store, with the recall trace
+/// on (`MEMORABILIA_RECALL_TRACE`): what the store can reach, then per turn
+/// the stage timings, floors, top candidates with the channel that admitted
+/// each, and what was shown. The store is copied first; the original is only
+/// read.
+///
+/// `MEMORY_EVAL_STORE` is a `memorabilia.db` (take it with sqlite3 `.backup`
+/// while the engine runs, never a raw copy). `MEMORY_EVAL_REPLAY` is a text
+/// file of user messages, one per line; a blank line starts a new chat.
+#[tokio::test]
+#[ignore]
+async fn memory_eval_store_replay() {
+    let Some((embedder, space)) = live_embedder() else { return };
+    let (Some(store), Some(replay)) = (env("MEMORY_EVAL_STORE"), env("MEMORY_EVAL_REPLAY")) else {
+        eprintln!("memory_eval_store_replay: set MEMORY_EVAL_STORE and MEMORY_EVAL_REPLAY; skipping");
+        return;
+    };
+    std::env::set_var("MEMORABILIA_RECALL_TRACE", "1");
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("memorabilia=info")
+        .with_target(false)
+        .without_time()
+        .try_init();
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let copy = dir.path().join("memorabilia.db");
+    std::fs::copy(&store, &copy).expect("copy the store");
+    let dim = embedder.embed("dimension probe").await.expect("embedder").len();
+    let mut config = memorabilia::config::Config {
+        embedding_dim: dim,
+        embedding_model: space.clone(),
+        ..Default::default()
+    };
+    // `MEMORY_EVAL_CENTERING` / `MEMORY_EVAL_MIN_COSINE`: replay under
+    // another scoring set-up than the shipped one.
+    if let Some(m) = env("MEMORY_EVAL_CENTERING") {
+        config.recall_centering = m;
+    }
+    if let Some(f) = env("MEMORY_EVAL_MIN_COSINE").and_then(|v| v.parse().ok()) {
+        config.recall_min_cosine = f;
+    }
+    let chat = Arc::new(ScriptedChat { by_source: HashMap::new(), abstracts: HashMap::new(), analogies: Vec::new() });
+    let mem_embedder = Arc::new(LiveEmbedder::new(embedder.clone(), space.clone()));
+    let path = copy.to_string_lossy().into_owned();
+    let engine = memorabilia::engine::Engine::open_at(&path, config, chat, mem_embedder)
+        .await
+        .expect("open the store copy");
+
+    // `MEMORY_EVAL_MIGRATE=1`: first move the store into the live embedding
+    // space, as the overnight pass does, and replay against the result.
+    if env("MEMORY_EVAL_MIGRATE").is_some_and(|v| v == "1") {
+        let t = std::time::Instant::now();
+        let mut moved = 0usize;
+        loop {
+            match engine.migrate_vectors_batch(200).await {
+                Ok(0) => break,
+                Ok(n) => moved += n,
+                Err(e) => panic!("migration failed: {e}"),
+            }
+        }
+        engine.refresh_live_means().await;
+        println!("migrated {moved} rows in {:.1} s", t.elapsed().as_secs_f64());
+        engine.log_vector_coverage().await;
+        // `MEMORY_EVAL_SAVE`: keep the migrated copy, so later replays can
+        // start from it (migration is ~0.2 s per row on a laptop).
+        if let Some(out) = env("MEMORY_EVAL_SAVE") {
+            let _ = std::fs::remove_file(&out);
+            sqlx::query("VACUUM INTO ?")
+                .bind(&out)
+                .execute(engine.db.pool())
+                .await
+                .expect("save the migrated copy");
+            println!("saved the migrated store to {out}");
+        }
+    }
+
+    let text = std::fs::read_to_string(&replay).expect("read the replay file");
+    let sessions: Vec<Vec<&str>> = text
+        .split("\n\n")
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut times: Vec<u128> = Vec::new();
+    for (si, turns) in sessions.iter().enumerate() {
+        println!("\n=== chat {} ===", si + 1);
+        let mut shown: HashSet<String> = HashSet::new();
+        let mut previous: Option<&str> = None;
+        for (ti, message) in turns.iter().enumerate() {
+            use crate::agent::memorabilia_harvest::topic_query;
+            let previous_topic = previous.and_then(topic_query);
+            let topic = topic_query(message).or_else(|| previous_topic.clone());
+            previous = Some(message);
+            let preview: String = message.chars().take(100).collect();
+            println!("\n--- turn {}: {preview}", ti + 1);
+            let Some(topic) = topic else {
+                println!("    (no topic: nothing recalled)");
+                continue;
+            };
+            let t = std::time::Instant::now();
+            let recalled = engine.recall_turn_excluding(&topic, previous_topic.as_deref(), &shown).await;
+            let elapsed = t.elapsed().as_millis();
+            times.push(elapsed);
+            match recalled {
+                Some(r) => {
+                    println!("    injected {} items in {elapsed} ms:", r.item_ids.len());
+                    for l in r.text.lines().filter(|l| l.starts_with("- [")) {
+                        println!("    {}", l.chars().take(160).collect::<String>());
+                    }
+                    shown.extend(r.item_ids);
+                }
+                None => println!("    injected nothing ({elapsed} ms)"),
+            }
+        }
+    }
+    times.sort_unstable();
+    if let (Some(max), false) = (times.last(), times.is_empty()) {
+        println!("\nrecall time over {} turns: median {} ms, max {max} ms", times.len(), times[times.len() / 2]);
+    }
+}
+
 /// Sanity check for the evals above: does the embedder itself rank the
 /// obviously-right belief first by raw cosine? If it does and recall still
 /// misses, the loss is in recall's selection, not in the vectors.
@@ -899,6 +1052,8 @@ async fn memory_eval_embedding_sanity() {
 struct FloorPair {
     raw: f32,
     centered: f32,
+    /// Centred on the neutral reference set's mean, not the store's own.
+    neutral: f32,
     /// `Some(true)` expected, `Some(false)` forbidden, `None` unlabelled.
     label: Option<bool>,
     /// The question should inject nothing at all (a `negative` case).
@@ -950,6 +1105,7 @@ fn sweep(label: &str, pairs: &[FloorPair], n_cases: usize) {
     for (score_name, get) in [
         ("raw cosine", (|p: &FloorPair| p.raw) as fn(&FloorPair) -> f32),
         ("centered cosine", |p: &FloorPair| p.centered),
+        ("neutral-centred cosine", |p: &FloorPair| p.neutral),
     ] {
         let (lo, hi) = lo_hi(get);
         let exp_total = pairs.iter().filter(|p| p.label == Some(true)).count().max(1);
@@ -987,6 +1143,12 @@ fn sweep(label: &str, pairs: &[FloorPair], n_cases: usize) {
 #[ignore]
 async fn memory_eval_relevance_floor() {
     let Some((embedder, _)) = live_embedder() else { return };
+    let mut neutral_vs = Vec::new();
+    for s in memorabilia::recall::neutral::neutral_sentences() {
+        neutral_vs.push(embedder.embed(s).await.expect("embed"));
+    }
+    let neutral_mean = mean_vec(&neutral_vs);
+    println!("neutral reference: {} statements", neutral_vs.len());
 
     // Pathway: every non-identity belief against every case. Identity beliefs
     // use their own, gentler floor and are never forbidden.
@@ -1009,7 +1171,14 @@ async fn memory_eval_relevance_floor() {
             } else {
                 None
             };
-            pairs.push(FloorPair { raw: cos32(&q, v), centered: centered(&q, v, &mean), label, off_topic, case: ci });
+            pairs.push(FloorPair {
+                raw: cos32(&q, v),
+                centered: centered(&q, v, &mean),
+                neutral: centered(&q, v, &neutral_mean),
+                label,
+                off_topic,
+                case: ci,
+            });
         }
     }
     sweep("pathway", &pairs, fx.cases.len());
@@ -1044,7 +1213,14 @@ async fn memory_eval_relevance_floor() {
                 } else {
                     None
                 };
-                doc_pairs.push(FloorPair { raw: cos32(&q, v), centered: centered(&q, v, &mean), label, off_topic, case: ci });
+                doc_pairs.push(FloorPair {
+                    raw: cos32(&q, v),
+                    centered: centered(&q, v, &mean),
+                    neutral: centered(&q, v, &neutral_mean),
+                    label,
+                    off_topic,
+                    case: ci,
+                });
             }
             for (c, v) in &claims {
                 let label = if case.expect.iter().any(|n| c.contains(n.as_str())) {
@@ -1057,6 +1233,7 @@ async fn memory_eval_relevance_floor() {
                 claim_pairs.push(FloorPair {
                     raw: cos32(&q, v),
                     centered: centered(&q, v, &claim_mean),
+                    neutral: centered(&q, v, &neutral_mean),
                     label,
                     off_topic,
                     case: ci,

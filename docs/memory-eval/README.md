@@ -174,3 +174,35 @@ EVAL_API_KEY="sk-..." \
 EVAL_MODEL="gpt-4o-mini" \
   cargo test --lib -- --ignored memory_eval_behavioral_ab --nocapture
 ```
+
+### Replaying a real store
+
+`memory_eval_store_replay` replays real messages against a copy of a
+`memorabilia.db`, the way the agent loop recalls, with the recall trace on.
+
+- `MEMORY_EVAL_STORE`: the store, taken with sqlite3 `.backup` while the
+  engine runs (never a raw copy of a live file). It is copied first.
+- `MEMORY_EVAL_REPLAY`: a text file of user messages, one per line; a blank
+  line starts a new chat.
+- `MEMORY_EVAL_MIGRATE=1`: first move the copy into the live embedding space,
+  as the overnight pass does (about 0.2 s per row on a laptop).
+- `MEMORY_EVAL_SAVE=<path>`: keep the migrated copy for later replays.
+
+Each turn prints the stage timings, both floors, the top candidates with the
+channel that admitted each, and the injected lines. The same trace is
+available in a running engine with `MEMORABILIA_RECALL_TRACE=1`.
+
+`MEMORY_EVAL_CENTERING` (`user` | `neutral` | `none`) and
+`MEMORY_EVAL_MIN_COSINE` replay under another scoring set-up. For the
+fixtures, `MEMORY_EVAL_CENTERINGS="user;neutral:0.20"` runs
+`memory_eval_memorabilia` once per set-up (`method[:recall_min_cosine]`,
+`;`-separated).
+
+### Checking a store's health
+
+At open the engine logs one line with the share of chunks and claims that
+have a vector in the live embedding space, and warns below 90%. A store
+whose space changed (EmbeddingGemma 1 → 2) is moved over in the overnight
+window, 50 rows per batch while the window lasts; the nightly report counts
+them as `vectors_migrated`. Until then, recall reaches only the share in the
+live space.
