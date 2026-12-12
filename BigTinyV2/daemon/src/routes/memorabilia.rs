@@ -208,6 +208,42 @@ pub async fn stats(
     }
 }
 
+/// GET /api/memorabilia/migration — how much of the store sits outside the
+/// live embedding space (a store built under an earlier model), and an
+/// estimate for moving it now. The first call with rows pending embeds a few
+/// of them to measure the rate (about a second); later calls are cheap.
+pub async fn migration_status(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<AppIdentity>,
+) -> Response {
+    let engine = match engine(&state, &identity).await {
+        Ok(e) => e,
+        Err(e) => return *e,
+    };
+    match engine.migration_status(true).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// POST /api/memorabilia/migration — start moving the store into the live
+/// space now, in the background (otherwise the overnight pass does it, a
+/// batch at a time). `started` is false when a run is already going.
+pub async fn start_migration(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<AppIdentity>,
+) -> Response {
+    let engine = match engine(&state, &identity).await {
+        Ok(e) => e,
+        Err(e) => return *e,
+    };
+    let started = engine.start_migration();
+    match engine.migration_status(false).await {
+        Ok(s) => Json(json!({ "started": started, "status": s })).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 /// DELETE /api/memorabilia/items/{id} — the fact browser's delete action.
 /// Goes through `Engine::forget_item` (permanent suppression + tombstone of
 /// the item's supporting evidence, so a deleted fact can't be silently

@@ -362,6 +362,90 @@ async fn an_embedding_model_change_moves_chunks_and_claims_to_the_new_space() {
 }
 
 #[tokio::test]
+async fn a_requested_migration_reports_an_estimate_and_moves_everything() {
+    let cfg = Config { embedding_model: SPACE.into(), ..Config::default() };
+    let db = Db::open_in_memory().await.unwrap();
+    db.init_vectors(cfg.embedding_dim).await.unwrap();
+    let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
+    let a = "Cognitive forcing functions reduce overreliance on AI advice";
+    let chat = Arc::new(Scripted {
+        by_source: [("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []}))]
+            .into_iter()
+            .collect(),
+    });
+    let embedder = Arc::new(SwitchingSpace {
+        inner: HashEmbedder::new(cfg.embedding_dim),
+        upgraded: false.into(),
+    });
+    let e = Arc::new(Engine::new(cfg, db, chat, embedder.clone(), vectors));
+    e.ingest(&doc("Cognitive forcing functions reduced overreliance on AI advice in three trials.", "hcistudy")).await;
+    drain(&e).await;
+    let before = e.migration_status(true).await.unwrap();
+    assert!(!before.needed, "nothing outside the live space yet: {before:?}");
+
+    embedder.upgraded.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pending = e.migration_status(true).await.unwrap();
+    assert!(pending.needed, "{pending:?}");
+    assert_eq!((pending.chunks_pending, pending.claims_pending), (1, 1));
+    assert!(pending.estimate_seconds.is_some(), "the probe measured a rate");
+
+    assert!(e.start_migration());
+    for _ in 0..200 {
+        let s = e.migration_status(false).await.unwrap();
+        if !s.running && !s.needed {
+            assert_eq!(s.migrated, 2);
+            assert_eq!(s.started_with, 2);
+            assert!(s.last_error.is_none(), "{s:?}");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the migration did not finish");
+}
+
+#[tokio::test]
+async fn a_migration_keeps_a_copy_of_the_store_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("memorabilia_mig_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("memorabilia.db");
+    let cfg = Config { embedding_model: SPACE.into(), ..Config::default() };
+    let a = "Cognitive forcing functions reduce overreliance on AI advice";
+    let chat = Arc::new(Scripted {
+        by_source: [("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []}))]
+            .into_iter()
+            .collect(),
+    });
+    let embedder = Arc::new(SwitchingSpace {
+        inner: HashEmbedder::new(cfg.embedding_dim),
+        upgraded: false.into(),
+    });
+    let e = Engine::open_at(path.to_str().unwrap(), cfg, chat, embedder.clone()).await.unwrap();
+    e.ingest(&doc("Cognitive forcing functions reduced overreliance on AI advice in three trials.", "hcistudy")).await;
+    drain(&e).await;
+    embedder.upgraded.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    assert!(e.start_migration());
+    for _ in 0..300 {
+        let s = e.migration_status(false).await.unwrap();
+        if !s.running && !s.needed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let backup = dir.join("memorabilia.db.pre-migration.bak");
+    assert!(backup.exists(), "the copy is taken before anything moves");
+    let old = Db::open(backup.to_str().unwrap()).await.unwrap();
+    let in_new: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chunks WHERE embedding_model = ?")
+        .bind(SPACE)
+        .fetch_one(old.pool())
+        .await
+        .unwrap();
+    assert_eq!(in_new, 0, "the copy holds the store from before the move");
+    let now = e.migration_status(false).await.unwrap();
+    assert!(!now.needed && now.last_error.is_none(), "{now:?}");
+}
+
+#[tokio::test]
 async fn each_centring_method_recalls_the_matching_claim() {
     let fact = "The Hartfield Bridge reopened to traffic in March 2026";
     for method in ["user", "neutral", "none"] {

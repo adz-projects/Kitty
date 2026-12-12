@@ -198,6 +198,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/memorabilia/stats", get(memorabilia::stats))
         .route("/api/memorabilia/recover", post(memorabilia::recover))
         .route(
+            "/api/memorabilia/migration",
+            get(memorabilia::migration_status).post(memorabilia::start_migration),
+        )
+        .route(
             "/api/memorabilia/sessions/{id}/pause",
             get(memorabilia::get_paused).patch(memorabilia::set_paused),
         )

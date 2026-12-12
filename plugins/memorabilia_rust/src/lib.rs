@@ -23,6 +23,7 @@ pub mod error;
 pub mod learn;
 pub mod maintenance;
 pub mod mcp;
+pub mod migration;
 pub mod privacy;
 pub mod recall;
 pub mod reliability;

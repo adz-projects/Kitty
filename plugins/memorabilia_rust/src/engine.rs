@@ -54,6 +54,12 @@ pub struct Engine {
     /// = 1 — one LLM completion at a time, so concurrent drains never
     /// compete for the local model).
     pub extraction_semaphore: Arc<Semaphore>,
+    /// Moving the store into the live embedding space on request
+    /// (`migration`); its lock is shared with the overnight pass.
+    pub migration: crate::migration::MigrationState,
+    /// The store's file, when opened from one (`open_at`); where the
+    /// pre-migration backup goes.
+    pub db_path: std::sync::OnceLock<String>,
 }
 
 impl Engine {
@@ -84,6 +90,8 @@ impl Engine {
             paragraph_screen: std::sync::OnceLock::new(),
             reliability,
             extraction_semaphore,
+            migration: Default::default(),
+            db_path: std::sync::OnceLock::new(),
         }
     }
 
@@ -111,6 +119,7 @@ impl Engine {
         }
         let vectors = Arc::new(SqliteVectorIndex::for_db(&db));
         let engine = Arc::new(Self::new(config, db, chat, embedder, vectors));
+        let _ = engine.db_path.set(path.to_string());
         // One-time cleanup of pre-document-harvest dialogue evidence; a no-op
         // (one settings read) once done.
         engine.purge_legacy_conversation_documents().await;

@@ -503,6 +503,21 @@ memorabilia extractions, one pathway session, no analogy pass), at most every
 something else loads the machine: CPU at or above 50%, or (Windows) the GPU's
 3D engines at or above 40%, sampled over a second and reused for a minute.
 
+## Memorabilia: moving to the live embedding space (2.13.0)
+
+`GET /api/memorabilia/migration` → `{live_space, chunks_pending,
+claims_pending, needed, running, migrated, started_with, estimate_seconds |
+null, last_error | null}`: the calling app's active chunks stored under an
+earlier embedding model and active claims with no vector in the live space.
+Recall searches only the live space, so these are unreachable until moved.
+`needed` is false with no semantic model loaded (`live_space` is then empty).
+The first call with rows pending embeds three of them to measure the rate
+(about a second); `estimate_seconds` covers what is left. `POST` starts a run
+in the background and returns `{started, status}`; `started` is false when one
+is already going. The overnight pass moves the same rows a batch at a time and
+skips while a requested run is going. Both: `{"error": ...}` when memorabilia
+is off.
+
 ## Decision model
 
 An app may point the engine at a **decision model**: a small classifier that

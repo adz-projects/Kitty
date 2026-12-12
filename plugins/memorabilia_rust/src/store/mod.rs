@@ -234,8 +234,12 @@ impl Db {
         // plans recall's joins through `idx_props_status` / `idx_chunks_status`,
         // visiting every active row per lookup (~10 ms per chunk on a
         // 9,000-claim store, against under 1 ms with statistics).
-        if let Err(e) = sqlx::query("PRAGMA optimize=0x10002").execute(pool).await {
-            tracing::debug!("memorabilia: PRAGMA optimize at open failed ({e})");
+        // `analysis_limit` bounds the first analysis on a large store.
+        if let Ok(mut conn) = pool.acquire().await {
+            let _ = sqlx::query("PRAGMA analysis_limit=1000").execute(&mut *conn).await;
+            if let Err(e) = sqlx::query("PRAGMA optimize=0x10002").execute(&mut *conn).await {
+                tracing::debug!("memorabilia: PRAGMA optimize at open failed ({e})");
+            }
         }
         Ok(())
     }
@@ -560,6 +564,30 @@ impl Db {
             sum.iter().map(|s| (s / n as f64) as f32).collect(),
             n,
         )))
+    }
+
+    /// Active chunks stored outside `live` (and not in the `fallback` hash
+    /// space), and active claims with no vector in `live`: the rows a move
+    /// into the live space would embed. Counted from `chunks` alone, as in
+    /// [`Self::count_active_chunks_for_model`]; the claim count uses
+    /// `idx_claim_vectors_model_node`.
+    pub async fn count_rows_outside_space(&self, live: &str, fallback: &str) -> Result<(u64, u64)> {
+        let chunks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chunks WHERE status = 'active' AND embedding_model NOT IN (?, ?)",
+        )
+        .bind(live)
+        .bind(fallback)
+        .fetch_one(self.read_pool())
+        .await?;
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM propositions AS p WHERE p.status = 'active' \
+               AND NOT EXISTS (SELECT 1 FROM claim_vectors AS v \
+                               WHERE v.node_id = p.node_id AND v.embedding_model = ?)",
+        )
+        .bind(live)
+        .fetch_one(self.read_pool())
+        .await?;
+        Ok((chunks.max(0) as u64, claims.max(0) as u64))
     }
 
     /// Number of active chunks stored under `model`'s space.

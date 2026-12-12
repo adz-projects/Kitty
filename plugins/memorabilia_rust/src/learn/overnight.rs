@@ -299,20 +299,35 @@ impl Engine {
         //     with no vector yet) into the live space, a batch at a time;
         //     recall cannot see them until then. A short idle burst does one
         //     batch, the night window as many as fit.
-        loop {
-            if !ctl.keep_going() {
-                return r;
-            }
-            match self.migrate_vectors_batch(MIGRATE_BATCH).await {
-                Ok(0) => break,
-                Ok(n) => r.vectors_migrated += n as u64,
+        //     Skipped while a run the user asked for holds the lock.
+        let backed_up = match self.migration_pending().await {
+            Ok((0, 0)) => true,
+            Ok(_) => match self.ensure_pre_migration_backup().await {
+                Ok(_) => true,
                 Err(e) => {
-                    tracing::warn!("overnight_pass: vector migration failed ({e})");
+                    tracing::warn!("overnight_pass: vector migration skipped: {e}");
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        let lock = if backed_up { self.migration.lock.try_lock().ok() } else { None };
+        if let Some(_migrating) = lock {
+            loop {
+                if !ctl.keep_going() {
+                    return r;
+                }
+                match self.migrate_vectors_batch(MIGRATE_BATCH).await {
+                    Ok(0) => break,
+                    Ok(n) => r.vectors_migrated += n as u64,
+                    Err(e) => {
+                        tracing::warn!("overnight_pass: vector migration failed ({e})");
+                        break;
+                    }
+                }
+                if ctl.max_extractions().is_some() {
                     break;
                 }
-            }
-            if ctl.max_extractions().is_some() {
-                break;
             }
         }
         if r.vectors_migrated > 0 {
