@@ -47,6 +47,9 @@ pub const SCREEN_LOG_MAX_AGE_DAYS: i64 = 180;
 
 const CAPTURE_BATCH: i64 = 20;
 const QUERY_BATCH: i64 = 200;
+/// Chunks and claims re-embedded per step of the vector migration (each a
+/// model call), so a stop request is honoured within a few seconds.
+const MIGRATE_BATCH: i64 = 50;
 const STORE_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
 /// The host's say over a running pass.
@@ -101,6 +104,9 @@ pub struct OvernightReport {
     /// Members in the largest of them. A cluster far larger than any one
     /// topic means the similarity threshold is chaining unrelated material.
     pub largest_cluster: u64,
+    /// Chunks and claims re-embedded into the live embedding space (rows
+    /// stored under an earlier model, or claims with no vector yet).
+    pub vectors_migrated: u64,
     /// Every stage ran to completion (nothing left for the next run).
     pub finished: bool,
 }
@@ -287,6 +293,31 @@ impl Engine {
             if !progressed {
                 break;
             }
+        }
+
+        // 3b. Move rows stored under an earlier embedding model (or claims
+        //     with no vector yet) into the live space, a batch at a time;
+        //     recall cannot see them until then. A short idle burst does one
+        //     batch, the night window as many as fit.
+        loop {
+            if !ctl.keep_going() {
+                return r;
+            }
+            match self.migrate_vectors_batch(MIGRATE_BATCH).await {
+                Ok(0) => break,
+                Ok(n) => r.vectors_migrated += n as u64,
+                Err(e) => {
+                    tracing::warn!("overnight_pass: vector migration failed ({e})");
+                    break;
+                }
+            }
+            if ctl.max_extractions().is_some() {
+                break;
+            }
+        }
+        if r.vectors_migrated > 0 {
+            self.refresh_live_means().await;
+            tracing::info!(migrated = r.vectors_migrated, "memorabilia: vectors moved to the live embedding space");
         }
 
         // 4. Recurrence: cluster, score, promote.

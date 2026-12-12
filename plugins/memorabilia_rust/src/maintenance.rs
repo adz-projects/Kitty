@@ -189,6 +189,7 @@ impl Engine {
             }
             Err(e) => tracing::warn!("maintenance: listing embedding spaces failed ({e})"),
         }
+        self.db.optimize().await;
         // The relevance-floor snapshot moves here, never during recall (`recall::cut_log`).
         if let Err(e) = crate::recall::cut_log::fold_pending(&self.db, self.config.recall_ewma_alpha).await {
             tracing::warn!("maintenance: folding recall cuts failed ({e})");
@@ -526,6 +527,70 @@ impl Engine {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Move one batch of the store into the live embedding space: active
+    /// chunks stored under an earlier model, and active claims with no
+    /// vector in the live space (claims extracted before claim vectors
+    /// existed, or under an earlier model). Recall searches only the live
+    /// space, so until this runs those rows can be found by exact words at
+    /// best. Returns how many rows moved; 0 means nothing is left, or the
+    /// model is down (a hash-space result is never stored here).
+    pub async fn migrate_vectors_batch(&self, batch: i64) -> Result<usize> {
+        let live = self.embedder.model_tag().to_string();
+        let hash = crate::config::HASH_EMBED_MODEL;
+        if live == hash {
+            return Ok(0);
+        }
+        let mut moved = 0usize;
+        for chunk_id in self.db.list_active_chunks_outside_space(&live, hash, batch).await? {
+            let Some(chunk) = self.db.get_chunk(&chunk_id).await? else {
+                continue;
+            };
+            let (vec, tag) = match self.embedder.embed_fresh(&chunk.content).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("migrate_vectors: embed failed for {chunk_id} ({e})");
+                    return Ok(moved);
+                }
+            };
+            if tag != live {
+                return Ok(moved); // the model went down mid-batch
+            }
+            self.vectors
+                .upsert(&chunk_id, &vec, &tag)
+                .await
+                .map_err(crate::error::Error::Internal)?;
+            self.db.update_chunk_embedding_model(&chunk_id, &tag).await?;
+            moved += 1;
+        }
+        for (node_id, claim) in self.db.list_active_claims_missing_vector(&live, batch).await? {
+            let (vec, tag) = match self.embedder.embed_fresh(&claim).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("migrate_vectors: embed failed for {node_id} ({e})");
+                    return Ok(moved);
+                }
+            };
+            if tag != live {
+                return Ok(moved);
+            }
+            self.db.upsert_claim_vector(&node_id, &tag, &vec).await?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// Refresh the live space's corpus and claim means after vectors moved
+    /// into it, so centred scores are measured against the store as it now is.
+    pub async fn refresh_live_means(&self) {
+        let live = self.embedder.model_tag().to_string();
+        if let Err(e) = self.refresh_corpus_mean(&live).await {
+            tracing::warn!("maintenance: corpus-mean refresh failed for {live} ({e})");
+        }
+        if let Err(e) = self.refresh_claim_mean(&live).await {
+            tracing::warn!("maintenance: claim-mean refresh failed for {live} ({e})");
+        }
     }
 
     /// Promote transient chunks to static when all four §6.1 gates hold:

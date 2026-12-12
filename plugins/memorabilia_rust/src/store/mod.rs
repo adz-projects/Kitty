@@ -47,6 +47,25 @@ fn register_sqlite_vec() {
     });
 }
 
+/// [`Db::vector_coverage`]: active rows, and how many hold a vector per
+/// embedding space (most first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VectorCoverage {
+    pub active_chunks: usize,
+    pub chunks_by_model: Vec<(String, usize)>,
+    pub active_claims: usize,
+    pub claims_by_model: Vec<(String, usize)>,
+}
+
+impl VectorCoverage {
+    /// Active chunks and claims with a vector in `model`'s space.
+    pub fn in_space(&self, model: &str) -> (usize, usize) {
+        let count =
+            |rows: &[(String, usize)]| rows.iter().find(|(m, _)| m == model).map_or(0, |(_, n)| *n);
+        (count(&self.chunks_by_model), count(&self.claims_by_model))
+    }
+}
+
 pub struct Db {
     pool: SqlitePool,
     /// Serializes `run_in_transaction` on the single shared connection, from
@@ -137,7 +156,9 @@ impl Db {
         let mut options = if is_memory {
             SqliteConnectOptions::from_str(path).map_err(|e| Error::Config(e.to_string()))?
         } else {
-            SqliteConnectOptions::new().filename(path).create_if_missing(true)
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
         };
         // `foreign_keys`/`busy_timeout` are per-connection SQLite settings,
         // not persisted in the database file -- a one-off `PRAGMA` query
@@ -165,7 +186,9 @@ impl Db {
         // `memorabilia.db` is a small side-database (writers are serialized
         // by the extraction semaphore and the maintenance lock), so this
         // costs nothing in practice.
-        let pool_options = SqlitePoolOptions::new().min_connections(1).max_connections(1);
+        let pool_options = SqlitePoolOptions::new()
+            .min_connections(1)
+            .max_connections(1);
         let pool = pool_options.connect_with(options).await?;
         Self::init(&pool).await?;
         // Readers alongside the one writer (WAL allows that), so a turn's
@@ -206,7 +229,26 @@ impl Db {
             .run(pool)
             .await
             .map_err(|e| Error::Migrate(e.to_string()))?;
+        // Query planner statistics, gathered where missing or stale. Without
+        // them SQLite takes `status = 'active'` for a selective filter and
+        // plans recall's joins through `idx_props_status` / `idx_chunks_status`,
+        // visiting every active row per lookup (~10 ms per chunk on a
+        // 9,000-claim store, against under 1 ms with statistics).
+        if let Err(e) = sqlx::query("PRAGMA optimize=0x10002").execute(pool).await {
+            tracing::debug!("memorabilia: PRAGMA optimize at open failed ({e})");
+        }
         Ok(())
+    }
+
+    /// Refresh the query planner's statistics where the data has changed
+    /// enough to matter (maintenance; cheap when nothing is stale).
+    pub async fn optimize(&self) {
+        if let Err(e) = sqlx::query("PRAGMA optimize")
+            .execute(&*self.write().await)
+            .await
+        {
+            tracing::debug!("memorabilia: PRAGMA optimize failed ({e})");
+        }
     }
 
     /// Create the `chunks_vec` vec0 virtual table sized to `dim` (plan
@@ -229,7 +271,9 @@ impl Db {
                     dim,
                     "memorabilia: chunks_vec has the wrong width; rebuilding it empty for re-embedding"
                 );
-                sqlx::query("DROP TABLE chunks_vec").execute(&*self.write().await).await?;
+                sqlx::query("DROP TABLE chunks_vec")
+                    .execute(&*self.write().await)
+                    .await?;
                 true
             }
             _ => false,
@@ -289,6 +333,48 @@ impl Db {
                AND NOT EXISTS (SELECT 1 FROM chunks_vec AS v WHERE v.chunk_id = c.chunk_id) \
              ORDER BY c.created_at ASC, c.chunk_id ASC LIMIT ?",
         )
+        .bind(limit)
+        .fetch_all(self.read_pool())
+        .await?)
+    }
+
+    /// Active chunks whose vector is in neither `live` nor `fallback` space
+    /// (stored under an earlier embedding model), oldest first. Recall cannot
+    /// compare them with a query until they are re-embedded.
+    pub async fn list_active_chunks_outside_space(
+        &self,
+        live: &str,
+        fallback: &str,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT c.chunk_id FROM chunks AS c \
+             WHERE c.status = 'active' AND c.embedding_model NOT IN (?, ?) \
+               AND EXISTS (SELECT 1 FROM chunks_vec AS v WHERE v.chunk_id = c.chunk_id) \
+             ORDER BY c.created_at ASC, c.chunk_id ASC LIMIT ?",
+        )
+        .bind(live)
+        .bind(fallback)
+        .bind(limit)
+        .fetch_all(self.read_pool())
+        .await?)
+    }
+
+    /// Active claims with no vector in `space` (none at all, or one from an
+    /// earlier model), as `(node_id, claim)`, oldest first.
+    pub async fn list_active_claims_missing_vector(
+        &self,
+        space: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT p.node_id, p.claim FROM propositions AS p \
+             WHERE p.status = 'active' \
+               AND NOT EXISTS (SELECT 1 FROM claim_vectors AS v \
+                               WHERE v.node_id = p.node_id AND v.embedding_model = ?) \
+             ORDER BY p.created_at ASC, p.node_id ASC LIMIT ?",
+        )
+        .bind(space)
         .bind(limit)
         .fetch_all(self.read_pool())
         .await?)
@@ -377,10 +463,12 @@ impl Db {
 
     /// Read a scalar `app_settings` value (001: `key`/`value`).
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
-            .bind(key)
-            .fetch_optional(self.read_pool())
-            .await?)
+        Ok(
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(self.read_pool())
+                .await?,
+        )
     }
 
     /// Upsert a scalar `app_settings` value (e.g. the maintenance heavy-pass
@@ -423,7 +511,10 @@ impl Db {
     /// active vectors yet. O(N·dim) over the active pool; recall reads a
     /// cached copy (`Engine::corpus_mean`) rather than calling this per turn.
     pub async fn corpus_mean_vector(&self, model: &str) -> Result<Option<Vec<f32>>> {
-        Ok(self.corpus_mean_vector_with_count(model).await?.map(|(v, _)| v))
+        Ok(self
+            .corpus_mean_vector_with_count(model)
+            .await?
+            .map(|(v, _)| v))
     }
 
     /// Same as [`Self::corpus_mean_vector`], also returning the number of
@@ -465,21 +556,65 @@ impl Db {
         if n == 0 {
             return Ok(None);
         }
-        Ok(Some((sum.iter().map(|s| (s / n as f64) as f32).collect(), n)))
+        Ok(Some((
+            sum.iter().map(|s| (s / n as f64) as f32).collect(),
+            n,
+        )))
     }
 
-    /// Number of active chunk vectors stored for `model`.
+    /// Number of active chunks stored under `model`'s space.
     pub async fn count_active_chunks_for_model(&self, model: &str) -> Result<usize> {
+        // From `chunks` alone: joining the vec0 table costs a vector-blob
+        // read per row (~80 ms on 1,200 chunks, against ~4 ms), and an
+        // active chunk without its vector is a transient fault the
+        // maintenance pass repairs.
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)
-             FROM chunks_vec AS cv
-             JOIN chunks AS c ON c.chunk_id = cv.chunk_id
-             WHERE c.status = 'active' AND c.embedding_model = ?",
+            "SELECT COUNT(*) FROM chunks WHERE status = 'active' AND embedding_model = ?",
         )
         .bind(model)
         .fetch_one(self.read_pool())
         .await?;
         Ok(count.max(0) as usize)
+    }
+
+    /// How much of the store each embedding space can reach: active chunks
+    /// and active claims, and how many of each hold a vector per space.
+    /// Recall searches only the live space, so anything elsewhere is
+    /// invisible to it until re-embedded.
+    pub async fn vector_coverage(&self) -> Result<VectorCoverage> {
+        let active_chunks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chunks WHERE status = 'active'")
+                .fetch_one(self.read_pool())
+                .await?;
+        let chunks_by_model: Vec<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT c.embedding_model, COUNT(*) FROM chunks AS c \
+             JOIN chunks_vec AS cv ON cv.chunk_id = c.chunk_id \
+             WHERE c.status = 'active' GROUP BY c.embedding_model ORDER BY 2 DESC",
+        )
+        .fetch_all(self.read_pool())
+        .await?;
+        let active_claims: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM propositions WHERE status = 'active'")
+                .fetch_one(self.read_pool())
+                .await?;
+        let claims_by_model: Vec<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT v.embedding_model, COUNT(*) FROM claim_vectors AS v \
+             JOIN propositions AS p ON p.node_id = v.node_id \
+             WHERE p.status = 'active' GROUP BY v.embedding_model ORDER BY 2 DESC",
+        )
+        .fetch_all(self.read_pool())
+        .await?;
+        let named = |rows: Vec<(Option<String>, i64)>| {
+            rows.into_iter()
+                .map(|(m, n)| (m.unwrap_or_default(), n.max(0) as usize))
+                .collect()
+        };
+        Ok(VectorCoverage {
+            active_chunks: active_chunks.max(0) as usize,
+            chunks_by_model: named(chunks_by_model),
+            active_claims: active_claims.max(0) as usize,
+            claims_by_model: named(claims_by_model),
+        })
     }
 
     /// Distinct embedding-space tags that currently have active chunks — the
@@ -588,13 +723,12 @@ impl Db {
         let pool = self.pool().clone();
         let sid = session_id.to_string();
         self.run_in_transaction(|| async move {
-            let mut removed = sqlx::query(
-                "DELETE FROM candidates WHERE session_id = ? AND status = 'waiting'",
-            )
-            .bind(&sid)
-            .execute(&pool)
-            .await?
-            .rows_affected();
+            let mut removed =
+                sqlx::query("DELETE FROM candidates WHERE session_id = ? AND status = 'waiting'")
+                    .bind(&sid)
+                    .execute(&pool)
+                    .await?
+                    .rows_affected();
             removed += sqlx::query(
                 "DELETE FROM captures WHERE session_id = ? AND status != 'processed' \
                  AND capture_id NOT IN (SELECT capture_id FROM candidates)",
@@ -634,14 +768,18 @@ impl Db {
                 .savepoints
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let name = format!("sp_{n}");
-            sqlx::query(&format!("SAVEPOINT {name}")).execute(self.pool()).await?;
+            sqlx::query(&format!("SAVEPOINT {name}"))
+                .execute(self.pool())
+                .await?;
             let result = f().await;
             if result.is_err() {
                 let _ = sqlx::query(&format!("ROLLBACK TO {name}"))
                     .execute(&*self.write().await)
                     .await;
             }
-            let _ = sqlx::query(&format!("RELEASE {name}")).execute(self.pool()).await;
+            let _ = sqlx::query(&format!("RELEASE {name}"))
+                .execute(self.pool())
+                .await;
             return result;
         }
         let lock = self.txn_lock.clone().lock_owned().await;

@@ -96,6 +96,32 @@ impl Db {
             .collect())
     }
 
+    /// The vectors of `node_ids` in `model`'s space, keyed by node (a node
+    /// without one is absent).
+    pub async fn claim_vectors_for(
+        &self,
+        node_ids: &[String],
+        model: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>> {
+        const BATCH: usize = 500;
+        let mut out = std::collections::HashMap::with_capacity(node_ids.len());
+        for ids in node_ids.chunks(BATCH) {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let sql = format!(
+                "SELECT node_id, embedding FROM claim_vectors \
+                 WHERE embedding_model = ? AND node_id IN ({placeholders})"
+            );
+            let mut q = sqlx::query_as::<_, (String, Vec<u8>)>(&sql).bind(model);
+            for id in ids {
+                q = q.bind(id);
+            }
+            for (id, bytes) in q.fetch_all(self.read_pool()).await? {
+                out.insert(id, decode_embedding(&bytes));
+            }
+        }
+        Ok(out)
+    }
+
     /// Active claims with a vector in `model`'s space.
     pub async fn count_active_claim_vectors(&self, model: &str) -> Result<usize> {
         let n: i64 = sqlx::query_scalar(

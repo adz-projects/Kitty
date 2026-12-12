@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 
 pub mod cut_log;
+pub mod neutral;
 
 use crate::core;
 use crate::engine::Engine;
@@ -38,6 +39,20 @@ use crate::store::outbox::OutboxEntry;
 /// recall must not exceed the cap, so we round *up* and never undercount.
 fn approx_tokens(s: &str) -> usize {
     s.chars().count().div_ceil(4)
+}
+
+/// Opt-in recall diagnostics (`MEMORABILIA_RECALL_TRACE=1` in the engine's
+/// environment): each injection logs its stage timings, the floors it used,
+/// the top candidates with the channel that admitted each, and what was
+/// shown, at INFO, so a store's own log shows why an item was or was not
+/// injected. Off by default, because it logs claim text.
+fn trace_enabled() -> bool {
+    std::env::var("MEMORABILIA_RECALL_TRACE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Milliseconds since `t`, for the trace.
+fn ms(t: std::time::Instant) -> u128 {
+    t.elapsed().as_millis()
 }
 
 /// Elementwise `a - b` (the centering step for the relevance gate). Lengths
@@ -128,6 +143,10 @@ struct FusedSeeds {
     /// Each vector channel's own effective cut, logged to its own EWMA.
     chunk_cut: Option<f64>,
     claim_cut: Option<f64>,
+    /// Per node, for the trace: its chunk-channel relevance, its
+    /// claim-channel relevance (before the offset), and whether a rare
+    /// exact term rescued it.
+    channels: HashMap<String, (Option<f64>, Option<f64>, bool)>,
 }
 
 /// Build deterministic descending node ranking from a seed result for RRF.
@@ -167,6 +186,13 @@ fn fuse_seed_channels(
 ) -> FusedSeeds {
     let chunk_list = ranked_node_list(&chunk_seeds);
     let claim_list = ranked_node_list(&claim_seeds);
+    let mut channels: HashMap<String, (Option<f64>, Option<f64>, bool)> = HashMap::new();
+    for (node, &rel) in &chunk_seeds.relevance {
+        channels.entry(node.clone()).or_default().0 = Some(rel);
+    }
+    for (node, &rel) in &claim_seeds.relevance {
+        channels.entry(node.clone()).or_default().1 = Some(rel);
+    }
 
     let mut activations = chunk_seeds.activations;
     for (node, act) in claim_seeds.activations {
@@ -201,6 +227,7 @@ fn fuse_seed_channels(
         if centered_space {
             relevance.insert(node.clone(), floor);
         }
+        channels.entry(node.clone()).or_default().2 = true;
         rescued += 1;
     }
 
@@ -228,6 +255,38 @@ fn fuse_seed_channels(
         rrf,
         chunk_cut: chunk_seeds.effective_cut,
         claim_cut: claim_seeds.effective_cut,
+        channels,
+    }
+}
+
+/// Nodes only the chunk channel admitted: they carry their chunk's score,
+/// not their own.
+fn lent_nodes(seeds: &FusedSeeds) -> Vec<String> {
+    let mut out: Vec<String> = seeds
+        .channels
+        .iter()
+        .filter(|(_, (chunk, claim, rescued))| chunk.is_some() && claim.is_none() && !rescued)
+        .map(|(node, _)| node.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Cap each chunk-lent node's relevance at its own claim score (`own`, on
+/// the claim scale, so brought onto the chunk scale with
+/// `CLAIM_RELEVANCE_OFFSET` as the claim channel is). A node without its own
+/// score keeps the chunk's. The trace shows the own score in the claim slot.
+fn cap_lent_relevance(seeds: &mut FusedSeeds, own: &HashMap<String, f64>) {
+    for node in lent_nodes(seeds) {
+        let Some(&claim_score) = own.get(&node) else {
+            continue;
+        };
+        if let Some(rel) = seeds.relevance.get_mut(&node) {
+            *rel = rel.min(claim_score - CLAIM_RELEVANCE_OFFSET);
+        }
+        if let Some(ch) = seeds.channels.get_mut(&node) {
+            ch.1 = Some(claim_score);
+        }
     }
 }
 
@@ -236,6 +295,18 @@ fn fuse_seed_channels(
 /// they keep an EWMA (and a corpus mean) of their own.
 pub(crate) fn claim_space(tag: &str) -> String {
     format!("claims::{tag}")
+}
+
+/// The key the self-tuning floor of `tag` is kept under for a centring
+/// method (`Config::recall_centering`). Each method scores on its own scale,
+/// so switching methods must not inherit the other's history; `"user"`, the
+/// original method, keeps the original keys.
+pub(crate) fn floor_space(tag: &str, centering: &str) -> String {
+    match centering {
+        "neutral" => format!("{tag}::neutral"),
+        "none" => format!("{tag}::raw"),
+        _ => tag.to_string(),
+    }
 }
 
 /// Pass-1 seed output: per-node raw-cosine activation (drives spreading) and
@@ -439,7 +510,8 @@ impl Engine {
     /// [`Self::record_use`] once the host knows the model used an item, so
     /// a claim that is shown every turn but never used still fades.
     pub async fn recall_turn(&self, query: &str, previous: Option<&str>) -> Option<Recalled> {
-        self.recall_turn_excluding(query, previous, &Default::default()).await
+        self.recall_turn_excluding(query, previous, &Default::default())
+            .await
     }
 
     /// [`Self::recall_turn`] that leaves out `exclude`: the items this chat
@@ -466,7 +538,12 @@ impl Engine {
         previous: Option<&str>,
         exclude: &std::collections::HashSet<String>,
     ) -> Result<Option<Recalled>> {
-        let (mut qvec, tag) = self.embedder.embed(query).await.map_err(crate::error::Error::Embed)?;
+        let t_start = std::time::Instant::now();
+        let (mut qvec, tag) = self
+            .embedder
+            .embed(query)
+            .await
+            .map_err(crate::error::Error::Embed)?;
         if let Some(prev) = previous.map(str::trim).filter(|p| !p.is_empty()) {
             if tag != crate::config::HASH_EMBED_MODEL {
                 if let Ok((pv, ptag)) = self.embedder.embed(prev).await {
@@ -483,6 +560,7 @@ impl Engine {
                 }
             }
         }
+        let embed_ms = ms(t_start);
         // The injection path (unlike read-only search) logs its cut for the
         // self-tuning floor (`cut_log`).
         let cap = self.config.injection_token_cap;
@@ -493,8 +571,16 @@ impl Engine {
         // Over-fetch: items already shown and items outside the window are
         // dropped below.
         let items = self
-            .ranked_items_from(qvec, tag, Some(query), true, max_items + exclude.len())
+            .ranked_items_from(
+                qvec,
+                tag,
+                Some(query),
+                true,
+                max_items + exclude.len(),
+                semantic.then_some(exclude),
+            )
             .await?;
+        let ranked = items.len();
         let items = if semantic {
             select_shown(items, exclude, self.config.recall_inject_min)
         } else {
@@ -504,6 +590,29 @@ impl Engine {
                 .take(max_items)
                 .collect()
         };
+        if trace_enabled() {
+            let shown: Vec<String> = items
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{}@{}",
+                        i.item_id,
+                        i.relevance
+                            .map(|r| format!("{r:.3}"))
+                            .unwrap_or_else(|| "-".into())
+                    )
+                })
+                .collect();
+            tracing::info!(
+                "memorabilia recall trace: query_words={} embed={embed_ms} ms total={} ms ranked={ranked} excluded={} inject_bar={:.3} shown={} [{}]",
+                query.split_whitespace().count(),
+                ms(t_start),
+                exclude.len(),
+                self.config.recall_inject_min,
+                items.len(),
+                shown.join(" ")
+            );
+        }
         if items.is_empty() {
             return Ok(None);
         }
@@ -513,14 +622,23 @@ impl Engine {
         }
         let query_event_id = uuid::Uuid::new_v4().to_string();
         self.write_grounding(&grounded, &query_event_id).await?;
-        Ok(Some(Recalled { text: block, query_event_id, item_ids: shown }))
+        Ok(Some(Recalled {
+            text: block,
+            query_event_id,
+            item_ids: shown,
+        }))
     }
 
     /// Which of the `shown` items the model used this turn: looked up with
     /// `memorabilia_read_item` (`looked_up`), cited by id in `answer`, or
     /// carried into `answer` (at least 60% of the claim's content words, four
     /// letters or more, appear in it). Deterministic and offline.
-    pub async fn used_items(&self, shown: &[String], answer: &str, looked_up: &[String]) -> Vec<String> {
+    pub async fn used_items(
+        &self,
+        shown: &[String],
+        answer: &str,
+        looked_up: &[String],
+    ) -> Vec<String> {
         let lower = answer.to_lowercase();
         let words_of = |s: &str| -> Vec<String> {
             s.to_lowercase()
@@ -529,7 +647,8 @@ impl Engine {
                 .map(str::to_string)
                 .collect()
         };
-        let answer_words: std::collections::HashSet<String> = words_of(answer).into_iter().collect();
+        let answer_words: std::collections::HashSet<String> =
+            words_of(answer).into_iter().collect();
         let mut used = Vec::new();
         for id in shown {
             if looked_up.contains(id) || lower.contains(&id.to_lowercase()) {
@@ -570,7 +689,11 @@ impl Engine {
                 if !seen.insert(ch.chunk_id.clone()) {
                     continue;
                 }
-                if self.db.max_open_dispute_strength(&ch.chunk_id).await?.is_some()
+                if self
+                    .db
+                    .max_open_dispute_strength(&ch.chunk_id)
+                    .await?
+                    .is_some()
                     || self.db.max_open_claim_dispute(id).await?.is_some()
                 {
                     continue;
@@ -597,12 +720,7 @@ impl Engine {
     /// The ranked index for `query`, paginated — the `memorabilia_search`
     /// tool's data (read-only: search never grounds/reinforces; only the
     /// per-turn injection does, so one query event increments a chunk once).
-    pub async fn search_index(
-        &self,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Vec<IndexEntry> {
+    pub async fn search_index(&self, query: &str, offset: usize, limit: usize) -> Vec<IndexEntry> {
         let items = match self.ranked_items(query, offset.saturating_add(limit)).await {
             Ok(i) => i,
             Err(e) => {
@@ -705,7 +823,11 @@ impl Engine {
             if r.kind != "disputes" {
                 continue;
             }
-            let other = if r.from_node == node_id { r.to_node } else { r.from_node };
+            let other = if r.from_node == node_id {
+                r.to_node
+            } else {
+                r.from_node
+            };
             if best.as_ref().is_none_or(|(s, _)| r.strength > *s) {
                 best = Some((r.strength, other));
             }
@@ -740,14 +862,22 @@ impl Engine {
                 .first()
                 .map(|c| c.cluster_citation.clone())
                 .unwrap_or_default();
-            return Some(CounterView { item_id: other_id, claim: other_claim, citation });
+            return Some(CounterView {
+                item_id: other_id,
+                claim: other_claim,
+                citation,
+            });
         }
         None
     }
 
     /// The two-pass retrieval core, shared by recall and search. Read-only
     /// variant (does not update the EWMA); see [`Self::ranked_items_persist`].
-    pub(crate) async fn ranked_items(&self, query: &str, max_items: usize) -> Result<Vec<RankedItem>> {
+    pub(crate) async fn ranked_items(
+        &self,
+        query: &str,
+        max_items: usize,
+    ) -> Result<Vec<RankedItem>> {
         self.ranked_items_persist(query, false, max_items).await
     }
 
@@ -765,14 +895,24 @@ impl Engine {
         persist_cut: bool,
         max_items: usize,
     ) -> Result<Vec<RankedItem>> {
-        let (qvec, tag) = self.embedder.embed(query).await.map_err(crate::error::Error::Embed)?;
-        self.ranked_items_from(qvec, tag, Some(query), persist_cut, max_items)
+        let (qvec, tag) = self
+            .embedder
+            .embed(query)
+            .await
+            .map_err(crate::error::Error::Embed)?;
+        self.ranked_items_from(qvec, tag, Some(query), persist_cut, max_items, None)
             .await
     }
 
     /// [`Self::ranked_items_persist`] from an already-embedded query.
     ///
     /// At most `max_items` items: the first `max_items` of the full ranking.
+    ///
+    /// `inject_window`: the injection path's items already shown in the chat.
+    /// With it, only candidates that [`select_shown`] could keep are built
+    /// (not shown before, within `ITEM_WINDOW` of the best fresh relevance,
+    /// or an analogy), which spares the per-item lookups for the many that
+    /// fall outside the window.
     pub(crate) async fn ranked_items_from(
         &self,
         qvec: Vec<f32>,
@@ -780,29 +920,64 @@ impl Engine {
         query: Option<&str>,
         persist_cut: bool,
         max_items: usize,
+        inject_window: Option<&std::collections::HashSet<String>>,
     ) -> Result<Vec<RankedItem>> {
         // Pass 1: hybrid proposition seeding from three channels:
         // (1) dense vector search over chunks, (2) dense vector search directly
         // over extracted claim vectors (avoiding long-chunk dilution), and
         // (3) FTS5 BM25 over proposition claims (exact proper nouns/symbols).
+        let trace = persist_cut && trace_enabled();
+        let t_start = std::time::Instant::now();
+        let mut stages: Vec<(&str, u128)> = Vec::new();
+        let mut t = std::time::Instant::now();
+        let mut lap = |name: &'static str, stages: &mut Vec<(&str, u128)>| {
+            stages.push((name, ms(t)));
+            t = std::time::Instant::now();
+        };
 
-        let mean = if tag == crate::config::HASH_EMBED_MODEL {
-            None
+        // What the cosine is centred on (`recall_centering`): the store's own
+        // chunk and claim means, a neutral reference mean, or nothing (a zero
+        // mean, so centred cosine is raw cosine on the same code path). The
+        // lexical hash space is never centred.
+        let (mean, claim_mean) = if tag == crate::config::HASH_EMBED_MODEL {
+            (None, None)
         } else {
-            self.corpus_mean(&tag).await.unwrap_or(None)
+            match self.config.recall_centering.as_str() {
+                "neutral" => {
+                    let m = self.neutral_mean(&tag).await;
+                    (m.clone(), m)
+                }
+                "none" => (Some(vec![0.0; qvec.len()]), Some(vec![0.0; qvec.len()])),
+                _ => (
+                    self.corpus_mean(&tag).await.unwrap_or(None),
+                    self.claim_mean(&tag).await.unwrap_or(None),
+                ),
+            }
         };
         let mean = mean.filter(|m| m.len() == qvec.len());
         let mean_ref = mean.as_deref();
+        // Floors self-tune per centring method: each has its own scale.
+        let cut_tag = floor_space(&tag, &self.config.recall_centering);
 
         // Operational floor = hard floor raised toward where relevance usually
         // separates in this space (the running EWMA cut), minus a little slack.
         // Cold (no EWMA yet) or hash space → just the hard floor.
-        let floor = self.operational_floor(&tag, mean_ref.is_some()).await;
+        let floor = self.operational_floor(&cut_tag, mean_ref.is_some()).await;
+        lap("mean+floor", &mut stages);
 
         let mut chunk_seeds = self
-            .seed_from_chunks(&qvec, &tag, self.config.retrieval_seed_chunks, mean_ref, floor)
+            .seed_from_chunks(
+                &qvec,
+                &tag,
+                self.config.retrieval_seed_chunks,
+                mean_ref,
+                floor,
+            )
             .await?;
-        if chunk_seeds.activations.len() < self.config.retrieval_min_seeds && chunk_seeds.could_widen {
+        lap("chunks", &mut stages);
+        if chunk_seeds.activations.len() < self.config.retrieval_min_seeds
+            && chunk_seeds.could_widen
+        {
             let wider = (self.db.count_active_chunks().await?).max(1) as usize;
             if wider > self.config.retrieval_seed_chunks {
                 chunk_seeds = self
@@ -810,28 +985,23 @@ impl Engine {
                     .await?;
             }
         }
+        lap("widen", &mut stages);
 
         // The claim channel is centered on the claim pool's own mean and
         // gated by its own self-tuning floor (claims are short and score on a
         // different scale from chunks).
-        let claim_tag = claim_space(&tag);
-        let claim_mean = if tag == crate::config::HASH_EMBED_MODEL {
-            None
-        } else {
-            self.claim_mean(&tag).await.unwrap_or(None)
-        };
+        let claim_tag = claim_space(&cut_tag);
         let claim_mean = claim_mean.filter(|m| m.len() == qvec.len());
         // Until the claim channel has a tuning history of its own, its floor
         // sits `CLAIM_COLD_LIFT` above the base: short claims score more
         // erratically than chunks, so an untuned floor let too many through.
-        let claim_floor = if claim_mean.is_some()
-            && cut_log::snapshot(&self.db, &claim_tag).await.is_none()
-        {
-            self.config.recall_min_cosine + CLAIM_COLD_LIFT
-        } else {
-            self.operational_floor(&claim_tag, claim_mean.is_some())
-                .await
-        };
+        let claim_floor =
+            if claim_mean.is_some() && cut_log::snapshot(&self.db, &claim_tag).await.is_none() {
+                self.config.recall_min_cosine + CLAIM_COLD_LIFT
+            } else {
+                self.operational_floor(&claim_tag, claim_mean.is_some())
+                    .await
+            };
         let claim_seeds = self
             .seed_from_claims(
                 &qvec,
@@ -841,21 +1011,30 @@ impl Engine {
                 claim_floor,
             )
             .await?;
+        lap("claims", &mut stages);
 
         let (fts_hits, fts_rescues) = match query {
-            Some(q) if !q.trim().is_empty() => (
-                self.db.search_propositions_fts(q, 20).await.unwrap_or_default(),
-                self.db
+            Some(q) if !q.trim().is_empty() => {
+                let hits = self
+                    .db
+                    .search_propositions_fts(q, 20)
+                    .await
+                    .unwrap_or_default();
+                lap("fts", &mut stages);
+                let rescues = self
+                    .db
                     .rare_term_propositions(q, FTS_RARE_TERM_MAX_DF, MAX_FTS_ONLY_SEEDS)
                     .await
-                    .unwrap_or_default(),
-            ),
+                    .unwrap_or_default();
+                lap("rare", &mut stages);
+                (hits, rescues)
+            }
             _ => (Vec::new(), Vec::new()),
         };
 
         let chunk_found = !chunk_seeds.activations.is_empty();
         let claim_found = !claim_seeds.activations.is_empty();
-        let seeds = fuse_seed_channels(
+        let mut seeds = fuse_seed_channels(
             chunk_seeds,
             claim_seeds,
             &fts_hits,
@@ -870,8 +1049,20 @@ impl Engine {
         if persist_cut {
             let hard = self.config.recall_min_cosine;
             let logs = [
-                (&tag, mean_ref.is_some(), chunk_found, floor, seeds.chunk_cut),
-                (&claim_tag, claim_mean.is_some(), claim_found, claim_floor, seeds.claim_cut),
+                (
+                    &cut_tag,
+                    mean_ref.is_some(),
+                    chunk_found,
+                    floor,
+                    seeds.chunk_cut,
+                ),
+                (
+                    &claim_tag,
+                    claim_mean.is_some(),
+                    claim_found,
+                    claim_floor,
+                    seeds.claim_cut,
+                ),
             ];
             for (space, centered, found, space_floor, cut) in logs {
                 if !centered {
@@ -896,12 +1087,39 @@ impl Engine {
             return Ok(Vec::new());
         }
 
+        // A claim that only the chunk channel reached carries its chunk's
+        // score, whatever the claim itself says: a long chunk about State Bar
+        // regulation lends 0.28 to every rule proposal in it when the query is
+        // about AI regulation. Where the claim has its own vector, its own
+        // score (on the chunk scale, like the claim channel's) caps the lent
+        // one. The chunk's raw cosine still drives spreading.
+        if let Some(mu) = claim_mean.as_deref() {
+            let lent = lent_nodes(&seeds);
+            if !lent.is_empty() {
+                let qc = sub(&qvec, mu);
+                let own: HashMap<String, f64> = self
+                    .db
+                    .claim_vectors_for(&lent, &tag)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(_, v)| v.len() == mu.len())
+                    .map(|(node, v)| (node, cosine(&qc, &sub(&v, mu))))
+                    .collect();
+                cap_lent_relevance(&mut seeds, &own);
+            }
+            lap("lent", &mut stages);
+        }
+
         let relevance = seeds.relevance;
         let rrf_scores = seeds.rrf;
+        let channels = seeds.channels;
         let seeded: std::collections::HashSet<String> = seeds.activations.keys().cloned().collect();
 
         // Pass 2: bounded spreading activation over proposition edges.
         let activations = self.spread_activation(seeds.activations).await?;
+        let activations_len = activations.len();
+        lap("spread", &mut stages);
 
         let ids: Vec<String> = activations.keys().cloned().collect();
         let props: HashMap<String, crate::store::propositions::Proposition> = self
@@ -911,8 +1129,13 @@ impl Engine {
             .into_iter()
             .map(|p| (p.node_id.clone(), p))
             .collect();
-        let mut candidates: Vec<(crate::store::propositions::Proposition, f64, Option<f64>, f64)> =
-            Vec::new();
+        lap("props", &mut stages);
+        let mut candidates: Vec<(
+            crate::store::propositions::Proposition,
+            f64,
+            Option<f64>,
+            f64,
+        )> = Vec::new();
         for (node_id, activation) in activations {
             let Some(prop) = props.get(&node_id) else {
                 continue;
@@ -922,9 +1145,15 @@ impl Engine {
             }
             let conf_factor = 0.75 + 0.25 * prop.confidence.clamp(0.0, 1.0);
             let boost = core::metaboost(&prop.urgency, &prop.importance, &self.config);
-            let priority = core::priority(activation, boost, self.config.metaboost_cap) * conf_factor;
+            let priority =
+                core::priority(activation, boost, self.config.metaboost_cap) * conf_factor;
             let rrf = rrf_scores.get(&node_id).copied().unwrap_or(0.0);
-            candidates.push((prop.clone(), priority, relevance.get(&node_id).copied(), rrf));
+            candidates.push((
+                prop.clone(),
+                priority,
+                relevance.get(&node_id).copied(),
+                rrf,
+            ));
         }
         // Primary: relevance + RRF fusion modulated mildly by claim confidence
         // (for directly-seeded centered items). Uncentered / spread-only items
@@ -936,15 +1165,36 @@ impl Engine {
             key_b
                 .partial_cmp(&key_a)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| prio_b.partial_cmp(prio_a).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| rrf_b.partial_cmp(rrf_a).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| {
+                    prio_b
+                        .partial_cmp(prio_a)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    rrf_b
+                        .partial_cmp(rrf_a)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| pa.node_id.cmp(&pb.node_id))
         });
+
+        // The best relevance among items built so far: a candidate further
+        // than `ITEM_WINDOW` below it can never be shown, however the rest
+        // turn out (the best only rises), so it is skipped unbuilt.
+        let mut best_built: Option<f64> = None;
 
         let mut items: Vec<RankedItem> = Vec::new();
         let mut analogies = 0usize;
         for (prop, priority, rel, _rrf) in candidates {
             let node_id = prop.node_id.clone();
+            if let Some(shown) = inject_window {
+                if shown.contains(&node_id) {
+                    continue;
+                }
+                if matches!((rel, best_built), (Some(r), Some(b)) if r < b - ITEM_WINDOW) {
+                    continue;
+                }
+            }
             // Past the cut, only analogies are still wanted (the block sets
             // room aside for up to `ANALOGY_SLOTS` of them, wherever they
             // rank), and only spread-reached items can be one.
@@ -953,6 +1203,32 @@ impl Engine {
                 if analogies >= ANALOGY_SLOTS {
                     break;
                 }
+                continue;
+            }
+            // Reached only by spreading: through an analogy edge from a
+            // direct hit, carrying that edge's rationale. Checked first, so a
+            // spread-reached node past the cut costs one query, not five.
+            let analogy = if seeded.contains(&node_id) {
+                None
+            } else {
+                let mut why = None;
+                for e in self.db.list_proposition_edges_to(&node_id).await? {
+                    if e.edge_type == "RHYMES_WITH" && seeded.contains(&e.from_node) {
+                        why = Some(
+                            self.analogy_rationale(&e.from_node, &node_id)
+                                .await
+                                .unwrap_or_default(),
+                        );
+                        break;
+                    }
+                }
+                why
+            };
+            if past_cut && analogy.is_none() {
+                continue;
+            }
+            // Outside the window, an unscored item is kept only as an analogy.
+            if inject_window.is_some() && rel.is_none() && analogy.is_none() {
                 continue;
             }
             // A superseded claim was true but no longer is (4.4): it stays
@@ -975,25 +1251,11 @@ impl Engine {
                 supporting_chunk_ids.push(chunk_id);
             }
             let disputed_by = self.dispute_partner(&node_id).await?;
-            // Reached only by spreading: through an analogy edge from a
-            // direct hit, carrying that edge's rationale.
-            let analogy = if seeded.contains(&node_id) {
-                None
-            } else {
-                let mut why = None;
-                for e in self.db.list_proposition_edges_to(&node_id).await? {
-                    if e.edge_type == "RHYMES_WITH" && seeded.contains(&e.from_node) {
-                        why = Some(self.analogy_rationale(&e.from_node, &node_id).await.unwrap_or_default());
-                        break;
-                    }
-                }
-                why
-            };
-            if past_cut && analogy.is_none() {
-                continue;
-            }
             if analogy.is_some() {
                 analogies += 1;
+            }
+            if let Some(r) = rel {
+                best_built = Some(best_built.map_or(r, |b| b.max(r)));
             }
             let claim = prop.display_claim();
             items.push(RankedItem {
@@ -1010,6 +1272,40 @@ impl Engine {
                 disputed_by,
                 analogy,
             });
+        }
+        lap("items", &mut stages);
+        if trace {
+            let timings: Vec<String> = stages.iter().map(|(n, d)| format!("{n}={d}")).collect();
+            tracing::info!(
+                "memorabilia recall trace: {} ms [{}] seeded={} reached={} chunk_floor={floor:.3} claim_floor={claim_floor:.3} centered={}",
+                ms(t_start),
+                timings.join(" "),
+                seeded.len(),
+                activations_len,
+                mean_ref.is_some()
+            );
+            for (rank, item) in items.iter().take(12).enumerate() {
+                let (chunk, claim, rescued) =
+                    channels.get(&item.item_id).copied().unwrap_or_default();
+                let f = |v: Option<f64>| v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "-".into());
+                let preview: String = item.claim.chars().take(90).collect();
+                tracing::info!(
+                    "memorabilia recall trace: #{} rel={} chunk={} claim={} rescued={} {} [{}] {preview}",
+                    rank + 1,
+                    f(item.relevance),
+                    f(chunk),
+                    f(claim),
+                    rescued,
+                    if item.analogy.is_some() {
+                        "analogy"
+                    } else if seeded.contains(&item.item_id) {
+                        "seed"
+                    } else {
+                        "spread"
+                    },
+                    item.item_id
+                );
+            }
         }
         Ok(items)
     }
@@ -1031,7 +1327,9 @@ impl Engine {
         }
         let max_floor = hard + Self::MAX_EWMA_FLOOR_LIFT;
         match cut_log::snapshot(&self.db, tag).await {
-            Some(ewma) => hard.max(ewma - self.config.recall_ewma_slack).min(max_floor),
+            Some(ewma) => hard
+                .max(ewma - self.config.recall_ewma_slack)
+                .min(max_floor),
             None => hard,
         }
     }
@@ -1112,7 +1410,10 @@ impl Engine {
                     })
                     .collect()
             }
-            _ => hits.into_iter().map(|(id, raw)| (id, raw as f64, None)).collect(),
+            _ => hits
+                .into_iter()
+                .map(|(id, raw)| (id, raw as f64, None))
+                .collect(),
         };
 
         // Apply the floor + per-query gap cut only where centered scores exist.
@@ -1121,7 +1422,8 @@ impl Engine {
             .iter()
             .filter_map(|(_, _, cc)| *cc)
             .fold(f64::INFINITY, f64::min);
-        let could_widen = scored.len() >= fetch_k && (!centered_present || weakest_centered >= floor);
+        let could_widen =
+            scored.len() >= fetch_k && (!centered_present || weakest_centered >= floor);
         let (mut kept, effective_cut) = if centered_present {
             adaptive_cut(scored, floor, self.config.recall_gap_min)
         } else {
@@ -1143,7 +1445,10 @@ impl Engine {
         let mut cc_by_node: HashMap<String, Vec<f64>> = HashMap::new();
         for (chunk_id, raw, cc) in &kept {
             for prop in self.db.list_propositions_for_chunk(chunk_id).await? {
-                raw_by_node.entry(prop.node_id.clone()).or_default().push(*raw);
+                raw_by_node
+                    .entry(prop.node_id.clone())
+                    .or_default()
+                    .push(*raw);
                 if let Some(cc) = cc {
                     cc_by_node.entry(prop.node_id).or_default().push(*cc);
                 }
@@ -1158,7 +1463,12 @@ impl Engine {
             .into_iter()
             .map(|(node, ccs)| (node, ccs.into_iter().fold(f64::NEG_INFINITY, f64::max)))
             .collect();
-        Ok(SeedResult { activations, relevance, effective_cut, could_widen })
+        Ok(SeedResult {
+            activations,
+            relevance,
+            effective_cut,
+            could_widen,
+        })
     }
 
     /// Pass-1 claim-level seed channel over `claim_vectors`: matches the query
@@ -1237,6 +1547,67 @@ impl Engine {
     /// The claim pool's mean in `tag`'s space, cached in `app_settings` and
     /// refreshed on the same rules as [`Self::corpus_mean`]. `None` under two
     /// claims.
+    /// The neutral reference mean in `tag`'s space (`recall::neutral`),
+    /// cached per space and reference version. Computed on first use (one
+    /// embedding per reference statement); [`Engine::warm_neutral_mean`] does
+    /// that at start-up so recall rarely pays for it. `None` when the live
+    /// embedder is not in `tag`'s space or an embedding fails.
+    pub(crate) async fn neutral_mean(&self, tag: &str) -> Option<Vec<f32>> {
+        let key = format!(
+            "neutral_mean::v{}::{tag}",
+            neutral::NEUTRAL_REFERENCE_VERSION
+        );
+        if let Ok(Some(s)) = self.db.get_setting(&key).await {
+            if let Ok(v) = serde_json::from_str::<Vec<f32>>(&s) {
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        if self.embedder.model_tag() != tag {
+            return None;
+        }
+        let mut sum: Vec<f64> = Vec::new();
+        let mut n = 0usize;
+        for line in neutral::neutral_sentences() {
+            let (v, t) = self.embedder.embed(line).await.ok()?;
+            if t != tag {
+                return None;
+            }
+            if sum.is_empty() {
+                sum = vec![0.0; v.len()];
+            }
+            if v.len() != sum.len() {
+                return None;
+            }
+            for (s, x) in sum.iter_mut().zip(&v) {
+                *s += f64::from(*x);
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return None;
+        }
+        let mean: Vec<f32> = sum.iter().map(|s| (s / n as f64) as f32).collect();
+        if let Ok(s) = serde_json::to_string(&mean) {
+            let _ = self.db.set_setting(&key, &s).await;
+        }
+        Some(mean)
+    }
+
+    /// Compute the neutral reference mean for the live space ahead of the
+    /// first recall, when `recall_centering` is `"neutral"`.
+    pub async fn warm_neutral_mean(&self) {
+        if self.config.recall_centering == "neutral" {
+            let live = self.embedder.model_tag().to_string();
+            if live != crate::config::HASH_EMBED_MODEL && self.neutral_mean(&live).await.is_none() {
+                tracing::warn!(
+                    "memorabilia: could not compute the neutral reference mean for {live}"
+                );
+            }
+        }
+    }
+
     pub(crate) async fn claim_mean(&self, tag: &str) -> Result<Option<Vec<f32>>> {
         let count = self.db.count_active_claim_vectors(tag).await?;
         if count < Self::MIN_CORPUS_MEAN_CHUNKS {
@@ -1354,10 +1725,7 @@ impl Engine {
     /// edge weight (≤ 0.8) and the per-hop decay γ; paths below
     /// `activation_prune_threshold` are pruned. Keeps each node's best
     /// activation.
-    async fn spread_activation(
-        &self,
-        seeds: HashMap<String, f64>,
-    ) -> Result<HashMap<String, f64>> {
+    async fn spread_activation(&self, seeds: HashMap<String, f64>) -> Result<HashMap<String, f64>> {
         let gamma = self.config.activation_hop_decay;
         let prune = self.config.activation_prune_threshold;
         let mut best: HashMap<String, f64> = HashMap::new();
@@ -1399,7 +1767,11 @@ impl Engine {
     /// grounded exactly once per query event (the `UNIQUE(chunk_id,
     /// query_event_id)` makes it idempotent); a disputed chunk is grounded
     /// but never reinforced.
-    async fn write_grounding(&self, grounded_chunk_ids: &[String], query_event_id: &str) -> Result<()> {
+    async fn write_grounding(
+        &self,
+        grounded_chunk_ids: &[String],
+        query_event_id: &str,
+    ) -> Result<()> {
         if grounded_chunk_ids.is_empty() {
             return Ok(());
         }
@@ -1435,21 +1807,36 @@ impl Engine {
 /// block and the deduplicated chunk ids that backed the rendered items (the
 /// grounding set). Whole items are kept while they fit; the accounting rounds
 /// up so the cap is never exceeded (plan §10.1, pinned by a test).
-fn render_index_block(items: &[RankedItem], token_cap: usize) -> (String, Vec<String>, Vec<String>) {
+fn render_index_block(
+    items: &[RankedItem],
+    token_cap: usize,
+) -> (String, Vec<String>, Vec<String>) {
     // Up to two analogies get their own section; room for it is set aside
     // before the direct items fill the cap, so they are not the first thing
     // cut.
-    let analogies: Vec<&RankedItem> = items.iter().filter(|i| i.analogy.is_some()).take(ANALOGY_SLOTS).collect();
+    let analogies: Vec<&RankedItem> = items
+        .iter()
+        .filter(|i| i.analogy.is_some())
+        .take(ANALOGY_SLOTS)
+        .collect();
     let analogy_lines: Vec<String> = analogies
         .iter()
         .map(|i| {
-            let why = i.analogy.as_deref().filter(|w| !w.is_empty()).map(|w| format!(" — why: {w}")).unwrap_or_default();
+            let why = i
+                .analogy
+                .as_deref()
+                .filter(|w| !w.is_empty())
+                .map(|w| format!(" — why: {w}"))
+                .unwrap_or_default();
             format!(
                 "- [{}] {}{} — {}\n",
                 i.item_id,
                 i.claim,
                 why,
-                i.citations.first().map(String::as_str).unwrap_or("(uncited)"),
+                i.citations
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("(uncited)"),
             )
         })
         .collect();
@@ -1457,7 +1844,11 @@ fn render_index_block(items: &[RankedItem], token_cap: usize) -> (String, Vec<St
     let reserved = if analogy_lines.is_empty() {
         0
     } else {
-        approx_tokens(analogy_header) + analogy_lines.iter().map(|l| approx_tokens(l)).sum::<usize>()
+        approx_tokens(analogy_header)
+            + analogy_lines
+                .iter()
+                .map(|l| approx_tokens(l))
+                .sum::<usize>()
     };
     let direct: Vec<&RankedItem> = items.iter().filter(|i| i.analogy.is_none()).collect();
     if direct.is_empty() && analogies.is_empty() {
@@ -1492,7 +1883,10 @@ fn render_index_block(items: &[RankedItem], token_cap: usize) -> (String, Vec<St
             item.claim,
             disputed,
             item.confidence,
-            item.citations.first().map(String::as_str).unwrap_or("(uncited)"),
+            item.citations
+                .first()
+                .map(String::as_str)
+                .unwrap_or("(uncited)"),
         );
         // Keep whole items while they fit; stop before exceeding the cap.
         if approx_tokens(&out) + approx_tokens(&line) > direct_cap {
@@ -1550,12 +1944,7 @@ const SHORT_FOLLOWUP_MAX_WORDS: usize = 8;
 /// Whether `previous` should be blended into the recall query vector.
 /// Short follow-ups ("what about the second one?") always blend; longer queries
 /// only blend when they remain topically close to the previous message.
-fn should_blend_previous(
-    query: &str,
-    qvec: &[f32],
-    pvec: &[f32],
-    mean: Option<&[f32]>,
-) -> bool {
+fn should_blend_previous(query: &str, qvec: &[f32], pvec: &[f32], mean: Option<&[f32]>) -> bool {
     if query.split_whitespace().count() <= SHORT_FOLLOWUP_MAX_WORDS {
         return true;
     }
@@ -1570,7 +1959,11 @@ fn should_blend_previous(
 /// The follow-up query vector: the current message, leaning a quarter on
 /// the previous one, renormalised.
 fn blend_query(current: &[f32], previous: &[f32]) -> Vec<f32> {
-    let mut v: Vec<f32> = current.iter().zip(previous).map(|(c, p)| 0.75 * c + 0.25 * p).collect();
+    let mut v: Vec<f32> = current
+        .iter()
+        .zip(previous)
+        .map(|(c, p)| 0.75 * c + 0.25 * p)
+        .collect();
     let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 0.0 {
         v.iter_mut().for_each(|x| *x /= n);
@@ -1581,6 +1974,84 @@ fn blend_query(current: &[f32], previous: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fused(
+        channels: &[(&str, Option<f64>, Option<f64>, bool)],
+        relevance: &[(&str, f64)],
+    ) -> FusedSeeds {
+        FusedSeeds {
+            activations: relevance
+                .iter()
+                .map(|(n, _)| (n.to_string(), 0.5))
+                .collect(),
+            relevance: relevance.iter().map(|(n, r)| (n.to_string(), *r)).collect(),
+            rrf: HashMap::new(),
+            chunk_cut: None,
+            claim_cut: None,
+            channels: channels
+                .iter()
+                .map(|(n, a, b, c)| (n.to_string(), (*a, *b, *c)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_chunk_lent_score_is_capped_by_the_claims_own_score() {
+        // "rule" came in only through its chunk (0.28); its own claim scores
+        // 0.20 on the claim scale, i.e. 0.12 on the chunk scale.
+        let mut s = fused(
+            &[
+                ("rule", Some(0.28), None, false),
+                ("direct", Some(0.30), Some(0.45), false),
+            ],
+            &[("rule", 0.28), ("direct", 0.37)],
+        );
+        let own: HashMap<String, f64> =
+            [("rule".to_string(), 0.20), ("direct".to_string(), 0.10)].into();
+        cap_lent_relevance(&mut s, &own);
+        assert!((s.relevance["rule"] - (0.20 - CLAIM_RELEVANCE_OFFSET)).abs() < 1e-9);
+        assert_eq!(
+            s.relevance["direct"], 0.37,
+            "a claim-channel hit is not lent, so not capped"
+        );
+    }
+
+    #[test]
+    fn a_lent_claim_that_matches_better_than_its_chunk_keeps_the_chunk_score() {
+        let mut s = fused(&[("fact", Some(0.30), None, false)], &[("fact", 0.30)]);
+        cap_lent_relevance(&mut s, &[("fact".to_string(), 0.60)].into());
+        assert_eq!(s.relevance["fact"], 0.30, "the cap only lowers");
+    }
+
+    #[test]
+    fn a_lent_claim_without_a_vector_or_a_rescue_is_left_alone() {
+        let mut s = fused(
+            &[
+                ("novec", Some(0.30), None, false),
+                ("rescued", Some(0.30), None, true),
+            ],
+            &[("novec", 0.30), ("rescued", 0.30)],
+        );
+        cap_lent_relevance(&mut s, &[("rescued".to_string(), 0.0)].into());
+        assert_eq!(s.relevance["novec"], 0.30);
+        assert_eq!(
+            s.relevance["rescued"], 0.30,
+            "a rare-term rescue is not chunk-lent"
+        );
+    }
+
+    #[test]
+    fn each_centring_method_keeps_its_own_floor_history() {
+        let tag = "litert:m";
+        assert_eq!(
+            floor_space(tag, "user"),
+            tag,
+            "the original method keeps its keys"
+        );
+        assert_eq!(floor_space(tag, "neutral"), "litert:m::neutral");
+        assert_eq!(floor_space(tag, "none"), "litert:m::raw");
+        assert_ne!(claim_space(&floor_space(tag, "neutral")), claim_space(tag));
+    }
 
     fn hit(id: &str, cc: Option<f64>) -> (String, f64, Option<f64>) {
         // raw cosine is irrelevant to the cut (only the centered score gates);
@@ -1599,7 +2070,10 @@ mod tests {
         let (kept, cut) = adaptive_cut(scored, 0.0, 9.9);
         let ids: Vec<&str> = kept.iter().map(|(id, _, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["a", "c"], "sub-floor dropped, fail-open kept");
-        assert!((cut.unwrap() - 0.30).abs() < 1e-12, "effective cut is the lowest kept centered score");
+        assert!(
+            (cut.unwrap() - 0.30).abs() < 1e-12,
+            "effective cut is the lowest kept centered score"
+        );
     }
 
     #[test]
@@ -1613,7 +2087,11 @@ mod tests {
         ];
         let (kept, cut) = adaptive_cut(scored, 0.0, 0.08);
         let ids: Vec<&str> = kept.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert_eq!(ids, vec!["x1", "x2"], "the weak tail past the largest gap is dropped");
+        assert_eq!(
+            ids,
+            vec!["x1", "x2"],
+            "the weak tail past the largest gap is dropped"
+        );
         assert!((cut.unwrap() - 0.28).abs() < 1e-12);
     }
 
@@ -1627,7 +2105,11 @@ mod tests {
             hit("c", Some(0.25)),
         ];
         let (kept, _) = adaptive_cut(scored, 0.0, 0.08);
-        assert_eq!(kept.len(), 3, "no significant gap, so keep the whole cluster");
+        assert_eq!(
+            kept.len(),
+            3,
+            "no significant gap, so keep the whole cluster"
+        );
     }
 
     #[test]
@@ -1641,8 +2123,7 @@ mod tests {
     #[test]
     fn composite_relevance_key_sorts_scored_above_unscored() {
         assert!(
-            composite_relevance_key(Some(-0.9), 0.0, 0.5)
-                > composite_relevance_key(None, 1.0, 1.0),
+            composite_relevance_key(Some(-0.9), 0.0, 0.5) > composite_relevance_key(None, 1.0, 1.0),
             "any real score beats a spread-only item"
         );
     }
@@ -1653,7 +2134,12 @@ mod tests {
         let p_other = [0.0f32, 1.0, 0.0];
         let p_same = [0.9f32, 0.43, 0.0];
         // Short follow-up always blends even if orthogonal.
-        assert!(should_blend_previous("what about the second one?", &q, &p_other, None));
+        assert!(should_blend_previous(
+            "what about the second one?",
+            &q,
+            &p_other,
+            None
+        ));
         // Long query with topic switch does not blend.
         assert!(!should_blend_previous(
             "Now let us switch topics completely to baking sourdough bread at home",
@@ -1672,11 +2158,11 @@ mod tests {
 
     #[tokio::test]
     async fn corpus_mean_skips_single_chunk_and_refreshes_when_small_pool_grows() {
-        use std::sync::Arc;
         use crate::store::chunks::Chunk;
         use crate::store::vectors::SqliteVectorIndex;
         use crate::store::Db;
         use crate::traits::MockChat;
+        use std::sync::Arc;
 
         let cfg = crate::config::Config::default();
         let db = Db::open_in_memory().await.unwrap();
@@ -1685,7 +2171,9 @@ mod tests {
         let engine = Engine::new(
             cfg,
             db,
-            Arc::new(MockChat { response: serde_json::json!({}) }),
+            Arc::new(MockChat {
+                response: serde_json::json!({}),
+            }),
             Arc::new(crate::embed::HashEmbedder::new(3)),
             vectors,
         );
@@ -1730,29 +2218,49 @@ mod tests {
         };
 
         engine.db.insert_chunk(&make_chunk("c1")).await.unwrap();
-        engine.vectors.upsert("c1", &[1.0, 0.0, 0.0], "m1").await.unwrap();
+        engine
+            .vectors
+            .upsert("c1", &[1.0, 0.0, 0.0], "m1")
+            .await
+            .unwrap();
         assert!(
             engine.corpus_mean("m1").await.unwrap().is_none(),
             "single-chunk pool must not return a degenerate self-cancelling mean"
         );
 
         engine.db.insert_chunk(&make_chunk("c2")).await.unwrap();
-        engine.vectors.upsert("c2", &[0.0, 1.0, 0.0], "m1").await.unwrap();
-        let m2 = engine.corpus_mean("m1").await.unwrap().expect("2-chunk pool computes mean");
+        engine
+            .vectors
+            .upsert("c2", &[0.0, 1.0, 0.0], "m1")
+            .await
+            .unwrap();
+        let m2 = engine
+            .corpus_mean("m1")
+            .await
+            .unwrap()
+            .expect("2-chunk pool computes mean");
         assert!((m2[0] - 0.5).abs() < 1e-5 && (m2[1] - 0.5).abs() < 1e-5);
 
         engine.db.insert_chunk(&make_chunk("c3")).await.unwrap();
-        engine.vectors.upsert("c3", &[0.0, 0.0, 1.0], "m1").await.unwrap();
-        let m3 = engine.corpus_mean("m1").await.unwrap().expect("small pool refreshes mean");
+        engine
+            .vectors
+            .upsert("c3", &[0.0, 0.0, 1.0], "m1")
+            .await
+            .unwrap();
+        let m3 = engine
+            .corpus_mean("m1")
+            .await
+            .unwrap()
+            .expect("small pool refreshes mean");
         assert!((m3[2] - (1.0 / 3.0)).abs() < 1e-4);
     }
 
     #[tokio::test]
     async fn operational_floor_caps_ewma_lift() {
-        use std::sync::Arc;
         use crate::store::vectors::SqliteVectorIndex;
         use crate::store::Db;
         use crate::traits::MockChat;
+        use std::sync::Arc;
 
         let cfg = crate::config::Config::default();
         let hard = cfg.recall_min_cosine;
@@ -1762,7 +2270,9 @@ mod tests {
         let engine = Engine::new(
             cfg,
             db,
-            Arc::new(MockChat { response: serde_json::json!({}) }),
+            Arc::new(MockChat {
+                response: serde_json::json!({}),
+            }),
             Arc::new(crate::embed::HashEmbedder::new(8)),
             vectors,
         );
@@ -1787,10 +2297,7 @@ mod tests {
         claim_seeds.activations.insert("p_multi".into(), 0.85);
         claim_seeds.relevance.insert("p_multi".into(), 0.55);
 
-        let fts_hits = vec![
-            ("p_fts_only".into(), 3.2),
-            ("p_multi".into(), 2.1),
-        ];
+        let fts_hits = vec![("p_fts_only".into(), 3.2), ("p_multi".into(), 2.1)];
 
         let fused = fuse_seed_channels(chunk_seeds, claim_seeds, &fts_hits, &[], 0.0, true);
         assert!(
@@ -1802,8 +2309,15 @@ mod tests {
             "multi-channel overlap receives higher RRF score"
         );
         assert!(
-            composite_relevance_key(fused.relevance.get("p_multi").copied(), fused.rrf["p_multi"], 0.9)
-                > composite_relevance_key(fused.relevance.get("p_chunk_only").copied(), fused.rrf["p_chunk_only"], 0.9)
+            composite_relevance_key(
+                fused.relevance.get("p_multi").copied(),
+                fused.rrf["p_multi"],
+                0.9
+            ) > composite_relevance_key(
+                fused.relevance.get("p_chunk_only").copied(),
+                fused.rrf["p_chunk_only"],
+                0.9
+            )
         );
         assert!(
             composite_relevance_key(Some(0.4), 0.5, 0.95)
@@ -1825,10 +2339,16 @@ mod tests {
             0.12,
             true,
         );
-        assert_eq!(fused.relevance["rare"], 0.12, "admitted exactly at the floor");
+        assert_eq!(
+            fused.relevance["rare"], 0.12,
+            "admitted exactly at the floor"
+        );
         assert!(
-            composite_relevance_key(Some(fused.relevance["semantic"]), fused.rrf["semantic"], 0.5)
-                > composite_relevance_key(Some(fused.relevance["rare"]), fused.rrf["rare"], 0.5)
+            composite_relevance_key(
+                Some(fused.relevance["semantic"]),
+                fused.rrf["semantic"],
+                0.5
+            ) > composite_relevance_key(Some(fused.relevance["rare"]), fused.rrf["rare"], 0.5)
         );
     }
 
@@ -1876,7 +2396,10 @@ mod tests {
         assert_eq!(ids(got), ["best", "close"]);
         // A weakly corroborated item needs to clear the bar by a margin.
         let got = select_shown(
-            vec![item("strong", Some(0.36), 0.9), item("weak", Some(0.33), 0.34)],
+            vec![
+                item("strong", Some(0.36), 0.9),
+                item("weak", Some(0.33), 0.34),
+            ],
             &none,
             0.24,
         );

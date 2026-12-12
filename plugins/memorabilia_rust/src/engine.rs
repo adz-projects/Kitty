@@ -114,7 +114,48 @@ impl Engine {
         // One-time cleanup of pre-document-harvest dialogue evidence; a no-op
         // (one settings read) once done.
         engine.purge_legacy_conversation_documents().await;
+        engine.log_vector_coverage().await;
+        if engine.config.recall_centering == "neutral" {
+            let warm = engine.clone();
+            tokio::spawn(async move { warm.warm_neutral_mean().await });
+        }
         Ok(engine)
+    }
+
+    /// Log how much of the store recall can reach: rows with a vector in the
+    /// live embedding space. A warning when much of it is elsewhere (a store
+    /// from before an embedding-model change), which the maintenance pass
+    /// re-embeds in batches.
+    pub async fn log_vector_coverage(&self) {
+        let cov = match self.db.vector_coverage().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!("memorabilia: could not read vector coverage ({e})");
+                return;
+            }
+        };
+        let live = self.embedder.model_tag().to_string();
+        let (chunks, claims) = cov.in_space(&live);
+        let others = |rows: &[(String, usize)]| {
+            rows.iter()
+                .filter(|(m, _)| *m != live)
+                .map(|(m, n)| format!("{m}={n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let summary = format!(
+            "live space {live}: chunks {chunks}/{} (elsewhere: [{}]), claims {claims}/{} (elsewhere: [{}])",
+            cov.active_chunks,
+            others(&cov.chunks_by_model),
+            cov.active_claims,
+            others(&cov.claims_by_model)
+        );
+        let short = |have: usize, all: usize| all > 0 && have * 10 < all * 9;
+        if short(chunks, cov.active_chunks) || short(claims, cov.active_claims) {
+            tracing::warn!("memorabilia: much of the store is not searchable yet; {summary}");
+        } else {
+            tracing::info!("memorabilia store: {summary}");
+        }
     }
 
     /// Install the optional LLM PII classifier on the Stage 0 gate (plan

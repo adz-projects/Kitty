@@ -287,3 +287,99 @@ async fn an_analogy_edge_brings_a_distant_claim_into_recall_with_its_reason() {
     assert!(block.contains("Related by analogy"), "{block}");
     assert!(block.contains("Brave New World") && block.contains("why: comfort that removes struggle"), "{block}");
 }
+
+/// The hash embedder under a tag that moves from an old model to a new one,
+/// as after an embedding-model change.
+struct SwitchingSpace {
+    inner: HashEmbedder,
+    upgraded: std::sync::atomic::AtomicBool,
+}
+
+impl SwitchingSpace {
+    fn tag(&self) -> &'static str {
+        if self.upgraded.load(std::sync::atomic::Ordering::SeqCst) {
+            SPACE
+        } else {
+            "test:old-model"
+        }
+    }
+}
+
+#[async_trait]
+impl Embedder for SwitchingSpace {
+    async fn embed(&self, text: &str) -> Result<(Vec<f32>, String), String> {
+        let (v, _) = self.inner.embed(text).await?;
+        Ok((v, self.tag().to_string()))
+    }
+    fn model_tag(&self) -> &str {
+        self.tag()
+    }
+}
+
+#[tokio::test]
+async fn an_embedding_model_change_moves_chunks_and_claims_to_the_new_space() {
+    let a = "Cognitive forcing functions reduce overreliance on AI advice";
+    let b = "Explanations alone do not reduce overreliance on AI advice";
+    let cfg = Config { embedding_model: SPACE.into(), ..Config::default() };
+    let db = Db::open_in_memory().await.unwrap();
+    db.init_vectors(cfg.embedding_dim).await.unwrap();
+    let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
+    let chat = Arc::new(Scripted {
+        by_source: [
+            ("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []})),
+            ("xaistudy".to_string(), json!({"propositions": [claim(b)], "relations": []})),
+        ]
+        .into_iter()
+        .collect(),
+    });
+    let embedder = Arc::new(SwitchingSpace {
+        inner: HashEmbedder::new(cfg.embedding_dim),
+        upgraded: false.into(),
+    });
+    let e = Engine::new(cfg, db, chat, embedder.clone(), vectors);
+    e.ingest(&doc("Cognitive forcing functions reduced overreliance on AI advice in three trials.", "hcistudy")).await;
+    e.ingest(&doc("Explanations alone did not reduce overreliance on AI advice.", "xaistudy")).await;
+    drain(&e).await;
+    // One claim predates claim vectors: it has none at all.
+    sqlx::query("DELETE FROM claim_vectors WHERE node_id = ?")
+        .bind(node(b))
+        .execute(e.db.pool())
+        .await
+        .unwrap();
+
+    embedder.upgraded.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = e.db.vector_coverage().await.unwrap();
+    assert_eq!(before.active_chunks, 2);
+    assert_eq!(before.active_claims, 2);
+    assert_eq!(before.in_space(SPACE), (0, 0), "{before:?}");
+
+    let moved = e.migrate_vectors_batch(50).await.unwrap();
+    assert_eq!(moved, 4, "two chunks and two claims");
+    let after = e.db.vector_coverage().await.unwrap();
+    assert_eq!(after.in_space(SPACE), (2, 2), "{after:?}");
+    assert_eq!(after.in_space("test:old-model"), (0, 0), "{after:?}");
+    assert_eq!(e.migrate_vectors_batch(50).await.unwrap(), 0, "nothing left to move");
+}
+
+#[tokio::test]
+async fn each_centring_method_recalls_the_matching_claim() {
+    let fact = "The Hartfield Bridge reopened to traffic in March 2026";
+    for method in ["user", "neutral", "none"] {
+        let mut cfg = Config::default();
+        cfg.recall_centering = method.into();
+        cfg.recall_min_cosine = -1.0;
+        cfg.recall_inject_min = -1.0;
+        cfg.recall_gap_min = 9.9;
+        let e = engine(cfg, vec![("citynews", json!({"propositions": [claim(fact)], "relations": []}))]).await;
+        e.ingest(&doc("The Hartfield Bridge reopened to traffic in March 2026 after its repairs.", "citynews")).await;
+        e.ingest(&doc("The council will vote on the new library budget in May.", "council")).await;
+        drain(&e).await;
+        let recalled = e.recall_turn_excluding("Is the Hartfield Bridge open again?", None, &Default::default()).await;
+        let text = recalled.map(|r| r.text).unwrap_or_default();
+        assert!(text.contains("reopened to traffic"), "{method}: {text}");
+        if method == "neutral" {
+            let key = format!("neutral_mean::v{}::{SPACE}", memorabilia::recall::neutral::NEUTRAL_REFERENCE_VERSION);
+            assert!(e.db.get_setting(&key).await.unwrap().is_some(), "the neutral mean is cached");
+        }
+    }
+}

@@ -203,6 +203,13 @@ pub struct Config {
     /// `recall_min_cosine`.
     #[serde(default = "default_recall_ewma_slack")]
     pub recall_ewma_slack: f64,
+    /// What recall's cosine is centred on before scoring: `"user"` (the
+    /// store's own chunk and claim means), `"neutral"` (the mean of a fixed
+    /// set of everyday statements, `recall::neutral`) or `"none"` (raw
+    /// cosine). The floors above are on that method's scale, and the
+    /// self-tuning history is kept per method.
+    #[serde(default = "default_recall_centering")]
+    pub recall_centering: String,
     /// Per-hop activation decay γ applied at each Pass 2 hop (plan §10.1);
     /// together with edge weights ≤ 0.8 it keeps accumulated activation in
     /// [0,1].
@@ -381,6 +388,7 @@ impl Default for Config {
             recall_gap_min: default_recall_gap_min(),
             recall_ewma_alpha: default_recall_ewma_alpha(),
             recall_ewma_slack: default_recall_ewma_slack(),
+            recall_centering: default_recall_centering(),
             activation_hop_decay: default_activation_hop_decay(),
             output_token_cap: default_output_token_cap(),
             injection_token_cap: default_injection_token_cap(),
@@ -575,6 +583,9 @@ fn default_recall_ewma_alpha() -> f64 {
     // Deliberately slow: the running cut estimate is a property of the
     // embedding space, not of any one query.
     0.1
+}
+fn default_recall_centering() -> String {
+    "user".into()
 }
 fn default_recall_ewma_slack() -> f64 {
     // A turn may reach this far under the running EWMA cut before being

@@ -1,0 +1,102 @@
+# Neutral reference set for recall scoring: short, plain statements spread
+# evenly across everyday life and the major fields, so their mean embedding
+# approximates "ordinary English" rather than any one user's interests. One
+# statement per line; lines starting with # are ignored. Editing this file
+# changes every centred score: bump NEUTRAL_REFERENCE_VERSION in
+# src/recall/neutral.rs so cached means are recomputed.
+The bus to the city centre runs every fifteen minutes on weekdays.
+Fresh basil keeps longer in a glass of water than in the fridge.
+The library extended its opening hours during the exam period.
+Most houseplants need less water in winter than in summer.
+The football match was postponed because the pitch was flooded.
+A good night's sleep improves concentration the following day.
+The museum's new wing houses a collection of medieval tapestries.
+Interest rates were left unchanged at the central bank's latest meeting.
+The village holds a farmers' market on the first Saturday of every month.
+Regular stretching can reduce stiffness in the lower back.
+The novel follows three generations of a family running a small hotel.
+Heavy snow closed the mountain pass for most of the weekend.
+Children learn new words fastest when adults talk with them often.
+The orchestra performed a symphony that had not been played in a century.
+Bananas ripen faster when stored next to apples.
+The city council approved a plan to plant trees along the main avenue.
+A balanced diet includes vegetables, whole grains and some protein.
+The ferry crossing takes about two hours in calm weather.
+Volcanic soil is often very fertile for growing crops.
+The painter worked mostly in watercolour during her later years.
+Many people find it easier to exercise in the morning.
+The bridge was built in the nineteenth century from local stone.
+Small businesses often struggle with late payments from larger clients.
+The recipe calls for two eggs, flour, milk and a pinch of salt.
+Bees play an essential role in pollinating fruit trees.
+The marathon route passes through five different neighbourhoods.
+Inflation affects the price of groceries, rent and fuel.
+The school play was a musical about a travelling circus.
+Rivers carry sediment that builds up deltas over thousands of years.
+The hospital opened a new ward for children last spring.
+Learning a musical instrument takes years of steady practice.
+The hotel offers breakfast from seven until ten.
+Wind turbines generate more electricity on the coast than inland.
+The historian argues that trade routes shaped the growth of early cities.
+Dogs need daily walks to stay healthy and calm.
+The airline cancelled several flights because of a strike.
+Compound interest makes savings grow faster over long periods.
+The poet's first collection was published when she was nineteen.
+Earthquakes are more common along the edges of tectonic plates.
+The neighbours organised a street party for the summer solstice.
+Vaccines train the immune system to recognise specific infections.
+The restaurant is known for its seafood and its view of the harbour.
+A strong password combines length with unusual words.
+The film won an award for its photography of the desert.
+Cold water takes longer to boil at high altitude, at a lower temperature.
+The company announced plans to open a factory in the north of the country.
+Reading aloud to young children helps them learn to read.
+The cathedral's bells ring every hour from eight in the morning.
+Tomatoes grow best with plenty of sunlight and regular watering.
+The tennis final lasted almost five hours.
+The election results were announced shortly after midnight.
+Coffee contains caffeine, which can disturb sleep if drunk late.
+The castle on the hill was a prison for part of its history.
+Mobile phones have replaced paper maps for many travellers.
+The court ruled that the contract was not valid.
+Whales communicate with sounds that can travel for many kilometres.
+The bakery sells out of bread by early afternoon on Saturdays.
+Mathematics competitions are held for students of every age.
+The garden was designed to attract butterflies and birds.
+Rising sea levels threaten low-lying coastal towns.
+The choir rehearses every Thursday evening in the church hall.
+Antibiotics do not work against viral infections such as colds.
+The train journey across the country takes three days.
+The author wrote most of the book in a cabin by a lake.
+Recycling paper saves water and energy compared with making it new.
+The football club signed a young player from a rival team.
+A healthy adult heart beats between sixty and one hundred times a minute.
+The festival features music, food stalls and a parade.
+Glaciers have been shrinking in most mountain ranges.
+The theatre company toured small towns with a comedy about a wedding.
+Online shopping has changed how high streets look.
+The scientist spent years studying the migration of birds.
+Spices were once among the most valuable goods traded across oceans.
+The park closes at sunset during the winter months.
+Learning a second language can open doors to new careers.
+The storm brought down power lines across the region.
+The chef recommends resting meat for a few minutes after cooking.
+The ancient city was rediscovered by archaeologists in the twentieth century.
+Cycling to work is common in flat cities with good bike lanes.
+The government announced new rules for renting out apartments.
+A software update fixed a bug that drained the phone's battery.
+The swimming pool is heated to a comfortable temperature all year.
+Farmers rotate crops to keep the soil healthy.
+The detective novel ends with a surprising twist.
+Insurance premiums rose after a series of floods in the area.
+The photographer captured the city at dawn from a rooftop.
+Wolves were reintroduced to the national park several years ago.
+The university offers evening classes for working adults.
+Sunscreen protects the skin from ultraviolet radiation.
+The local newspaper celebrated its hundredth anniversary.
+Computers store information as long sequences of ones and zeros.
+The marketplace sells spices, textiles and handmade pottery.
+Long working hours are linked to higher levels of stress.
+The comedian's show sold out within minutes.
+The moon's gravity is the main cause of ocean tides.
+The family spent the holiday hiking along the coastal path.

@@ -311,7 +311,7 @@ impl Db {
         let rows: Result<Vec<(String, f64)>> = sqlx::query_as(
             "SELECT p.node_id, -bm25(propositions_fts) AS score
              FROM propositions_fts
-             JOIN propositions AS p ON p.rowid = propositions_fts.rowid
+             CROSS JOIN propositions AS p ON p.rowid = propositions_fts.rowid
              WHERE propositions_fts MATCH ? AND p.status = 'active'
              ORDER BY bm25(propositions_fts) ASC, p.node_id ASC
              LIMIT ?",
@@ -329,6 +329,11 @@ impl Db {
             }
         }
     }
+
+    // The FTS queries here say CROSS JOIN, which SQLite reads as "keep this
+    // join order": left alone, the engine's SQLite planned the count through
+    // `idx_props_status` and evaluated MATCH once per active claim (~450 ms
+    // per term on a 9,000-claim store, against ~2 ms from the FTS side).
 
     /// Active claims holding a *rare* identifier-like term from `query` (a
     /// name, model number or code symbol, see [`identifier_terms`]): a term
@@ -349,7 +354,7 @@ impl Db {
             let quoted = format!("\"{term}\"");
             let df: std::result::Result<i64, sqlx::Error> = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM propositions_fts \
-                 JOIN propositions AS p ON p.rowid = propositions_fts.rowid \
+                 CROSS JOIN propositions AS p ON p.rowid = propositions_fts.rowid \
                  WHERE propositions_fts MATCH ? AND p.status = 'active'",
             )
             .bind(&quoted)
@@ -367,7 +372,7 @@ impl Db {
         let expr = rare.join(" OR ");
         let rows: std::result::Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
             "SELECT p.node_id FROM propositions_fts \
-             JOIN propositions AS p ON p.rowid = propositions_fts.rowid \
+             CROSS JOIN propositions AS p ON p.rowid = propositions_fts.rowid \
              WHERE propositions_fts MATCH ? AND p.status = 'active' \
              ORDER BY bm25(propositions_fts) ASC, p.node_id ASC LIMIT ?",
         )
