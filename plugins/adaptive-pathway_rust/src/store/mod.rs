@@ -195,6 +195,15 @@ impl Db {
         migrator.run(pool).await.map_err(|e| {
             PathwayError::Migrate(e.to_string())
         })?;
+        // Query planner statistics, gathered where missing or stale (bounded
+        // by `analysis_limit`). Without them SQLite guesses every index is
+        // selective; memorabilia's recall ran up to 10x slower that way.
+        if let Ok(mut conn) = pool.acquire().await {
+            let _ = sqlx::query("PRAGMA analysis_limit=1000").execute(&mut *conn).await;
+            if let Err(e) = sqlx::query("PRAGMA optimize=0x10002").execute(&mut *conn).await {
+                tracing::debug!("pathway: PRAGMA optimize at open failed ({e})");
+            }
+        }
         Ok(())
     }
 

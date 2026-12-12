@@ -122,6 +122,7 @@ impl Database {
         bootstrap_legacy_python_schema(&pool).await?;
         reconcile_line_ending_checksums(&pool).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        optimize(&pool, true).await;
 
         // First pass now, then daily. Without this nothing in the daemon ever
         // deleted a row: `llm_timings` and `execution_history` are
@@ -335,6 +336,20 @@ async fn bootstrap_legacy_python_schema(pool: &SqlitePool) -> Result<(), Storage
 /// can only ever remove diagnostics or already-summarized history, and every
 /// failure is logged and stepped over rather than aborting the sweep, since
 /// a partial sweep is still better than none.
+/// Refresh the query planner's statistics: at open, gather them where missing
+/// (`0x10002`); daily, only where the data changed enough to matter. Bounded
+/// by `analysis_limit`, so a large database costs milliseconds, not seconds.
+/// Without statistics SQLite guesses every index is selective; a memory
+/// store's recall ran up to 10x slower that way (Kitty 1.5.2).
+async fn optimize(pool: &SqlitePool, at_open: bool) {
+    let Ok(mut conn) = pool.acquire().await else { return };
+    let _ = sqlx::query("PRAGMA analysis_limit=1000").execute(&mut *conn).await;
+    let sql = if at_open { "PRAGMA optimize=0x10002" } else { "PRAGMA optimize" };
+    if let Err(e) = sqlx::query(sql).execute(&mut *conn).await {
+        tracing::debug!("storage: {sql} failed ({e})");
+    }
+}
+
 pub async fn retention_sweep(pool: &SqlitePool) {
     let cutoff = format!("-{RETENTION_DAYS} days");
 
@@ -430,6 +445,8 @@ pub async fn retention_sweep(pool: &SqlitePool) {
     {
         tracing::debug!("retention: wal checkpoint skipped: {e}");
     }
+
+    optimize(pool, false).await;
 }
 
 #[cfg(test)]
