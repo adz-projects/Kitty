@@ -131,7 +131,11 @@ pub fn build_extraction_prompt(chunk: &Chunk, neighbors: &[NeighborView]) -> Vec
         long-lived fact, \"transient\" for recent context that will go stale, \
         \"deadline\" for something tied to a specific future expiry (then set \
         urgency_expires_at as UTC ISO-8601 second precision; empty string \
-        otherwise). Record who asserts each claim (attribution) and how \
+        otherwise). A one-off lookup is transient, not static: a setting or \
+        flag, a sizing or compatibility check (will this fit, does this run \
+        on that), a price, a version number, a step in someone's setup. \
+        Static is for knowledge still worth knowing months from now. \
+        Record who asserts each claim (attribution) and how \
         (stance): an argument or opinion is never a plain fact. When one of \
         your claims contradicts a known proposition listed under \
         POTENTIAL_CONFLICTS by its [id], add a relation of kind disputes; when \
@@ -1031,6 +1035,16 @@ mod tests {
         assert!(user2.contains("chunk_id: c_2 (source_entity: srcB)"));
         assert!(user2.contains("The meeting is on Monday"));
         assert!(user2.contains("(importance: high)"));
+    }
+
+    #[test]
+    fn prompt_marks_one_off_lookups_transient() {
+        let system = build_extraction_prompt(&test_chunk("c_1", "srcA"), &[])[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(system.contains("A one-off lookup is transient, not static"), "{system}");
+        assert!(system.contains("sizing or compatibility check"), "{system}");
     }
 
     #[test]
