@@ -94,6 +94,44 @@ The most direct next step is a **read-only replay on a copy of the affected stor
 
 ---
 
+### F6. Replaying real messages on this machine's store: near-misses come from the reachable 19%
+
+`memory_eval_store_replay` (Phase 0) replayed 9 messages in three chats against a copy of this machine's store with the recall trace on (2026-12-09, before any migration):
+
+- **The store-health line confirms F4:** chunks 0 / 1,228 in the live space, claims 1,766 / 9,231.
+- **Every candidate on every turn came from the claim channel**; the chunk channel never seeded, and spreading added nothing. The relevant claims for the writing turns (74 active claims mention *overreliance* and 74 *cognitive forcing*, 47 *explainable AI*) have **no vector at all**, so vector search cannot see them.
+- **What it did see was the reachable 19%: mostly recent material on local LLMs and on handwritten marginalia.** For *"why people over-rely on AI advice"*, the top candidates were marginalia-annotation claims (relevance 0.20–0.25); for *"what would a skeptic say about explainable AI"*, claims about model "thinking" settings (0.26–0.33). They stayed under the inject bar here only because this store's floors are cold; with a warm floor, or on the other machine's store, the same ranking yields near-misses. That matches the user's report better than any synthetic cause in F5: **near-misses are what's left when the relevant claims are unreachable.**
+- **Hardware turns were accurate:** the claims that are reachable on that topic (llama-server flags, KV cache) were found and injected (relevance 0.34–0.47).
+- **Latency:** median 593 ms, max 1,223 ms per recall, with query embedding ~160 ms. Almost all the rest is the FTS stage (325–1,007 ms) on turns whose message holds an identifier-like term (*AI*, *27B*, *GB*, *GPU*, *KV*). The same SQL runs in 1–10 ms in Python on the same file, so the cost is in how the engine runs it, not the index; the trace now splits BM25 search from the rare-term check to pin it down (Phase 1b).
+
+So the first fix is reachability (Phase 1a), then latency (1b); relevance tuning (Phase 2) should be judged on a migrated store, not this one.
+
+### F7. After migration, the writing turns get on-topic memory; the near-misses that remain are chunk-lent
+
+The same replay on a migrated copy (8,693 rows re-embedded in 30 minutes, then 100% of chunks and claims in the live space; 2026-12-09):
+
+- **The silence is gone.** *Over-reliance on AI advice*: 7 items, all on overreliance and cognitive engagement. *Tighten the section on cognitive forcing functions*: 6 items, all on cognitive forcing functions. *A skeptic on explainable AI*: 8 items comparing forcing functions with explainable-AI approaches, plus "Explainable AI is Dead, Long Live Explainable AI". *Suggest a title* (topic carried from the turn before): 8 items on why explanations fail to reduce overreliance. Hardware turns: KV cache, llama-server flags, FlashAttention quant pairs, all on topic.
+- **The near-misses left are chunk-lent.** *A memo on how AI companies talk about regulation and the public interest*: 5 of 6 items were California State Bar rule proposals (Lawyer Referral Services, a Civility Oath, ADR certification), all at the same relevance (0.279) with `claim=-` in the trace: reached through one chunk about regulation, scored by that chunk, with no claim score of their own. *Will a 27B model fit on my 24 GB GPU*: several claims from one long article at 0.465, the same pattern, though there the article was on topic. This is cause 2 (Phase 3a), now reproduced on a real store.
+- **Latency got worse once the store was reachable:** median 1,441 ms, max 1,658 ms, over the 1.5 s budget on most turns. Stages: query embed ~160 ms, `mean+floor` ~265 ms, chunk seeding 450–620 ms, claim seeding ~250 ms, item assembly 230–380 ms; FTS now 1–5 ms. A direct timing of the queries on the store copy (`tests/latency.rs`) found the vec0 join costs a vector-blob read per row: counting active chunks through `chunks_vec` takes ~80 ms against ~4 ms from `chunks` alone, and each chunk search ~90 ms.
+
+### F8. With the lending cap and planner statistics, recall is relevant and well inside its budget
+
+Replays of the migrated copy (2026-12-12):
+
+- **Chunk-lending cap (Phase 3a):** the State Bar rule proposals are gone from the regulation-memo turn (it now injects one analogy item, or nothing), and the 27B turn injects only the claim that matches it rather than a run of claims lent by one long article. Writing turns are unchanged: still all on topic.
+- **Latency, three steps:** median 1,441 ms → 831 ms (cheaper chunk count, claim-vector index, item assembly checking analogies first) → **470 ms, max 692 ms** (planner statistics, and building only candidates the inject window can keep).
+  - **Planner statistics** were the larger cause. The store had never been analysed, so SQLite took `status = 'active'` for a selective filter and planned recall's joins through `idx_props_status` / `idx_chunks_status`. The per-chunk claim lookup fell from 9.6 to 0.6 ms with statistics, and the per-item support lookup from 5.7 to 0.4 ms. The store now runs `PRAGMA optimize=0x10002` at open and `PRAGMA optimize` in maintenance.
+  - Stages now: query embed ~160 ms, chunk seeding ~90 ms, claim seeding 160–375 ms (a full pass over 9,000 claim vectors; the next target if needed), item assembly 0–6 ms.
+- **Centering sweep (Phase 2, claim level, best `expected − 2 × leaked`):** balanced 0.97 for all three methods; specialist 0.91 user-mean (at a floor that would ruin the balanced store), **0.99 neutral reference**, 0.99 raw. One floor works for both stores with neutral (claims ~0.31, chunks ~0.40) and with raw (~0.72 / ~0.75); none does with the user's own mean. Neutral is preferred: its scale is close to the current one, so `recall_inject_min`, `ITEM_WINDOW`, `recall_gap_min` and `CLAIM_RELEVANCE_OFFSET` keep their meaning and only floors move.
+
+### F9. End to end, neutral centering answers questions the store cannot: user-mean stays the default
+
+`MEMORY_EVAL_CENTERINGS="user;neutral:0.12;neutral:0.20;neutral:0.28"` on both fixtures, and the migrated real store replayed under neutral (2026-12-12):
+
+- **Fixtures, neutral:** more found (specialist direct 12/12 against 11/12, near-miss 3/6 against 2/6; balanced direct 8/8 against 7/8), but **2 of 4 specialist negatives now inject**: the two *uncovered* in-domain questions (AI and dyslexia support; licensing lecture recordings to AI companies) get 5–6 neighbouring claims from the same field each. Session turns: 26 items, 81% relevant, 19% other core-domain claims (user-mean: 7 items, all relevant). The floor (0.12–0.28) changed nothing: `recall_inject_min` and the window decide.
+- **Real store, neutral:** writing turns equally good or slightly fuller, but the regulation-memo turn now injects general overreliance and incentive claims plus two weak analogies. Those are exactly the same-field near-misses this plan exists to stop; user-mean centering keeps them out. Chunk seeding also took ~1.2 s per turn under neutral (90 ms under user-mean), cause not yet found; and the first turn computed the neutral mean inline (96 embeddings, ~30 s; the engine warms it at start-up when neutral is configured).
+- **Decision:** the sweep's advantage for neutral (F8) does not survive end to end. `recall_centering` stays `"user"`; `"neutral"` and `"none"` remain available for experiments (the replay takes `MEMORY_EVAL_CENTERING` / `MEMORY_EVAL_MIN_COSINE`). User-mean centering's cost to specialists in F2 was measured on a store whose relevant claims were unreachable or chunk-lent; after migration and the lending cap, the real store's writing turns are served well under it (F7, F8).
+
 ## Goals & Non-Goals
 
 ### Goals
@@ -121,20 +159,26 @@ Order: make memory reachable and fast, finish the measurements, then fix scoring
 
 Also done: a warm-floor mode and multi-turn session replay (F5), with each injected item classed as relevant, other core, adjacent or unrelated.
 
+Also done, for the field test (F6):
+- **Recall trace.** With `MEMORABILIA_RECALL_TRACE=1` in the engine's environment, each injection-path recall logs at INFO: the time per stage (`mean+floor`, `chunks`, `claims`, `fts`, `rare`, `spread`, `props`, `items`), seeds reached, both floors, the top 12 candidates with their fused relevance, chunk and claim scores, whether a rare term rescued them and whether they came from a seed, spreading or an analogy, then a summary line with the embed time, the total, the inject bar and the ids shown with their relevance.
+- **Store health at start-up.** `Engine::open_at` logs active chunks and claims with a vector in the live space, and what sits in other spaces; a WARN when under 90% is reachable.
+- **`memory_eval_store_replay`.** Replays a text file of messages (blank line = new chat) against a copy of a real `memorabilia.db`, as the agent loop does, with the trace on. `MEMORY_EVAL_MIGRATE=1` first runs the Phase 1a migration on the copy.
+
 **Remaining:**
-- **Replay on a copy of the affected store (first).** An ignored eval that opens a copy of a real `memorabilia.db` read-only in spirit (it writes only to the copy), runs the store-health check, then replays a list of real messages as sessions and prints every injected item with its fused relevance and which channel admitted it (chunk, claim, rare-term rescue, spreading). This is what F5 says the synthetic store cannot replace.
+- **Replay on a copy of the affected store** (the other machine's): built, run on this machine's store (F6); still to run on the affected one.
 - **Scale and overlap in the synthetic store.** Grow the specialist fixture with many overlapping claims per sub-topic (paraphrases, fragments, partial duplicates), to see whether near-misses appear with size alone.
 - **Long drafts as queries:** session turns that paste a 1,000–3,000-word draft.
 - **Overnight-path mode.** Ingest fixture documents through overnight intake (paragraphs → ≥ 600-word chunks) as well as direct ingest, so chunk-lent leaks (cause 2) can show up. Give `marlow_local`-style documents enough length to form one large chunk with their neighbours.
 - **Mixed fixture:** a generalist store with one heavy interest (~40% of claims).
 - **Warm runs:** a warm-up query sequence so the `cut_log` EWMA has history; report cold and warm.
 - **Short editing turns:** cases where the turn is *"tighten the third paragraph"* after an article-opening turn, to see what `topic_query` (`agent/memorabilia_harvest.rs`) produces.
-- **Recall latency:** time each recall stage (query embed, chunk search, claim search, FTS, spreading, item assembly) on a store the size of the real one (~9,000 claims), to find where the 1.5 s goes.
-- **A store-health check** that can be run read-only on any copy of `memorabilia.db`: share of active chunks and claims with a vector in the live space, and claim concentration. Run it before debugging relevance on any user's store.
+- ~~Recall latency~~ and ~~store-health check~~: done (trace and start-up line above; F6).
 
 ---
 
 ### Phase 1: Reachability — Migrate Vectors When the Embedding Model Changes, and Fix Recall Latency
+
+**Status (2026-12-09):** 1a built (`Engine::migrate_vectors_batch`, step 3b of the overnight pass, 50 rows per step, every step while the window lasts and one per idle burst, then the live means are refreshed; test `an_embedding_model_change_moves_chunks_and_claims_to_the_new_space`). Old-space cut-log and mean keys are left in place: they are keyed by space, so nothing reads them once the store has moved. 1b: the dominant cost was the rare-term frequency count, which the engine's SQLite planned through `idx_props_status`, evaluating the FTS match once per active claim (~450 ms per identifier-like term; 2 ms from the FTS side). All three proposition FTS queries now say `CROSS JOIN` to keep the FTS table first.
 
 **1a. Embedding-model migration.**
 - In the heavy maintenance pass (`maintenance.rs`), re-embed active chunks whose `embedding_model` is neither the live space nor `HASH_EMBED_MODEL`, in bounded batches per pass (like `MISSING_VECTOR_BATCH`), via `embed_fresh`, retagging with `update_chunk_embedding_model`.
@@ -157,6 +201,8 @@ Also done: a warm-floor mode and multi-turn session replay (F5), with each injec
 ---
 
 ### Phase 2: Scoring — Replace User-Mean Centering (Evidence-Led)
+
+**Status (2026-12-12):** compared and not switched (F8, F9). `Config::recall_centering` (`user` | `neutral` | `none`) is built, with per-method floor history (`recall::floor_space`) and a cached neutral reference mean (`recall/neutral.rs`, `data/neutral_reference.txt`); the default stays `user`. If neutral is revisited, it needs a higher inject bar for in-domain uncovered questions and a look at its chunk-seeding cost.
 
 **Why:** F2 and F3 show user-mean centering suppresses a specialist's core domain and creates an off-topic direction, while raw cosine with one floor separated both fixtures.
 
@@ -182,9 +228,11 @@ Prefer the simplest option that passes all fixtures. F3 suggests options 1 or 2 
 ### Phase 3: Chunk Lending and One-Off Lookups
 
 **3a. Stop chunk matches from promoting claims that do not match** (cause 2). Build only once Phase 0's overnight path reproduces a chunk-lent leak, then measure the fix against it.
+
+**Status (2026-12-12):** reproduced on the real store (F7) and built: a node only the chunk channel admitted has its relevance capped at its own claim score less `CLAIM_RELEVANCE_OFFSET` (`cap_lent_relevance`, one batched `claim_vectors_for` read per turn; unit tests pin that only chunk-lent nodes with a live vector are capped, and only downwards). Measured on the migrated replay: see F8.
 - In `fuse_seed_channels` / `seed_from_chunks`: when a proposition reached through a chunk has a claim vector in the live space, cap its relevance by its own claim score (computed directly from its vector, not by requiring it to pass the claim channel's cut). No claim vector → today's behavior. The chunk's raw cosine still drives spreading.
 
-**3b. Classify one-off lookups as transient.** Audit `build_extraction_prompt` (`learn/extraction.rs`) so configuration, sizing and compatibility checks are `transient`. Cheap; independent of the evals.
+**3b. Classify one-off lookups as transient.** Done (2026-12-09): the extraction prompt now says a setting or flag, a sizing or compatibility check, a price, a version number or a step in someone's setup is transient, and static is for knowledge still worth knowing months from now (a chunk is static if any of its claims is). Originally: audit `build_extraction_prompt` (`learn/extraction.rs`) so configuration, sizing and compatibility checks are `transient`. Cheap; independent of the evals.
 
 **Files touched:** `recall/mod.rs`, `learn/extraction.rs`.
 
