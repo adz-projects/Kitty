@@ -395,6 +395,8 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     });
 
     routes::jobs::resume_pending(&state).await;
+    // A cartridge run's turns died with the previous process.
+    cartridges::runner::interrupt_stale(&state.db).await;
 
     // Deep research runs: resumes any a previous process left mid-run, and
     // picks up each newly approved plan.

@@ -167,6 +167,32 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // stream taken away, so it survives its submitter going away.
         .route("/api/jobs", get(jobs::list).post(jobs::create))
         .route("/api/jobs/{id}", get(jobs::get).delete(jobs::cancel))
+        // Cartridges (API 3): declarative commands the engine runs
+        // (`crate::cartridges`, `docs/CARTRIDGES.md`).
+        .route(
+            "/api/cartridges",
+            get(crate::cartridges::server::list).post(crate::cartridges::server::register),
+        )
+        .route(
+            "/api/cartridges/{id}",
+            delete(crate::cartridges::server::unregister),
+        )
+        .route(
+            "/api/chat/{id}/cartridge",
+            post(crate::cartridges::server::start),
+        )
+        .route(
+            "/api/chat/{id}/cartridge-runs",
+            get(crate::cartridges::server::list_for_chat),
+        )
+        .route(
+            "/api/cartridge-runs/{run_id}",
+            get(crate::cartridges::server::get),
+        )
+        .route(
+            "/api/cartridge-runs/{run_id}/cancel",
+            post(crate::cartridges::server::cancel),
+        )
         // Deep research: a brief turned into a sourced deliverable over a
         // budget of turns (`crate::research`).
         .route("/api/research", post(research::start))

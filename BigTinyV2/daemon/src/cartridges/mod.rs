@@ -7,7 +7,11 @@
 //! command is adding a cartridge, not code in every app.
 //!
 //! [`spec`] parses and validates one; [`registry`] holds the built-ins
-//! compiled into the engine and each app's own.
+//! compiled into the engine and each app's own; [`resolve`] picks the
+//! variant a request runs; [`runner`] runs it; [`server`] is the routes.
 
 pub mod registry;
+pub mod resolve;
+pub mod runner;
+pub mod server;
 pub mod spec;

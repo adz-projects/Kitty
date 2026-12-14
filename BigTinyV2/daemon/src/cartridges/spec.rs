@@ -26,6 +26,9 @@ pub const SEPARATOR: &str = "\n\n---\n\n";
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_FILES: usize = 32;
 
+/// A stage's time limit when it sets none: the Harness's default turn limit.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
 static SLUG: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9-]*$").unwrap());
 static SEMVER: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\d+\.\d+\.\d+$").unwrap());
 static PLACEHOLDER: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{\{([A-Za-z0-9_]+)\}\}").unwrap());
@@ -106,6 +109,9 @@ pub struct Stage {
     pub tools: Vec<String>,
     pub max_steps: i64,
     pub max_tool_calls: Option<u64>,
+    /// Wall-clock limit for the stage's turn. Past it the turn is stopped and
+    /// what it had written so far is its final text, as in the Harness.
+    pub timeout_secs: u64,
     pub vars: BTreeMap<String, String>,
     /// The variable this stage's final text is added to.
     pub collect: Option<String>,
@@ -290,6 +296,7 @@ struct RawStage {
     tools: Option<RawTools>,
     max_steps: Option<i64>,
     max_tool_calls: Option<i64>,
+    timeout_secs: Option<i64>,
     #[serde(default)]
     vars: BTreeMap<String, String>,
     collect: Option<String>,
@@ -539,6 +546,11 @@ pub fn parse(source: &Source, folder: Option<&str>) -> Result<Cartridge, Vec<Str
                 errs.push(format!("{at}.max_tool_calls must be at least 0"));
             }
         }
+        if let Some(t) = s.timeout_secs {
+            if t < 1 {
+                errs.push(format!("{at}.timeout_secs must be at least 1"));
+            }
+        }
         for k in s.vars.keys() {
             if !VAR_NAME.is_match(k) || k == "task" {
                 errs.push(format!("{at}.vars: {k:?} is not a usable variable name"));
@@ -676,6 +688,10 @@ pub fn parse(source: &Source, folder: Option<&str>) -> Result<Cartridge, Vec<Str
                     tools,
                     max_steps: s.max_steps.unwrap_or(1).max(1),
                     max_tool_calls: s.max_tool_calls.and_then(|c| u64::try_from(c).ok()),
+                    timeout_secs: s
+                        .timeout_secs
+                        .and_then(|t| u64::try_from(t).ok())
+                        .unwrap_or(DEFAULT_TIMEOUT_SECS),
                     vars: s.vars.clone(),
                     collect: s.collect.clone(),
                 });

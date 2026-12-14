@@ -1,6 +1,7 @@
 # BigTiny V2 — wire contract
 
-`api_version: 1`. Every route is under `/api`.
+`api_version: 3` (the handshake and `GET /api/health` report it; a client
+refuses an engine older than it needs). Every route is under `/api`.
 
 The daemon serves several apps at once. Two rules run through everything below:
 
@@ -39,7 +40,7 @@ malware: anything that could read the file could read your issued key too.
 validate a handshake before it has a key.
 
 ```json
-{"status":"ok","instance_id":"<per-launch>","api_version":1,"local":{}}
+{"status":"ok","instance_id":"<per-launch>","api_version":3,"local":{}}
 ```
 
 Before attaching, check all three: the handshake's `pid` is alive, its process
@@ -109,6 +110,19 @@ delegate session's `thinking_effort`, the level its reasoning budget drops to
 when spent, and the level of its schema-constrained final pass. Absent: the
 delegate sends no effort and runs at the model's own default.
 
+**Turn limits** (API 3). `max_steps` caps the model calls in a turn.
+`max_tool_calls` caps the tool calls: every call counts, each call in a
+parallel batch included, in the order the model wrote them
+(`request_more_steps` and calls whose arguments could not be read do not). A
+call past the cap is not run, and its result is
+`Tool {name} was denied by the user: Tool-call budget reached (N/N). Stop
+searching and complete your response now using the evidence already
+retrieved.` The count starts again each turn.
+
+**Memory off** (API 3). `memory_off: true` keeps both memory engines out of the
+session: nothing is recalled into its prompt and nothing is learned from it,
+as for a delegate's session. A cartridge stage's session is set this way.
+
 **One turn per session.** A second concurrent `POST /send` is **409**. To run
 work in parallel, use several sessions — that is what `parent_session_id`
 groups. Rejoining a running turn is `GET /{id}/stream`, which is a different
@@ -177,7 +191,76 @@ it next starts, and one cancelled while waiting never starts.
 Jobs queue at background priority, so a batch never delays another app's
 interactive chat.
 
+## Cartridges (API 3)
+
+A cartridge is a slash command the engine runs from a declarative definition:
+the variants it can run and each variant's stages, every stage one turn in a
+session set up the way the cartridge was tuned (`docs/CARTRIDGES.md` in the
+Kitty repository is the format). The built-ins are `critique` and
+`deepresearch`; an app may register its own, which only it sees.
+
+| Route | Notes |
+|---|---|
+| `GET /api/cartridges` | `{cartridges}`: the app's own, then the built-ins. Each is `{id, version, name, description, builtin, shadowed, command: {name, hint, input, default_request}, default_variant, variants: [{id, when, triggers, stages: [{id, tools}]}], output_file}`, without prompt text. A built-in one of the app's own replaces is `shadowed: true` |
+| `POST /api/cartridges` | `{manifest, files: {path: text}}`: register one of the app's own, or replace it by id. **201** with its entry; **422** `{error, problems: [...]}` lists every problem; **409** when another of the app's cartridges has the command. At most 256 KiB and 32 files |
+| `DELETE /api/cartridges/{id}` | **204**; **404** for a built-in or another app's |
+| `POST /api/chat/{id}/cartridge` | `{command, text?, documents?, variant?}`: start a run tied to the chat. **202** with the run. **404** for an unknown command, **400** for an unknown `variant` or a `draft` command with no document, **409** while the chat has a turn or a run in progress, or `{error, missing_tools}` when the app lacks a tool the variant needs |
+| `GET /api/chat/{id}/cartridge-runs` | `{runs}`, newest first |
+| `GET /api/cartridge-runs/{run_id}` | the run |
+| `POST /api/cartridge-runs/{run_id}/cancel` | stops the running stage; the run ends `cancelled`. A run already over is returned as it is |
+
+**Which variant.** `text` is the user's words after the command; documents
+are never read for this. A non-default variant runs when `text` contains one
+of its triggers as a whole phrase, or when the app's decision model has the
+`cartridge_variant` use on and answers its `when` question with a confident
+yes (`thresholds.cartridge_variant_min`, default 0.85). Otherwise the default
+runs. `variant` names one outright (a card's "run the other one").
+
+**A run.** The chat gets the user's request at once, as a user message: the
+command line, then each document after a `---` line. Each stage then runs in
+a session of its own, a child of the chat (`parent_session_id`), with the
+cartridge's persona as `persona_override`, the stage's tools as `tool_allow`
+(pre-approved), `max_steps`, `max_tool_calls`, `thinking_effort`, the chat's
+provider and model, and `memory_off`. A stage's final text is what it wrote
+after its last tool call, else the last text it wrote before one. A stage
+that runs past its time limit is stopped and keeps what it wrote. A stage
+that ends with nothing written fails the run. When the last stage finishes,
+its text is added to the chat as an assistant message and, for a cartridge
+with `output_file`, saved in the chat's `outputs/` folder.
+
+The run:
+
+```json
+{"id": "...", "session_id": "<chat>", "status": "running",
+ "cartridge": {"id": "deepresearch", "version": "0.4.0", "name": "...", "command": "deepresearch"},
+ "variant": "multishot", "variants": ["oneshot", "multishot"], "default_variant": "oneshot",
+ "choice": {"variant": "multishot", "reason": "trigger", "trigger": "multishot"},
+ "choice_reason": "asked for \u201cmultishot\u201d",
+ "request": "...",
+ "stages": [{"id": "wave1", "session_id": "...", "status": "done", "tool_calls": 9}],
+ "current": {"stage": "wave2", "session_id": "...", "step": 3, "tool_calls": 4,
+             "tools": [{"call_id": "...", "name": "lean_web_scrape", "status": "running"}],
+             "text": "<the stage's text since its last tool call, last 4000 characters>"},
+ "deliverable": null, "output_path": null, "error": null,
+ "created_at": "...", "updated_at": "..."}
+```
+
+`status` is `running`, `done`, `failed`, `cancelled` or `interrupted` (the
+engine stopped mid-run; a run is never resumed). A stage's `status` is
+`pending`, `running`, `done`, `timed_out`, `failed` or `cancelled`. `reason`
+is `trigger`, `decision_model` (with `probability`), `default` or
+`requested`. `current` is present only while a stage runs.
+
+**Progress.** `cartridge_progress` events go on the app stream and on the
+chat's stream when it has one: `run_id`, `session_id` (the chat), `content`
+(the status) and `run` (the object above). One is sent when the run starts,
+at each stage, step and tool call, at most every 400 ms for text, and when it
+ends.
+
 ## Deep research (2.8.0)
+
+Retiring: `/deepresearch` is now the `deepresearch` cartridge, and these routes
+go in the next step of API 3.
 
 A brief turned into a sourced deliverable over a budget of **turns**, default
 4: research waves, then a critique and a write-up, which are always kept
@@ -543,7 +626,7 @@ dialect, a bad URL or duplicate group names); `DELETE` removes it.
   "model": "d1-3B-Q8_0.gguf",
   "features": {"tool_gating": true, "learn_gate": true, "recall_rerank": true,
                "ingest_gate": true, "page_classify": true, "search_rerank": true,
-               "compaction": true, "shell_screen": true},
+               "compaction": true, "shell_screen": true, "cartridge_variant": true},
   "thresholds": {"tool_gating_add": 0.6},
   "tool_groups": [{"name": "office", "description": "reading Word, Excel or PDF",
                    "tools": ["lean_word_*", "lean_pdf_*"], "always": false,

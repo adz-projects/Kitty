@@ -2,6 +2,7 @@ pub mod app_decider;
 pub mod app_overnight;
 pub mod app_plugins;
 pub mod apps;
+pub mod cartridge_runs;
 pub mod cartridges;
 pub mod execution;
 pub mod hitl_rules;

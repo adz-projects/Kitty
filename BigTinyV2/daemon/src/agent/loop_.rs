@@ -252,6 +252,14 @@ fn is_delegate(metadata: &Value) -> bool {
     metadata.get("delegate").and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// Whether the session runs with both memory engines off: no recall into its
+/// prompt and no learning from it. A delegate's session, or one marked
+/// `memory_off: true`, as a cartridge stage is (`docs/CARTRIDGES.md` §2,
+/// `memory = "off"`): its prompts were tuned without memory.
+fn memory_off(metadata: &Value) -> bool {
+    is_delegate(metadata) || metadata.get("memory_off").and_then(|v| v.as_bool()) == Some(true)
+}
+
 /// Whether the user switched specialists off for this chat
 /// (`specialists_disabled: true` in its metadata, set from the chat's menu).
 fn specialists_disabled(metadata: &Value) -> bool {
@@ -2206,6 +2214,7 @@ impl AgentLoop {
         // their compacted history, is a prompt cost (and on a self-hosted
         // host, an embedding call) with nothing to find.
         let delegate = is_delegate(&metadata);
+        let no_memory = memory_off(&metadata);
         // Cleared before the lookups below borrow `self`.
         self.memorabilia_shown = None;
         self.pathway_fired_signals.clear();
@@ -2214,7 +2223,7 @@ impl AgentLoop {
         let recall_query = crate::agent::memorabilia_harvest::strip_turn_attachments(user_message);
         let recall = async {
             match &resolved_provider_id {
-                _ if delegate => PathwayRecallInfo::disabled(),
+                _ if no_memory => PathwayRecallInfo::disabled(),
                 Some(pid) => {
                     let model = self.router.resolve_model(pid, model_override);
                     self.pathway_recall(session_id, &recall_query, pid, &model)
@@ -2247,7 +2256,7 @@ impl AgentLoop {
         // signature changes. `None`+`None` is still zero prompt delta.
         let mem = async {
             match &resolved_provider_id {
-                _ if delegate => MemorabiliaRecallInfo::disabled(),
+                _ if no_memory => MemorabiliaRecallInfo::disabled(),
                 Some(_) => self.memorabilia_recall(session_id, &recall_query).await,
                 None => MemorabiliaRecallInfo::disabled(),
             }
@@ -2300,7 +2309,7 @@ impl AgentLoop {
         // disputing it, add that claim with its citation, so the other side
         // is grounded in something the user actually read. Waits for
         // Pathway's answer, so it cannot join the lookups above.
-        let counter = match (&challenge, delegate) {
+        let counter = match (&challenge, no_memory) {
             // What is left of the same recall budget, not a fresh one: the
             // lookups above already spent their part of it. A short floor
             // still lets a quick lookup through.
@@ -4831,13 +4840,14 @@ impl AgentLoop {
             self.track_background(&tracked_session, handle.abort_handle());
         }
 
-        // Neither turn-end memory pass runs for a delegate. The pathway learn
+        // Neither turn-end memory pass runs for a delegate, or for a session
+        // with memory off (a cartridge stage). The pathway learn
         // pass extracts beliefs about *the user* from a dialogue the user never
         // took part in, and the harvest would ingest the delegate's working
         // documents a second time — the parent's own turn already brings in
         // anything worth keeping. Title derivation above still runs, so a
         // delegate's transcript stays findable.
-        if delegate {
+        if memory_off(metadata) {
             return;
         }
 

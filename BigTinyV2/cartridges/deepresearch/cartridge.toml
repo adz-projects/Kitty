@@ -57,6 +57,7 @@ tools = [
 ]
 max_steps = 12
 max_tool_calls = 16
+timeout_secs = 600
 
 [stages.wave1]
 session = "new"
@@ -65,6 +66,7 @@ vars = { wave = "1", max_waves = "2" }
 tools = "@oneshot"
 max_steps = 12
 max_tool_calls = 12
+timeout_secs = 600
 collect = "evidence"
 
 [stages.wave2]
@@ -74,6 +76,7 @@ vars = { wave = "2", max_waves = "2" }
 tools = "@oneshot"
 max_steps = 12
 max_tool_calls = 12
+timeout_secs = 600
 collect = "evidence"
 
 [stages.write]
@@ -81,6 +84,7 @@ session = "new"
 prompt = "prompts/write.md"
 tools = []
 max_steps = 2
+timeout_secs = 600
 
 [output]
 deliverable = "last"

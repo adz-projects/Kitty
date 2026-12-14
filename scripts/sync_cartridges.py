@@ -174,6 +174,9 @@ def validate(folder: Path, tools: set[str]) -> list[str]:
         cap = s.get("max_tool_calls")
         if cap is not None and (not isinstance(cap, int) or cap < 0):
             err(f"{where}.max_tool_calls must be an integer of at least 0")
+        timeout = s.get("timeout_secs")
+        if timeout is not None and (not isinstance(timeout, int) or timeout < 1):
+            err(f"{where}.timeout_secs must be an integer of at least 1")
         vars_ = s.get("vars", {})
         if not all(isinstance(v, str) for v in vars_.values()):
             err(f"{where}.vars values must be strings")

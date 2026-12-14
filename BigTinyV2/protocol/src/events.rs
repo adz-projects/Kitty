@@ -32,6 +32,13 @@ pub enum SSEEventType {
     /// | `failed` | `cancelled`), and `tool_args` the detail: turn, wave,
     /// budget, counts, coverage, tokens, and the step sessions.
     ResearchProgress,
+    /// A cartridge run moved on (API 3). App stream and the run's chat.
+    /// `run_id` names the run, `session_id` its chat, `content` its status
+    /// (`running` | `done` | `failed` | `cancelled` | `interrupted`), and
+    /// `run` the state `GET /api/cartridge-runs/{id}` returns: the variant and
+    /// why it was chosen, each stage with its session, and for the current
+    /// stage its step, tool activity and live text.
+    CartridgeProgress,
     /// Turn-start memory recall diagnostics (Memorabilia, Adaptive Pathway,
     /// Counterpoint, Preflight), persisted in `messages.memory_trace` and
     /// emitted on the turn's SSE stream for the UI Memory Inspector.
@@ -116,6 +123,12 @@ pub struct SSEEvent {
     /// On `ResearchProgress`: the research run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_id: Option<String>,
+    /// On `CartridgeProgress`: the cartridge run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// On `CartridgeProgress`: the run's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<serde_json::Value>,
     /// On `MemoryRecall`: structured recall trace (statuses, items, text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recall: Option<serde_json::Value>,
@@ -192,6 +205,8 @@ impl Default for SSEEvent {
             from_provider_id: None,
             schedule_id: None,
             research_id: None,
+            run_id: None,
+            run: None,
             memory_recall: None,
         }
     }

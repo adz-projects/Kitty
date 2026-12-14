@@ -33,4 +33,9 @@ pub use events::{serialize_sse, SSEEvent, SSEEventType};
 ///   approval-rule management, schedules v2, memory erase, V1 merge import,
 ///   app purge. Every v1 route is unchanged, so v1 clients are served as
 ///   before.
-pub const API_VERSION: u32 = 2;
+/// * 3 -- BigTiny v3: cartridges (`/api/cartridges`, `POST
+///   /api/chat/{id}/cartridge`, `/api/cartridge-runs/...`, the
+///   `cartridge_progress` event). Deep research moves from its own routes to
+///   a cartridge, and `/api/research*` goes, which is what an older client
+///   would misread.
+pub const API_VERSION: u32 = 3;

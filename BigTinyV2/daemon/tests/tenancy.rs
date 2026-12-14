@@ -168,6 +168,13 @@ fn session_routes(id: &str) -> Vec<(Method, String, Option<Value>)> {
             format!("/api/chat/{id}/approve"),
             Some(json!({"action_id": "whatever", "decision": "allow"})),
         ),
+        // No draft: its owner gets a 400 and nothing runs.
+        (
+            Method::POST,
+            format!("/api/chat/{id}/cartridge"),
+            Some(json!({"command": "critique", "text": "is it ready?"})),
+        ),
+        (Method::GET, format!("/api/chat/{id}/cartridge-runs"), None),
     ]
 }
 
@@ -2765,4 +2772,154 @@ async fn tidy_routes_are_scoped_to_their_app() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["readable"], json!(["c1"]));
+}
+
+// ---------------------------------------------------------------------------
+// Cartridges
+// ---------------------------------------------------------------------------
+
+/// The critique built-in's files under another id, as an app would send them.
+fn app_cartridge(id: &str) -> Value {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cartridges/critique");
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    let manifest =
+        read("cartridge.toml").replacen("id = \"critique\"", &format!("id = \"{id}\""), 1);
+    let files: serde_json::Map<String, Value> = [
+        "capability.md",
+        "prompts/system_head.md",
+        "prompts/oneshot.md",
+        "variants/factcheck/capability.md",
+        "variants/factcheck/prompts/system_head.md",
+        "variants/factcheck/prompts/oneshot.md",
+    ]
+    .iter()
+    .map(|rel| (rel.to_string(), json!(read(rel))))
+    .collect();
+    json!({"manifest": manifest, "files": files})
+}
+
+async fn call_as(
+    state: &Arc<AppState>,
+    app: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder().method(method).uri(uri);
+    let req = match body {
+        Some(b) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = router_as(state.clone(), app).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn an_apps_cartridges_and_runs_are_its_own() {
+    let state = test_state().await;
+    let (status, body) = call_as(
+        &state,
+        APP_A,
+        Method::POST,
+        "/api/cartridges",
+        Some(app_cartridge("house")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["command"]["name"], "critique");
+
+    let ids = |v: &Value| -> Vec<(String, bool)> {
+        v["cartridges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap().to_string(),
+                    c["shadowed"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let (_, a) = call_as(&state, APP_A, Method::GET, "/api/cartridges", None).await;
+    assert_eq!(
+        ids(&a),
+        [
+            ("house".into(), false),
+            ("critique".into(), true),
+            ("deepresearch".into(), false)
+        ]
+    );
+    let (_, b) = call_as(&state, APP_B, Method::GET, "/api/cartridges", None).await;
+    assert_eq!(
+        ids(&b),
+        [("critique".into(), false), ("deepresearch".into(), false)]
+    );
+    assert!(
+        !b.to_string().contains("You are"),
+        "the list carries no prompt text"
+    );
+
+    let (status, _) = call_as(&state, APP_B, Method::DELETE, "/api/cartridges/house", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A run of A's reads as absent to B, and Stop does nothing for B.
+    let chat = create_session(state.clone(), APP_A).await;
+    let run = bigtiny2::storage::cartridge_runs::RunRow {
+        id: "run-a".into(),
+        app_id: APP_A.into(),
+        session_id: chat,
+        cartridge_id: "critique".into(),
+        cartridge_version: "0.3.0".into(),
+        command: "critique".into(),
+        variant: "default".into(),
+        choice: json!({"variant": "default", "reason": "default"}).to_string(),
+        request: "r".into(),
+        status: "done".into(),
+        stages: "[]".into(),
+        deliverable: Some("memo".into()),
+        output_path: None,
+        error: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    bigtiny2::storage::cartridge_runs::insert(&state.db, &run)
+        .await
+        .unwrap();
+    let (status, body) = call_as(
+        &state,
+        APP_A,
+        Method::GET,
+        "/api/cartridge-runs/run-a",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["choice_reason"], "the default");
+    for (method, uri) in [
+        (Method::GET, "/api/cartridge-runs/run-a"),
+        (Method::POST, "/api/cartridge-runs/run-a/cancel"),
+    ] {
+        let (status, _) = call_as(&state, APP_B, method, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+
+    let (status, body) = call_as(
+        &state,
+        APP_A,
+        Method::POST,
+        "/api/cartridges",
+        Some(json!({"manifest": "id = 3", "files": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!body["problems"].as_array().unwrap().is_empty());
 }

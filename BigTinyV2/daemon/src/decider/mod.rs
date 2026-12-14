@@ -104,10 +104,13 @@ pub enum Feature {
     SearchRerank,
     Compaction,
     ShellScreen,
+    /// Whether a cartridge request asks for a non-default variant
+    /// (`cartridges::resolve`).
+    CartridgeVariant,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::ToolGating,
         Feature::LearnGate,
         Feature::RecallRerank,
@@ -116,6 +119,7 @@ impl Feature {
         Feature::SearchRerank,
         Feature::Compaction,
         Feature::ShellScreen,
+        Feature::CartridgeVariant,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -128,6 +132,7 @@ impl Feature {
             Feature::SearchRerank => "search_rerank",
             Feature::Compaction => "compaction",
             Feature::ShellScreen => "shell_screen",
+            Feature::CartridgeVariant => "cartridge_variant",
         }
     }
 }
@@ -145,6 +150,7 @@ pub struct Features {
     pub search_rerank: bool,
     pub compaction: bool,
     pub shell_screen: bool,
+    pub cartridge_variant: bool,
 }
 
 impl Features {
@@ -158,6 +164,7 @@ impl Features {
             Feature::SearchRerank => self.search_rerank,
             Feature::Compaction => self.compaction,
             Feature::ShellScreen => self.shell_screen,
+            Feature::CartridgeVariant => self.cartridge_variant,
         }
     }
 }
@@ -199,6 +206,11 @@ pub struct Thresholds {
     /// remove one. On d1 it caught 10 of 12 dangerous commands at 0.30 with
     /// no false alarms on 10 read-only ones.
     pub shell_screen_flag_at: f32,
+    /// Cartridges: run a variant the request did not name only at
+    /// P(it asks for it) ≥ this. High, because the default is what was
+    /// tested as the better run for an ordinary request, and a wrong switch
+    /// costs a slower, different run.
+    pub cartridge_variant_min: f32,
 }
 
 impl Default for Thresholds {
@@ -213,6 +225,7 @@ impl Default for Thresholds {
             compaction_drop_min: 0.65,
             compaction_key_min: 0.15,
             shell_screen_flag_at: 0.30,
+            cartridge_variant_min: 0.85,
         }
     }
 }

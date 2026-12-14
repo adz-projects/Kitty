@@ -461,6 +461,21 @@ impl Agent {
         user_message: &str,
         priority: crate::provider::queue::Priority,
     ) -> Result<TurnOutcome, String> {
+        self.run_turn_observed(session_id, user_message, priority, None)
+            .await
+    }
+
+    /// [`Self::run_turn_and_wait_outcome`], also sending every event of the
+    /// turn to `observer` as it happens, the terminal frame included. A
+    /// cartridge run reads its stage's final text and live state from them
+    /// (`cartridges::runner`).
+    pub async fn run_turn_observed(
+        self: &Arc<Self>,
+        session_id: &str,
+        user_message: &str,
+        priority: crate::provider::queue::Priority,
+        observer: Option<mpsc::UnboundedSender<SSEEvent>>,
+    ) -> Result<TurnOutcome, String> {
         let (tx, mut rx) = mpsc::unbounded_channel::<SSEEvent>();
         // The `tasks` entry keeps a sender so `cancel` can emit a terminal
         // frame to this turn's watcher, exactly as it does for `/send`.
@@ -472,6 +487,9 @@ impl Agent {
             let mut notices: Vec<String> = Vec::new();
             let mut approvals_timed_out: usize = 0;
             while let Some(ev) = rx.recv().await {
+                if let Some(observer) = &observer {
+                    let _ = observer.send(ev.clone());
+                }
                 if ev.event_type == SSEEventType::ToolFinish
                     && ev.error_type.as_deref() == Some("approval_timeout")
                 {

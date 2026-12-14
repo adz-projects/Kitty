@@ -55,6 +55,7 @@ session = "new"
 prompt = "prompts/oneshot.md"
 tools = []
 max_steps = 4
+timeout_secs = 600
 
 [stages.factcheck]
 session = "new"
@@ -62,6 +63,7 @@ prompt = "variants/factcheck/prompts/oneshot.md"
 tools = ["lean_web_search"]
 max_steps = 8
 max_tool_calls = 5
+timeout_secs = 900
 
 [output]
 deliverable = "last"

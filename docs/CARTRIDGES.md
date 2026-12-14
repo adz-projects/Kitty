@@ -70,6 +70,7 @@ vars = { wave = "1", max_waves = "2" }
 tools = ["lean_web_search", "lean_web_scrape"]   # or "@<stage>" for the same list as that stage; [] for none
 max_steps = 12
 max_tool_calls = 12              # optional
+timeout_secs = 600               # optional, default 600: the turn's wall-clock limit
 collect = "evidence"             # optional: add this stage's final text to {{evidence}}
 
 [output]
@@ -118,19 +119,32 @@ The request text is matched: the user's typed words, never documents or attachme
    first in file order wins.
 2. **Decision model.** Otherwise, if the app has the decision model on and its *cartridge variant* use is
    switched on, the engine asks, for each non-default variant that has a `when`: "Does this request ask for
-   {when}?", with the variant's capability card as context. The first confident yes wins. Any failure is
-   treated as no.
+   {when}?", with the variant's capability card as context. The first confident yes wins: at least the
+   app's `cartridge_variant_min` threshold, 0.85 by default. Any failure is treated as no.
 3. Otherwise the `default_variant` runs.
 
 The run reports the variant it chose and why ("asked for 'multishot'", "decision model", "default"). Apps
-show that on the run card and offer the other variants.
+show that on the run card and offer the other variants. An app may also name the variant outright, which
+skips these steps.
 
 ## 5. Running
 
+- A run checks first that the app has every tool the variant uses, and that the chat has no turn or run
+  in progress. Then the user's request is added to the chat as a user message (the command line, then each
+  document after a `---` line), so the chat's own model can discuss the result later.
 - Each stage with `session = "new"` gets a new session, created as a child of the chat the command was sent
-  in, with the persona, `tool_allow` (the stage's `tools`), `max_steps`, `max_tool_calls`,
-  `thinking_effort`, memory and folder settings above. A continuing stage sends its turn in the session it
-  names.
+  in. Its config is what the Harness set: `mode = "chat"`, the chat's provider and model,
+  `persona_override`, `max_steps`, `thinking_effort` and `tool_allow` (the stage's `tools`). Three keys stand
+  in for what the Harness did outside the engine: `max_tool_calls` (its client refused calls past the cap),
+  `hitl_policy = "auto_reject"` with the allow-list (it approved the listed tools itself; this
+  pre-approves them), and `memory_off` (its app ran with memory off). With `folder = "chat"` the chat's
+  folders are added. A continuing stage sends its turn in the session it names.
+- A stage's message is its prompt with `{{task}}`, the `collect` variables and its `vars` filled in.
+- A stage's final text is the Harness's: the text it streamed after its last tool call, or, when that is
+  empty, the last text it wrote before one.
+- A stage that runs past its `timeout_secs` is stopped, and what it wrote so far is its final text. A stage
+  that fails or times out after writing something hands that on, as in the Harness. One that ends with
+  nothing written ends the run as failed.
 - **Tool-call cap.** Every tool call in the turn counts, including each call in a parallel batch, taken
   in the order the model wrote them. The exceptions are `request_more_steps` and calls whose arguments
   could not be parsed. A call past the cap is not run. Its result is exactly:
@@ -145,9 +159,15 @@ show that on the run card and offer the other variants.
 - **The deliverable** (the last stage's final text) is added to the user's chat as an assistant message.
   With `file = true` it is also written to the chat's `outputs/`. Stage sessions stay available to open
   (Watch) and to continue.
-- Stop cancels the running stage and ends the run. A failed stage ends the run with its error.
+- Stop cancels the running stage and ends the run as cancelled; nothing is added to the chat. A run is
+  never resumed: one in progress when the engine stops is marked interrupted when it starts again.
 - Runs report `cartridge_progress` on the chat and app streams: the run id, the variant and reason, the
-  stage, the current tool activity and the stage's live text.
+  stage, the current tool activity and the stage's live text. `BigTinyV2/API.md` has the routes and the
+  run's shape.
+- **Conformance.** `BigTinyV2/daemon/tests/cartridges.rs` runs the Harness's own runner against a recording
+  client (`scripts/harness_conformance.py`) and the engine's runner on the same inputs, when the Harness
+  folder is next to this repository. Each stage must send the same message, with the same session config,
+  cap, approvals and time limit.
 
 ## 6. Validation
 
