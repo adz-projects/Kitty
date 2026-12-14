@@ -131,11 +131,16 @@ show that on the run card and offer the other variants.
   in, with the persona, `tool_allow` (the stage's `tools`), `max_steps`, `max_tool_calls`,
   `thinking_effort`, memory and folder settings above. A continuing stage sends its turn in the session it
   names.
-- **Tool-call cap.** Every tool call in the turn counts, including each call in a parallel batch. A call
-  past the cap is not run. Its result is exactly:
+- **Tool-call cap.** Every tool call in the turn counts, including each call in a parallel batch, taken
+  in the order the model wrote them. The exceptions are `request_more_steps` and calls whose arguments
+  could not be parsed. A call past the cap is not run. Its result is exactly:
 
-  > Tool-call budget reached (N/N). Stop searching and complete your response now using the evidence
-  > already retrieved.
+  > Tool {name} was denied by the user: Tool-call budget reached (N/N). Stop searching and complete your
+  > response now using the evidence already retrieved.
+
+  These are the words the model saw in the Harness. There the runner enforced the cap by denying the
+  approval, and the engine put its usual denial prefix in front. They are kept unchanged so that tuning
+  carries over, even though no user is involved.
 
 - **The deliverable** (the last stage's final text) is added to the user's chat as an assistant message.
   With `file = true` it is also written to the chat's `outputs/`. Stage sessions stay available to open

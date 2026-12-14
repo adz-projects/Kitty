@@ -96,6 +96,7 @@ async fn run_delegate(orchestrator: &Orchestrator) -> Result<DelegateOutcome, St
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         })
         .await
     {

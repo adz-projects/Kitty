@@ -271,6 +271,7 @@ pub async fn run(
         reasoning_cap: spec.reasoning_cap,
         max_concurrent: spec.max_concurrent,
         force_host: false,
+        max_tool_calls: None,
     };
 
     match state.orchestrator.run(run).await {

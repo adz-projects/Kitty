@@ -834,6 +834,7 @@ impl Driver {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         };
         // A second opinion from a different model, when the app has one.
         let mut critics = vec![base.clone()];
@@ -1063,6 +1064,7 @@ impl Driver {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         };
         let mut texts: Vec<String> = vec![String::new(); sections.len()];
         let mut prompts_by_section: Vec<Option<String>> = vec![None; sections.len()];
@@ -1129,6 +1131,7 @@ impl Driver {
                 reasoning_cap: None,
                 max_concurrent: None,
                 force_host: false,
+                max_tool_calls: None,
             })
             .collect();
         let verdicts = self.orchestrator.run_many(verifies).await;
@@ -1214,6 +1217,7 @@ impl Driver {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         }];
         let intro = match self
             .orchestrator
@@ -1570,6 +1574,7 @@ fn delegate(spec: &Specialist, chat: &str, prompt: &str) -> DelegateRun {
         reasoning_cap: spec.reasoning_cap,
         max_concurrent: spec.max_concurrent,
         force_host: false,
+        max_tool_calls: None,
     }
 }
 

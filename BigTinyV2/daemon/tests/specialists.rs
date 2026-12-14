@@ -391,6 +391,7 @@ async fn a_delegate_cannot_start_another_delegate() {
         reasoning_cap: None,
         max_concurrent: None,
         force_host: false,
+        max_tool_calls: None,
     };
     match orchestrator.run(run).await {
         Err(SpawnRefusal::TooDeep) => {}
@@ -446,6 +447,7 @@ async fn a_delegate_inherits_the_parents_filesystem_grants() {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         })
         .await;
 
@@ -497,6 +499,7 @@ async fn a_delegate_of_an_unowned_session_is_refused() {
         reasoning_cap: None,
         max_concurrent: None,
         force_host: false,
+        max_tool_calls: None,
     };
     assert!(matches!(
         orchestrator.run(run).await,
@@ -551,6 +554,7 @@ async fn a_denylisted_model_is_refused_rather_than_run_as_the_fallback() {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         })
         .await
     {
@@ -621,6 +625,7 @@ async fn a_delegate_that_runs_too_long_is_stopped() {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         }),
     )
     .await
@@ -680,6 +685,7 @@ async fn concurrent_delegates_are_capped() {
                     reasoning_cap: None,
                     max_concurrent: None,
                     force_host: false,
+                    max_tool_calls: None,
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -736,6 +742,7 @@ async fn a_fan_out_runs_one_delegate_per_ref_and_survives_partial_failure() {
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         })
         .collect();
 
@@ -1249,6 +1256,7 @@ async fn run_until_timeout(
             reasoning_cap: None,
             max_concurrent: None,
             force_host: false,
+            max_tool_calls: None,
         }),
     )
     .await
@@ -1381,6 +1389,7 @@ async fn a_runs_history_records_its_host() {
             reasoning_cap: None,
             max_concurrent: Some(1),
             force_host: false,
+            max_tool_calls: None,
         })
         .await;
 

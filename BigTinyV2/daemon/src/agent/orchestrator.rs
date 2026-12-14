@@ -84,6 +84,9 @@ pub struct DelegateRun {
     /// this turn — but never health or tool support, and it does not fail over:
     /// the caller picked that model on purpose.
     pub force_host: bool,
+    /// Tool calls the run may make in total, the cap a cartridge stage sets
+    /// on its session (`docs/CARTRIDGES.md` §5). `None`: no cap.
+    pub max_tool_calls: Option<u64>,
 }
 
 /// Where a delegate actually ran, and how many of it there were.
@@ -550,6 +553,9 @@ impl Orchestrator {
             "hitl_policy": "auto_reject",
             "max_steps": spec.max_steps,
         });
+        if let Some(cap) = spec.max_tool_calls {
+            meta["max_tool_calls"] = json!(cap);
+        }
 
         // The wall clock the loop is actually racing, handed to the child so it
         // can finish deliberately instead of being killed mid-thought.

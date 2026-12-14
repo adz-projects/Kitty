@@ -202,6 +202,7 @@ async fn a_chosen_host_skips_role_and_denylist_and_is_not_swapped() {
         reasoning_cap: None,
         max_concurrent: None,
         force_host,
+        max_tool_calls: None,
     };
 
     // The ordinary path drops the pin and lands on the cheap host.

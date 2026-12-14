@@ -359,6 +359,7 @@ refused outright. Pass `host` only when you were told to choose one."
                 spec.model.clone()
             },
             force_host: forced_host.is_some(),
+            max_tool_calls: None,
             // The spawn tools are stripped rather than trusted to be absent: a
             // user-defined specialist could list them, and `Orchestrator`'s
             // depth check would then refuse mid-run instead of the definition

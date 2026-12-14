@@ -1009,6 +1009,47 @@ fn budget_grant_message(max_steps: i64) -> String {
     )
 }
 
+/// What a tool call past the session's `max_tool_calls` gets instead of
+/// running (`docs/CARTRIDGES.md` §5).
+///
+/// Worded exactly as the Harness's refusal reached the model: its runner
+/// enforced the cap by denying the approval with the budget message, and this
+/// loop prefixed the denial (see the `reject` arm of `execute_one_tool_call`).
+/// A cartridge tuned there must see the same words here, so the prefix stays
+/// even though no user is involved.
+fn tool_cap_refusal(tool_name: &str, cap: u64) -> String {
+    format!(
+        "Tool {tool_name} was denied by the user: Tool-call budget reached ({cap}/{cap}). \
+         Stop searching and complete your response now using the evidence already retrieved."
+    )
+}
+
+/// Pure: which of a step's calls the tool-call cap refuses, in call order.
+///
+/// `counts[i]` says whether call `i` would reach a tool at all; one that
+/// cannot (arguments the stream could not parse) fails on its own and, as in
+/// the Harness, where only approved calls counted, does not spend the budget.
+/// Calls of a parallel batch are taken in the order the model wrote them, so
+/// the first ones run and the rest are refused. `used` carries the count
+/// across the steps of one turn.
+fn tool_cap_refusals(counts: &[bool], cap: Option<u64>, used: &mut u64) -> Vec<bool> {
+    counts
+        .iter()
+        .map(|&counts| {
+            if !counts {
+                return false;
+            }
+            match cap {
+                Some(cap) if *used >= cap => true,
+                _ => {
+                    *used += 1;
+                    false
+                }
+            }
+        })
+        .collect()
+}
+
 /// Pure: how a wrap-up turn's output is persisted.
 ///
 /// Tool calls are **stripped**, not paired with synthetic results. A model can
@@ -3118,6 +3159,10 @@ impl AgentLoop {
             .and_then(|v| v.as_i64())
             .unwrap_or(50)
             .clamp(1, MAX_STEPS_CEILING);
+        // Tool calls this turn may make (`docs/CARTRIDGES.md` §5); counted
+        // across every step of the turn, and reset by the next one.
+        let max_tool_calls: Option<u64> = metadata.get("max_tool_calls").and_then(|v| v.as_u64());
+        let mut tool_calls_used: u64 = 0;
         // Converted once per turn, not once per tool-loop iteration. The
         // registered tool set cannot change mid-turn, but
         // `tools_to_openai_format` clones every tool's `input_schema` and then
@@ -4497,20 +4542,61 @@ impl AgentLoop {
             // was not already granted in the budget-check block above.
             let tool_images: dashmap::DashMap<String, Vec<crate::models::mcp::ToolResultImage>> =
                 dashmap::DashMap::new();
+            let counts: Vec<bool> = turn_tool_calls
+                .iter()
+                .map(|tc| {
+                    tc.function.get("name").and_then(|v| v.as_str()) != Some(BUDGET_TOOL)
+                        && tc
+                            .function
+                            .get("arguments")
+                            .and_then(|a| a.get("__error"))
+                            .is_none()
+                })
+                .collect();
+            let refused = tool_cap_refusals(&counts, max_tool_calls, &mut tool_calls_used);
             let mut real_calls: Vec<ToolCall> = Vec::with_capacity(turn_tool_calls.len());
-            let mut is_budget_call: Vec<bool> = Vec::with_capacity(turn_tool_calls.len());
-            for tc in &turn_tool_calls {
-                let budget =
-                    tc.function.get("name").and_then(|v| v.as_str()) == Some(BUDGET_TOOL);
-                is_budget_call.push(budget);
-                if budget {
+            // Per call: answered in-process (`request_more_steps`, or refused
+            // by the tool-call cap) with this text, or `None` to run it.
+            let mut answered: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
+            for (tc, &refuse) in turn_tool_calls.iter().zip(&refused) {
+                let name = tc
+                    .function
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                if name == BUDGET_TOOL {
                     if !budget_granted_this_step {
                         budget_pending = false;
                         budget_granted_this_step = true;
                         max_steps =
                             (max_steps + BUDGET_EXTENSION_STEPS as i64).min(MAX_STEPS_CEILING);
                     }
+                    // Filled in below, once every grant this step is counted.
+                    answered.push(Some(String::new()));
+                } else if refuse {
+                    let text = tool_cap_refusal(name, max_tool_calls.unwrap_or(0));
+                    // A card for the call the model made, so a client shows it
+                    // was refused rather than silently dropped.
+                    let _ = event_tx.send(SSEEvent {
+                        event_type: SSEEventType::ToolStart,
+                        tool_name: Some(name.to_string()),
+                        tool_args: tc.function.get("arguments").cloned(),
+                        tool_call_id: Some(tc.id.clone()),
+                        session_id: Some(session_id.to_string()),
+                        ..Default::default()
+                    });
+                    let _ = event_tx.send(SSEEvent {
+                        event_type: SSEEventType::ToolFinish,
+                        tool_name: Some(name.to_string()),
+                        tool_result: Some(text.clone()),
+                        tool_call_id: Some(tc.id.clone()),
+                        session_id: Some(session_id.to_string()),
+                        is_error: Some(true),
+                        ..Default::default()
+                    });
+                    answered.push(Some(text));
                 } else {
+                    answered.push(None);
                     real_calls.push(tc.clone());
                 }
             }
@@ -4529,14 +4615,18 @@ impl AgentLoop {
             };
             let mut real_iter = real_results.into_iter();
             let budget_reply = budget_grant_message(max_steps);
-            let tool_results: Vec<String> = is_budget_call
+            let tool_results: Vec<String> = turn_tool_calls
                 .iter()
-                .map(|&budget| {
-                    if budget {
+                .zip(answered)
+                .map(|(tc, answer)| match answer {
+                    None => real_iter.next().unwrap_or_default(),
+                    Some(_)
+                        if tc.function.get("name").and_then(|v| v.as_str())
+                            == Some(BUDGET_TOOL) =>
+                    {
                         budget_reply.clone()
-                    } else {
-                        real_iter.next().unwrap_or_default()
                     }
+                    Some(text) => text,
                 })
                 .collect();
 
@@ -7610,5 +7700,72 @@ mod specialists_toggle_tests {
             about: "Earlier: \"likes short answers\". Also: \"asks for detail\".".into(),
         };
         assert!(!detect_signal_engagement(&tension, "Shall I continue?"));
+    }
+}
+
+#[cfg(test)]
+mod tool_cap_tests {
+    use super::{tool_cap_refusal, tool_cap_refusals};
+
+    #[test]
+    fn no_cap_refuses_nothing_but_still_counts() {
+        let mut used = 0;
+        assert_eq!(
+            tool_cap_refusals(&[true, true, true], None, &mut used),
+            [false; 3]
+        );
+        assert_eq!(used, 3);
+    }
+
+    #[test]
+    fn a_parallel_batch_runs_its_first_calls_and_refuses_the_rest() {
+        let mut used = 0;
+        assert_eq!(
+            tool_cap_refusals(&[true, true, true], Some(2), &mut used),
+            [false, false, true]
+        );
+        assert_eq!(used, 2);
+    }
+
+    #[test]
+    fn the_count_carries_across_steps_of_a_turn() {
+        let mut used = 0;
+        assert_eq!(tool_cap_refusals(&[true], Some(2), &mut used), [false]);
+        assert_eq!(
+            tool_cap_refusals(&[true, true], Some(2), &mut used),
+            [false, true]
+        );
+        assert_eq!(tool_cap_refusals(&[true], Some(2), &mut used), [true]);
+    }
+
+    #[test]
+    fn a_cap_of_zero_refuses_every_call() {
+        let mut used = 0;
+        assert_eq!(
+            tool_cap_refusals(&[true, true], Some(0), &mut used),
+            [true, true]
+        );
+        assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn calls_that_cannot_reach_a_tool_neither_count_nor_are_refused() {
+        let mut used = 0;
+        assert_eq!(
+            tool_cap_refusals(&[false, true, false, true], Some(1), &mut used),
+            [false, false, false, true]
+        );
+        assert_eq!(used, 1);
+    }
+
+    /// The exact words the Harness's refusal reached the model with
+    /// (`trainer/bigtiny.py` denial message behind the engine's denial prefix).
+    #[test]
+    fn the_refusal_matches_the_harness_word_for_word() {
+        assert_eq!(
+            tool_cap_refusal("lean_web_search", 5),
+            "Tool lean_web_search was denied by the user: Tool-call budget reached (5/5). \
+             Stop searching and complete your response now using the evidence already retrieved."
+        );
     }
 }
