@@ -249,18 +249,22 @@ Partner-mode critique moves from `kitty_critique::playbook_on` to `POST /api/cha
   prompts, server), its routes, its supervisor, and the `research` in-process MCP server and its
   registration in `bigtiny::mcp::ensure_builtin_servers`.
 - Add a migration that drops the research tables. `034_research.sql` stays in history.
-- On upgrade, runs still in progress are marked cancelled, and a one-line note goes into their chats.
+- On upgrade, each run still in progress gets a one-line note in its chat, before its ledger is dropped
+  (`040_retire_research.sql`).
 - Kitty's always-ask entry and every UI piece listed in §4 go too.
 
 **The researcher's PDF gap.** `lean_web_scrape` returns a `cached_path` and tells the model to call
 `lean_pdf_read_text` (`plugins/kitty-web/src/scrape.rs:510`), but the built-in `researcher` cannot call it.
 - Add `lean_pdf_read_text`, `lean_file_read`, `lean_doc_read_chunk` and `lean_doc_search` to its
-  `tool_allow`.
+  `tool_allow`, and every other reader the scraper's hints name (the PDF outline, Word and Excel readers). A
+  test reads the hints from `scrape.rs`, so a new hint cannot outrun the list.
 - Add the Harness rule to its prompt: "To read any remote PDF or downloadable document, call
   `lean_web_scrape` first, then pass its returned `cached_path` to `lean_pdf_read_text` (or
   `lean_file_read` for text/JSON). Never pass a URL to those readers."
 - Bump `BUILTIN_VERSION` to 2.
 - Confirm that a delegate's file grants admit the kitty-web cache folder, and add it if they don't.
+  Confirmed, no change: kitty-web caches under the app's plugin home, which is inside the engine's data root
+  (allowed for every session, delegates included) and is kitty-tools' own root.
 
 ---
 

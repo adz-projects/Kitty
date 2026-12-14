@@ -646,8 +646,8 @@ pub fn strip_trailing_thought_seed(messages: &mut Vec<Value>) -> Option<Value> {
 /// Convert a DB row to a message Value.
 /// Join back-to-back assistant messages that are plain text (no tool calls)
 /// into one. Ordinary turns never produce them, but work that posts into a
-/// chat outside a turn does (a deep research run's milestone notes and its
-/// report), and some providers reject two assistant messages in a row.
+/// chat outside a turn does (a cartridge run's deliverable), and some
+/// providers reject two assistant messages in a row.
 /// Deterministic, so the prompt prefix stays byte-identical turn over turn.
 fn merge_adjacent_assistant_text(messages: Vec<Value>) -> Vec<Value> {
     let plain = |m: &Value| {

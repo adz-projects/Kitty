@@ -15,13 +15,11 @@ const MAX_PENDING_AGE: Duration = Duration::from_secs(3600);
 
 /// Tools whose every call goes to a person, whatever the rules, patterns, app
 /// policy or a delegate's `tool_allow` say: the call *is* a question for the
-/// user. `submit_research_plan` asks them to approve, revise or reject a
-/// research plan (`crate::research`); `propose_tidy` a list of chats to
-/// delete (`crate::tidy`); `propose_schedule` a scheduled task
+/// user. `propose_tidy` asks them to approve a list of chats to delete
+/// (`crate::tidy`); `propose_schedule` a scheduled task
 /// (`crate::schedule_draft`); `/ssh`'s three tools (`crate::ssh_draft`), which
 /// the client answers only after it has run what they ask for.
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
-    "submit_research_plan",
     "propose_tidy",
     "propose_schedule",
     "propose_schedule_change",
@@ -926,9 +924,9 @@ mod tests {
     #[tokio::test]
     async fn an_always_ask_tool_beats_allow_rules_and_patterns() {
         let mut mgr = test_manager().await;
-        mgr.config.always_allow_patterns = vec!["submit".into()];
+        mgr.config.always_allow_patterns = vec!["propose".into()];
         let rules = vec![rule_row(None, "always_allow")];
-        let d = mgr.check_tool_call_with_rules("sess-1", "submit_research_plan", &json!({}), &rules);
+        let d = mgr.check_tool_call_with_rules("sess-1", "propose_schedule", &json!({}), &rules);
         assert_eq!(d.action, "needs_approval");
         assert!(!d.from_default_policy);
         let id = d.pending_action_id.unwrap();
@@ -952,7 +950,7 @@ mod tests {
     async fn a_revise_keeps_the_users_message_for_the_waiter() {
         let mut mgr = test_manager().await;
         let id = mgr
-            .create_pending("sess-1", "submit_research_plan", &json!({}), "t")
+            .create_pending("sess-1", "propose_schedule", &json!({}), "t")
             .pending_action_id
             .unwrap();
         let (d, rule) = mgr.record_decision(&id, "revise", Some("  add radio drama "));

@@ -10,7 +10,6 @@ pub mod jobs;
 pub mod mcp_servers;
 pub mod messages;
 pub mod providers;
-pub mod research;
 pub mod schedules;
 pub mod sessions;
 pub mod specialists;
@@ -458,6 +457,59 @@ mod tests {
     use super::{
         execution, hitl_rules, mcp_servers, messages, providers, schedules, sessions, timings,
     };
+
+    /// API 3 retires the research ledger (`040_retire_research.sql`): a run
+    /// still going gets one note in its chat, a finished one none, and the
+    /// tables and the ledger's MCP row go.
+    #[tokio::test]
+    async fn retiring_research_tells_the_chats_of_runs_still_going() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let full = sqlx::migrate!("./migrations");
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = full
+            .migrations
+            .iter()
+            .filter(|m| m.version < 40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        before.run(&pool).await.unwrap();
+
+        for sql in [
+            "INSERT INTO sessions (id, name) VALUES ('going', 'a'), ('over', 'b')",
+            "INSERT INTO research_runs (id, app_id, session_id, brief, status, max_turns) \
+             VALUES ('r1', 'kitty', 'going', 'tea', 'researching', 4), \
+                    ('r2', 'kitty', 'over', 'tea', 'done', 4)",
+            "INSERT INTO mcp_servers (id, name, transport, command) \
+             VALUES ('m1', 'research', 'in_process', 'research'), \
+                    ('m2', 'tidy', 'in_process', 'tidy')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        full.run(&pool).await.unwrap();
+
+        let notes: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT session_id, role, content FROM messages")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((notes[0].0.as_str(), notes[0].1.as_str()), ("going", "assistant"));
+        assert!(notes[0].2.contains("/deepresearch"));
+
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE name LIKE 'research%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let servers: Vec<String> = sqlx::query_scalar("SELECT name FROM mcp_servers")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(servers, ["tidy"]);
+    }
 
     async fn get_test_pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();

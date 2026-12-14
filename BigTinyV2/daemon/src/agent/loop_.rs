@@ -294,19 +294,6 @@ fn withhold_debate_tool(tools: &mut Vec<ToolDefinition>, metadata: &Value) -> us
     before - tools.len()
 }
 
-/// Withhold deep research's ledger tools from every session except one with a
-/// research role, and give that session only its role's tools: turn 0 may
-/// submit a plan, a wave's planner may read and write the ledger, nothing
-/// else may touch it. Returns how many were withheld.
-fn withhold_research_tools(tools: &mut Vec<ToolDefinition>, metadata: &Value) -> usize {
-    use crate::research::server::{tools_for_role, RESEARCH_TOOLS};
-    let role = crate::research::ops::role_from_metadata(metadata);
-    let allowed = tools_for_role(role.as_ref().map(|r| r.role.as_str()));
-    let before = tools.len();
-    tools.retain(|t| !RESEARCH_TOOLS.contains(&t.name.as_str()) || allowed.contains(&t.name.as_str()));
-    before - tools.len()
-}
-
 /// Withhold `/tidy`'s tools from every session that is not tidying: listing
 /// and reading the user's other chats is for a chat the user started a tidy
 /// in, and nothing else. Returns how many were withheld.
@@ -2158,7 +2145,6 @@ impl AgentLoop {
         }
         self.specialists_off = specialists_disabled(&metadata);
         withhold_debate_tool(&mut active_tools, &metadata);
-        withhold_research_tools(&mut active_tools, &metadata);
         withhold_tidy_tools(&mut active_tools, &metadata);
         withhold_schedule_tools(&mut active_tools, &metadata);
         withhold_ssh_tools(&mut active_tools, &metadata);
@@ -6290,7 +6276,7 @@ impl AgentLoop {
             // call even from `shutdown()`. Timing out and falling through to
             // the "denied" branch below fails safe rather than silently
             // auto-executing an unattended tool call.
-            // A call that is itself a question for the user (a research plan)
+            // A call that is itself a question for the user (a proposed task)
             // waits as long as a checkpoint should, not an interruption.
             let wait = {
                 let hitl = self.hitl.lock().await;
@@ -6423,7 +6409,6 @@ Revise what you                          proposed accordingly and call {tool_nam
         // this is the only writer for those as well.
         let needs_session = crate::mcp::builtin::PATHWAY_TOOLS.contains(&tool_name.as_str())
             || crate::specialists::server::SESSION_SCOPED_TOOLS.contains(&tool_name.as_str())
-            || crate::research::server::RESEARCH_TOOLS.contains(&tool_name.as_str())
             || crate::tidy::server::TIDY_TOOLS.contains(&tool_name.as_str())
             || crate::schedule_draft::SCHEDULE_TOOLS.contains(&tool_name.as_str())
             || crate::ssh_draft::SSH_TOOLS.contains(&tool_name.as_str());
@@ -7485,15 +7470,15 @@ mod containment_order_tests {
     #[tokio::test]
     async fn a_revise_answer_returns_the_users_words_without_running_the_tool() {
         let result =
-            answer_pause("submit_research_plan", "revise", Some(" include radio drama ")).await;
-        assert!(result.contains("include radio drama"), "{result}");
-        assert!(result.contains("call submit_research_plan again"), "{result}");
+            answer_pause("propose_schedule", "revise", Some(" every weekday instead ")).await;
+        assert!(result.contains("every weekday instead"), "{result}");
+        assert!(result.contains("call propose_schedule again"), "{result}");
         assert!(!result.contains("error"), "the tool must not have run: {result}");
     }
 
     #[tokio::test]
     async fn a_reject_with_a_reason_passes_the_reason_on() {
-        let result = answer_pause("submit_research_plan", "reject", Some("not now")).await;
+        let result = answer_pause("propose_schedule", "reject", Some("not now")).await;
         assert!(result.contains("denied by the user: not now"), "{result}");
     }
 
@@ -7503,14 +7488,14 @@ mod containment_order_tests {
     async fn an_unattended_run_cannot_answer_an_always_ask_tool() {
         let (mut agent_loop, hitl) = test_loop().await;
         agent_loop.hitl_auto_reject = true;
-        agent_loop.tool_allow = Some(["submit_research_plan".to_string()].into_iter().collect());
+        agent_loop.tool_allow = Some(["propose_schedule".to_string()].into_iter().collect());
         let (tx, _rx) = mpsc::unbounded_channel::<SSEEvent>();
         let sink = dashmap::DashMap::new();
         let result = agent_loop
             .execute_one_tool_call(
                 "sess-1",
                 "tc-1".to_string(),
-                "submit_research_plan".to_string(),
+                "propose_schedule".to_string(),
                 json!({}),
                 &[],
                 Arc::new(Semaphore::new(1)),

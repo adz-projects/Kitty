@@ -119,19 +119,16 @@ fn handle(app: &AppHandle, event: SSEEvent) {
             });
         }
         SSEEventType::ScheduleRun => schedule_run(app, &event),
-        // A deep research run moved on: phase, wave, counts, coverage.
-        SSEEventType::ResearchProgress => {
-            track_research_foreground(
-                event.research_id.as_deref(),
-                event.content.as_deref(),
-            );
+        // A cartridge run moved on: its stage, step, tools and live text.
+        SSEEventType::CartridgeProgress => {
+            track_cartridge_foreground(event.run_id.as_deref(), event.content.as_deref());
             let _ = app.emit(
-                "research://progress",
+                "cartridge://progress",
                 json!({
-                    "research_id": event.research_id,
+                    "run_id": event.run_id,
                     "session_id": event.session_id,
                     "status": event.content,
-                    "detail": event.tool_args,
+                    "run": event.run,
                 }),
             );
         }
@@ -268,7 +265,7 @@ async fn on_pause(
         return;
     };
     let session = session_view(app, &session_id).await;
-    // A call that is itself a question for the user (a research plan) is
+    // A call that is itself a question for the user (a proposed task) is
     // never answered by Kitty, however safe its arguments look.
     let mut decision = if approvals::is_always_ask(&tool_name) {
         Decision::Prompt {
@@ -406,7 +403,7 @@ fn format_approval_body(tool_name: &str, tool_args: &Value) -> String {
     }
 }
 
-fn active_research_set() -> &'static Mutex<HashSet<String>> {
+fn active_cartridge_set() -> &'static Mutex<HashSet<String>> {
     static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -416,10 +413,10 @@ fn active_schedule_set() -> &'static Mutex<HashSet<String>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn is_terminal_research_status(status: &str) -> bool {
+fn is_terminal_cartridge_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "done" | "completed" | "failed" | "cancelled" | "canceled" | "error"
+        "done" | "failed" | "cancelled" | "interrupted"
     )
 }
 
@@ -435,15 +432,17 @@ fn is_terminal_schedule_status(status: &str) -> bool {
     )
 }
 
-fn track_research_foreground(research_id: Option<&str>, status: Option<&str>) {
-    let (Some(id), Some(status)) = (research_id, status) else {
+/// Keeps Android's foreground service up while a cartridge run is going: a
+/// deep research run outlasts any single turn.
+fn track_cartridge_foreground(run_id: Option<&str>, status: Option<&str>) {
+    let (Some(id), Some(status)) = (run_id, status) else {
         return;
     };
     if id.is_empty() {
         return;
     }
-    let mut set = active_research_set().lock().unwrap();
-    if is_terminal_research_status(status) {
+    let mut set = active_cartridge_set().lock().unwrap();
+    if is_terminal_cartridge_status(status) {
         if set.remove(id) {
             #[cfg(target_os = "android")]
             crate::android::turn_service::release();
@@ -477,7 +476,7 @@ fn track_schedule_foreground(key: Option<&str>, status: Option<&str>) {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn clear_background_guards() {
-    active_research_set().lock().unwrap().clear();
+    active_cartridge_set().lock().unwrap().clear();
     active_schedule_set().lock().unwrap().clear();
     #[cfg(target_os = "android")]
     crate::android::turn_service::reset_all();

@@ -121,19 +121,6 @@ pub async fn connect(
             })
             .await
         }
-        "research" => {
-            // Deep research's ledger tools (`crate::research::server`). Like
-            // `specialists` it reaches back into the daemon, for the pool; the
-            // orchestrator only sizes the frontier, so a host without one
-            // still connects.
-            MCPServerClient::connect_in_process(server_id, |stream| async move {
-                let server = crate::research::server::ResearchServer::new(pool, orchestrator);
-                if let Err(e) = server.serve_in_process(stream).await {
-                    tracing::error!("research in-process server exited with error: {e}");
-                }
-            })
-            .await
-        }
         "tidy" => {
             // `/tidy`'s proposal and reading tools (`crate::tidy::server`),
             // withheld from every chat that is not tidying.
@@ -220,14 +207,13 @@ fn env_map(env: Option<&serde_json::Value>) -> HashMap<String, String> {
 
 /// Every registered built-in name, for callers that want to validate a
 /// configured name before attempting a connect.
-pub const BUILTIN_SERVERS: [&str; 10] = [
+pub const BUILTIN_SERVERS: [&str; 9] = [
     "kitty-tools",
     "kitty-web",
     "kitty-wasm",
     "pathway",
     "memorabilia",
     "specialists",
-    "research",
     "tidy",
     "schedule",
     "ssh",

@@ -79,7 +79,9 @@ denial. The resulting `hitl_resolved` event carries the decision in `content`
 and the message in `reason`.
 
 **Always-ask tools** (2.8.0). Some calls are themselves questions for the user:
-`submit_research_plan`, plus any name in `hitl.always_ask_tools`. Every call
+`propose_tidy`, `propose_schedule`, `propose_schedule_change`, `ssh_inspect`,
+`propose_ssh_plan` and `run_ssh_script`, plus any name in
+`hitl.always_ask_tools`. Every call
 pauses, whatever stored rules, allow patterns, the app's automatic approval or
 a delegate's `tool_allow` say, and waits up to 24 hours instead of the usual
 hour. A delegate cannot answer one: it refuses as for any approval.
@@ -257,104 +259,13 @@ chat's stream when it has one: `run_id`, `session_id` (the chat), `content`
 at each stage, step and tool call, at most every 400 ms for text, and when it
 ends.
 
-## Deep research (2.8.0)
+## Deep research (removed in API 3)
 
-Retiring: `/deepresearch` is now the `deepresearch` cartridge, and these routes
-go in the next step of API 3.
-
-A brief turned into a sourced deliverable over a budget of **turns**, default
-4: research waves, then a critique and a write-up, which are always kept
-back. So 4 turns are 2 waves, and the range is 3–20.
-
-| Route | Notes |
-|---|---|
-| `POST /api/research` | `{session_id, brief, max_turns?}` to `{research_id, status, max_turns, instructions}`; **409** while the chat has a run in progress |
-| `GET /api/research/{id}` | the run (below) plus `contract` and `plan_markdown` |
-| `GET /api/research/{id}/entries` | `?kind`; the ledger: `{seq, wave, kind, status, cells, sections, entry}` |
-| `POST /api/research/{id}/cancel` | stops the step and delegates in flight; the ledger stays |
-| `GET /api/apps/me/research` | `?session_id&limit`; `{runs}`, newest first |
-
-**How a run goes.** Starting one runs nothing. Send the `instructions` with
-the brief as an ordinary turn on that chat (turn 0). That turn calls
-`submit_research_plan`, an always-ask tool, so it pauses for the user:
-
-- `allow` starts the run.
-- `revise` with a `message` sends the user's words back, and the model submits
-  a revised plan.
-- `reject` ends turn 0. A run whose turn 0 ends with no approved plan is
-  cancelled.
-
-After approval the daemon drives the run in the background, surviving the
-client:
-
-- **Each wave:** a planner on a fresh child session reads a bounded projection
-  of the ledger, not a transcript. It records leads, sets a frontier, and the
-  frontier's tasks run as parallel delegates. These are the `researcher`,
-  `summarizer` and `analyst` definitions, answering in one report shape.
-- **The critique:** one or two critics. The second runs on a different model
-  when one is eligible. Gaps they name get one targeted search.
-- **The write-up:** written section by section from each section's slice of
-  the ledger, checked mechanically (every `[L#]` must be a usable finding),
-  checked against the cited evidence, rewritten once, then numbered against a
-  source list.
-
-The report is appended to the chat as an assistant message and saved as
-`<chat_dir>/outputs/<slug>.md`. A `.docx` is saved too when the plan asks for
-Word.
-
-**The ledger is append-only.** It holds entries of these kinds: `finding`,
-`source`, `question`, `lead`, `dead_end`, `entity`, `defect` and `task`. What
-became of an entry (`answered`, `pursued`, `duplicate`, `disputed`,
-`superseded`, `resolved`) is derived from links.
-
-**Every frontier is held to a rule.** Once there are findings, the wave must
-record leads drawn from them (`derived_from`), at least one of them a
-productive tangent. The frontier must carry a tangent task, and once leads
-exist, at least half its tasks must pursue one. `research_set_frontier`
-refuses a frontier that breaks this, saying why.
-
-**Progress.** `research_progress` events go on the app stream and the chat's
-stream:
-
-- `research_id` names the run.
-- `content` is its status: `planning`, `researching`, `critiquing`, `writing`,
-  `done`, `failed` or `cancelled`.
-- `tool_args` carries the detail: `turns_used`, `max_turns`, `waves`,
-  `findings`, `sources`, `open_questions`, `open_leads`, `tangents_paid_off`,
-  `coverage` per cell, `steps` with their sessions, the current `step`, and
-  `tokens_used`.
-
-While a step runs, the daemon also publishes every 10 s, and after each
-researcher reports, with an `activity` object in the detail:
-
-- `step` and `step_started_ms`.
-- `last_activity_ms`: the latest message saved by any session working for
-  the run.
-- `stall_after_secs`: one delegate's time limit plus two minutes. Silence
-  longer than that means the run may be stuck.
-- `workers`: each planner or delegate with a turn in progress
-  (`session_id`, `label`, `doing`, `started_ms`, `last_ms`). `doing` is its
-  latest tool call in words, such as `searching: …` or `reading sos.ca.gov`.
-
-`GET /api/research/{id}` returns the same `activity` for a live run.
-
-A researcher's findings are written to the ledger as soon as it reports, not
-at the end of its wave.
-
-**Milestone notes.** After each wave and after the critique, the daemon
-appends a short assistant message to the chat. It says what the wave did
-(tasks, leads followed, tangents, new findings and sources, tasks that ran out
-of time), the coverage so far, a few new findings and what comes next. The
-`research_progress` event that follows carries `step: "wave_done"` (with
-`wave`) or `"critique_done"`. When the chat's history is built for a model,
-back-to-back assistant messages without tool calls are joined into one.
-
-A run interrupted by a restart resumes at its next step. One still waiting for
-plan approval is cancelled.
-
-The ledger tools reach the model through the in-process `research` MCP server,
-which an app registers like `specialists`. The daemon withholds them from every
-session without a research role.
+The ledger research system of 2.8.0 is gone: `/api/research*`,
+`/api/apps/me/research`, the `research_progress` event, the
+`submit_research_plan` tool and the in-process `research` MCP server. Deep
+research is the `deepresearch` cartridge (above). On upgrade, a run that was
+still going gets a note in its chat saying so, and its ledger is dropped.
 
 ## Admin
 
@@ -431,7 +342,9 @@ Built-ins (`researcher`, `summarizer`, `locator`, `extractor`, `analyst`) are
 seeded by the daemon and shared by every app: **403** to modify or delete. A
 built-in row stored from an older definition (`builtin_version` below the
 engine's) is refreshed at start-up, keeping its `enabled` flag (2.3.0; before
-it, an install kept its first definitions forever).
+it, an install kept its first definitions forever). Since API 3 (version 2)
+the `researcher` can read what `lean_web_scrape` downloads: the PDF, Word,
+Excel and text readers on its `cached_path`, and the extract-once cache.
 POSTing one's name creates your own definition that shadows it for you alone;
 deleting that reverts to the built-in.
 
