@@ -72,7 +72,7 @@ The deliverable was the turn's final text, written after the last tool call. All
 
 This is a superset of the Harness's `cartridge-spec.md`, so a Harness cartridge needs only the new tables.
 The Harness's fixed `mode` values ("direct", "research", "critique") become an explicit list of **stages**.
-That is how one runner covers every shape tested so far, and the shapes still to come. The full spec goes in
+That is how one runner covers every shape tested so far, and the shapes still to come. The full spec is in
 `docs/CARTRIDGES.md` and replaces `cartridge-spec.md` as the reference. The Harness keeps a copy.
 
 ```toml
@@ -92,7 +92,7 @@ thinking_effort = "high"
 memory = "off"
 folder = "none"
 
-[variants.oneshot]                     # the first variant is the default
+[variants.oneshot]                     # [command].default_variant names the default
 stages = ["oneshot"]
 
 [variants.multishot]
