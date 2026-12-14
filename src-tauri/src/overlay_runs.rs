@@ -34,6 +34,12 @@ const UNOPENED_BUFFER_TTL: Duration = Duration::from_secs(60);
 /// to persisted session replay.
 const OPENED_BUFFER_TTL: Duration = Duration::from_secs(300);
 
+/// The cartridge an overlay prompt runs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverlayCartridge {
+    pub command: String,
+}
+
 /// Payload sent by the minimal Concept D overlay on Submit.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OverlayPromptRequest {
@@ -52,10 +58,10 @@ pub struct OverlayPromptRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub debate: Option<bool>,
+    /// A cartridge command (`/critique`, `/deepresearch`, ...): `text` is
+    /// what follows the command, and the chat runs it rather than a turn.
     #[serde(default)]
-    pub research: Option<crate::bigtiny::research::ResearchArgs>,
-    #[serde(default)]
-    pub critique: Option<String>,
+    pub cartridge: Option<OverlayCartridge>,
     #[serde(default)]
     pub tidy: Option<bool>,
     #[serde(default)]
@@ -160,13 +166,12 @@ fn build_attachment_signature(req: &OverlayPromptRequest) -> String {
     doc_labels.sort();
     let image_count = req.images.as_ref().map(|i| i.len()).unwrap_or(0);
     let slash_sig = format!(
-        "db:{},rs:{},cr:{},td:{},sc:{},ss:{}",
+        "db:{},ct:{},td:{},sc:{},ss:{}",
         req.debate.unwrap_or(false),
-        req.research
+        req.cartridge
             .as_ref()
-            .map(|r| r.max_turns.map(|t| t.to_string()).unwrap_or_else(|| "default".into()))
+            .map(|c| c.command.as_str())
             .unwrap_or_default(),
-        req.critique.as_deref().unwrap_or(""),
         req.tidy.unwrap_or(false),
         req.schedule.unwrap_or(false),
         req.ssh.unwrap_or(false),
@@ -1266,11 +1271,7 @@ pub async fn submit_overlay_prompt(app: AppHandle, req: OverlayPromptRequest) ->
         || req.documents.as_ref().is_some_and(|d| !d.is_empty())
         || req.images.as_ref().is_some_and(|i| !i.is_empty());
     let has_slash_command = req.debate.unwrap_or(false)
-        || req.research.is_some()
-        || req
-            .critique
-            .as_deref()
-            .is_some_and(|s| crate::bigtiny::critique::Stage::parse(s).is_some())
+        || req.cartridge.is_some()
         || req.tidy.unwrap_or(false)
         || req.schedule.unwrap_or(false)
         || req.ssh.unwrap_or(false);
@@ -1446,6 +1447,23 @@ async fn execute_recorded_submission(
         raw_paths = staged_files;
     }
 
+    // A cartridge command runs in the new chat instead of a turn: the engine
+    // stores the request there and reports the run, which the chat's window
+    // picks up when it opens.
+    if let Some(cartridge) = req.cartridge {
+        let client = crate::bigtiny::client::ensure_client(app)?;
+        let args = crate::bigtiny::cartridges::StartArgs {
+            command: cartridge.command,
+            text: req.text,
+            documents: req.documents.unwrap_or_default(),
+            attached_paths: raw_paths,
+            variant: None,
+        };
+        crate::bigtiny::cartridges::start(&client, &session_id, args).await?;
+        crate::windows::focus_or_open_session(app, &session_id).await;
+        return Ok(());
+    }
+
     let mut documents = req.documents.unwrap_or_default();
     let attached_paths_opt = (!raw_paths.is_empty()).then_some(raw_paths.clone());
 
@@ -1496,40 +1514,6 @@ async fn execute_recorded_submission(
     } else {
         None
     };
-    let debate_panel = match req
-        .critique
-        .as_deref()
-        .and_then(crate::bigtiny::critique::Stage::parse)
-    {
-        Some(stage) => {
-            let turn = crate::bigtiny::critique::prepare(
-                app,
-                &session_id,
-                stage,
-                &req.text,
-                &documents,
-                &raw_paths,
-            )
-            .await;
-            documents.extend(turn.playbook);
-            turn.panel
-        }
-        None => debate_panel,
-    };
-    if let Some(args) = req.research {
-        let client = crate::bigtiny::client::ensure_client(app)?;
-        let started = crate::bigtiny::research::start(&client, &session_id, &req.text, &args)
-            .await
-            .map_err(|e| {
-                tracing::warn!("deep research start for {session_id}: {e}");
-                if e.contains("already has a research run") {
-                    "This chat already has a deep research run in progress.".to_string()
-                } else {
-                    "Could not start deep research.".to_string()
-                }
-            })?;
-        documents.push(crate::bigtiny::research::instructions_document(&started));
-    }
     if req.tidy.unwrap_or(false) {
         let doc = crate::bigtiny::tidy::prepare(app, &session_id, &req.text)
             .await

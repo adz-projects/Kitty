@@ -3,7 +3,6 @@ import { ipc } from '@/lib/ipc';
 import type { ProviderView, Specialist, SpecialistRun } from '@/lib/types';
 import { setupTitle } from '@/components/settings/setups/setupUtils';
 import { DelegateRunRow } from './DelegateRunRow';
-import { CritiquePanel } from './CritiquePanel';
 import { DebatePanel } from './DebatePanel';
 import { Modal } from '@/components/shared/Modal';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
@@ -588,17 +587,12 @@ export function Specialists() {
             />
             Offer this specialist to the model
           </label>
-          {/* Kitty's own two specialists carry settings of their own, kept
+          {/* Kitty's own debater carries settings of its own, kept
               with them rather than as panels of the Specialists page. They
               save on their own; Save below is for the specialist. */}
           {editing !== 'new' && editing.name === 'debater' && (
             <div className="specialist-extra">
               <DebatePanel />
-            </div>
-          )}
-          {editing !== 'new' && editing.name === 'critic' && (
-            <div className="specialist-extra">
-              <CritiquePanel />
             </div>
           )}
           <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12 }}>

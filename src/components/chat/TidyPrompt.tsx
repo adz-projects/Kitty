@@ -164,7 +164,7 @@ export function TidyPrompt({
       {error && <div className="chat-error">{error}</div>}
       {revising ? (
         <>
-          <label className="research-plan-notes">
+          <label className="proposal-notes">
             <span className="muted">What should change?</span>
             <textarea
               value={notes}

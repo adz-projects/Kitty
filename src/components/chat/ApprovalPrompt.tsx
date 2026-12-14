@@ -1,7 +1,5 @@
 import type { PendingApproval } from '@/lib/types';
 import { useApprovalStore } from '@/stores/approvalStore';
-import { RESEARCH_PLAN_TOOL } from '@/lib/research';
-import { ResearchPlanPrompt } from './ResearchPlanPrompt';
 import { SCHEDULE_CHANGE_TOOL, SCHEDULE_TOOL } from '@/lib/schedule';
 import { ScheduleChangePrompt, SchedulePrompt } from './SchedulePrompt';
 import { SSH_INSPECT_TOOL, SSH_PLAN_TOOL, SSH_RUN_TOOL } from '@/lib/ssh';
@@ -38,9 +36,6 @@ export function ApprovalPrompt({
   /** Inline in its chat (card chrome) rather than inside a dialog. */
   inline?: boolean;
 }) {
-  if (approval.tool_name === RESEARCH_PLAN_TOOL) {
-    return <ResearchPlanPrompt approval={approval} inline={inline} />;
-  }
   if (approval.tool_name === SCHEDULE_TOOL) {
     return <SchedulePrompt approval={approval} inline={inline} />;
   }

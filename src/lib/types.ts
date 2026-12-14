@@ -52,8 +52,6 @@ export interface Config {
       needed for a change here to take effect. */
   summarizer: SummarizerSettings;
   specialists: SpecialistSettings;
-  /** `/critique` (Rust `config::CritiqueSettings`). */
-  critique: { author_context: string };
   /** BigTiny context-window/compaction budget settings — relayed as
       `BIGTINY_TOKEN_MANAGEMENT__*` env vars at spawn time (Rust
       `Config::token_management`, mirrors `bigtiny/config.py`'s
@@ -101,7 +99,8 @@ export interface MemoryStats {
 }
 
 // --- Decision model (lifecycle::decider) ---
-export type DeciderFeature = 'tool_gating' | 'ingest_gate' | 'page_classify' | 'shell_screen';
+export type DeciderFeature =
+  'tool_gating' | 'ingest_gate' | 'page_classify' | 'shell_screen' | 'cartridge_variant';
 
 /** Mirrors `config::DeciderSettings`. An empty `url` means no decision model. */
 export interface DeciderSettings {
@@ -1018,7 +1017,7 @@ export interface TextDeltaEvent {
 /** `chat://user-message`: a (replayed) user turn, as typed, with the chips of
     what it carried. */
 export interface UserMessageEvent extends TextDeltaEvent {
-  attachments?: { name: string; kind: 'file' | 'document' | 'image' | 'debate' | 'critique' }[];
+  attachments?: { name: string; kind: 'file' | 'document' | 'image' | 'debate' }[];
 }
 
 export interface ToolCallEvent {
@@ -1159,8 +1158,8 @@ export interface OverlayPromptRequest {
   thinking_effort?: string | null;
   cwd?: string | null;
   debate?: boolean | null;
-  research?: { max_turns: number | null } | null;
-  critique?: 'start' | 'continue' | null;
+  /** A cartridge command: `text` is what follows it. */
+  cartridge?: { command: string } | null;
   tidy?: boolean | null;
   schedule?: boolean | null;
   ssh?: boolean | null;

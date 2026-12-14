@@ -42,7 +42,7 @@ function ReviseBox({
   const [notes, setNotes] = useState('');
   return (
     <>
-      <label className="research-plan-notes">
+      <label className="proposal-notes">
         <span className="muted">What should change?</span>
         <textarea
           value={notes}
@@ -120,7 +120,7 @@ export function SshPlanPrompt({
           {plan.findings && (
             <details>
               <summary>What it found</summary>
-              <div className="research-plan-body">
+              <div className="proposal-body">
                 <MarkdownBlocks text={plan.findings} />
               </div>
             </details>

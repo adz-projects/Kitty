@@ -23,6 +23,12 @@ export const DECIDER_FEATURES: { id: DeciderFeature; label: string; blurb: strin
     blurb:
       'Holds a risky shell command for your approval that Kitty would otherwise run; it only ever adds a prompt.',
   },
+  {
+    id: 'cartridge_variant',
+    label: 'Commands: which kind of run',
+    blurb:
+      'Runs /deepresearch in several stages, or /critique with fact-checking, when your words ask for it without the keyword.',
+  },
 ];
 
 /** Thresholds the user can override, with what each one means. */
@@ -31,6 +37,7 @@ export const DECIDER_THRESHOLDS: { key: string; label: string }[] = [
   { key: 'tool_gating_add', label: 'Tool gating: add a group mid-chat at P ≥' },
   { key: 'page_classify_min', label: 'Page check: act on a label at P ≥' },
   { key: 'shell_screen_flag_at', label: 'Shell screen: ask before running at P(risky) ≥' },
+  { key: 'cartridge_variant_min', label: 'Commands: run the other kind at P ≥' },
 ];
 
 /** The page check runs inside kitty-web, whose counters the engine doesn't

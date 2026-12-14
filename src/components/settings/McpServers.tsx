@@ -27,9 +27,9 @@ const HIDDEN_SERVER_NAMES = new Set([
   // by `ensure_builtin_servers` like the rest of this set, and configured
   // under Settings -> Specialists rather than as an editable MCP card.
   'specialists',
-  // Memorabilia is switched on and off under Settings -> Memorabilia, and the
-  // deep-research tools are a fixed part of the app: neither is a server to
-  // manage here.
+  // Memorabilia is switched on and off under Settings -> Memorabilia. The
+  // old deep-research server is retired (`RETIRED_BUILTINS`), and stays
+  // hidden until Kitty has removed its row.
   'memorabilia',
   'research',
   'tidy',

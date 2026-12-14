@@ -3,13 +3,26 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 // The composer reaches the backend only through `ipc` and Tauri's event
-// listener; neither is needed to type into it.
-vi.mock('@/lib/ipc', () => ({
-  ipc: new Proxy({}, { get: () => vi.fn(() => Promise.resolve(null)) }),
-  pickFiles: vi.fn(),
-}));
+// listener; neither is needed to type into it, except the engine's own
+// commands, which it lists.
+vi.mock('@/lib/ipc', async () => {
+  const { CATALOG } = await import('@/lib/cartridges.fixture');
+  return {
+    ipc: new Proxy(
+      {},
+      {
+        get: (_t, name) => vi.fn(() => Promise.resolve(name === 'listCartridges' ? CATALOG : null)),
+      }
+    ),
+    pickFiles: vi.fn(),
+    onCartridgeProgress: vi.fn(() => Promise.resolve(() => {})),
+    onConfigChanged: vi.fn(() => Promise.resolve(() => {})),
+  };
+});
 
 import { Composer } from './Composer';
+import { CATALOG } from '@/lib/cartridges.fixture';
+import { useCartridgeStore } from '@/stores/cartridgeStore';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -50,6 +63,7 @@ beforeEach(() => {
   document.body.appendChild(host);
   root = createRoot(host);
   onSend = vi.fn();
+  useCartridgeStore.setState({ catalog: CATALOG });
   act(() => {
     root.render(<Composer onSend={onSend} onStop={() => {}} disabled={false} />);
   });
@@ -65,8 +79,8 @@ describe('slash command suggestions', () => {
     expect(options()).toEqual([]);
     type('/');
     expect(options()).toEqual([
-      '/deepresearch',
       '/critique',
+      '/deepresearch',
       '/debate',
       '/schedule',
       '/ssh',

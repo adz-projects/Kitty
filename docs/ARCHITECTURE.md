@@ -45,7 +45,8 @@ lib.rs (app setup, window creation, generate_handler! list;
   │       ├─► wake_task.rs        the Windows task that wakes the PC for it  [desktop]
   │       ├─► embedding.rs        is the embedding model on disk
   │       └─► app_events.rs       the /api/apps/me/events listener: approvals,
-  │                                schedule runs, session titles
+  │                                schedule runs, session titles, cartridge
+  │                                runs (`cartridge://progress`)
   │
   ├─► approvals.rs                           which tool calls are answered
   │                                           automatically, the "always allow"
@@ -60,12 +61,10 @@ lib.rs (app setup, window creation, generate_handler! list;
   │                     parsed back for replay
   │     debate.rs      `/debate`: the moderator brief and the panel armed for
   │                     the turn (pasted items saved to <chat>/debate/)
-  │     critique.rs    `/critique`: the editor's playbook (from the
-  │                     `kitty-critique` crate) on the first turn, the panel
-  │                     armed on the answer to its brief; guides and pasted
-  │                     drafts written to <chat>/critique/
-  │     research.rs    `/deepresearch`: starts an engine research run, whose
-  │                     turn-0 instructions ride with the brief; reads/stops runs
+  │     cartridges.rs  the engine's cartridge commands (`/critique`,
+  │                     `/deepresearch`, ...): lists them, starts a run with
+  │                     attached files read to text (`kitty-doc`), reruns one
+  │                     as another variant, lists and stops a chat's runs
   │     schedule.rs    `/schedule`: marks the chat, sends the brief (date, folders,
   │                     existing tasks, rules); checks a `propose_schedule` plan
   │                     (calendar rule or interval, in words) and saves it on
@@ -75,8 +74,9 @@ lib.rs (app setup, window creation, generate_handler! list;
   │                     runs `ssh_inspect` reads unasked, the plan card, and
   │                     approved scripts (copy + log in <chat>/ssh-runs/), then
   │                     records each result for the engine's tool
-  │     kitty_specialists.rs  the `debater` and `critic` specialists, and extractor/analyst
-  │                     switched off for Kitty (once, after each MCP self-heal)
+  │     kitty_specialists.rs  the `debater` specialist, the old `critic` deleted, and
+  │                     extractor/analyst switched off for Kitty (once, after
+  │                     each MCP self-heal)
   │     providers.rs   sync every setup's card into the engine (one row each)
   │     specialists.rs, mcp.rs (bundled servers self-heal), pathway.rs,
   │     memorabilia.rs, effort/ (ladder, detect), vision.rs, context_window.rs
@@ -254,9 +254,34 @@ binaries match their source.
   sandbox.
 
 Two plugins are plain libraries, linked rather than run: **`kitty-doc`** (the
-document code, under kitty-tools and in Bacon) and **`kitty-critique`**, the
-`/critique` playbook: its genre guides are markdown files (`packs/`), built
-into the crate and written to the chat's folder for the critic delegates.
+document code, under kitty-tools, in Bacon, and in Kitty itself, which reads an
+attached file to text for a cartridge run) and **`kitty-critique`**, the old
+`/critique` playbook, which only Bacon still links until it moves to the
+cartridge route.
+
+## Cartridges
+
+`/critique` and `/deepresearch` are **cartridges**: commands the engine runs
+from a definition (`BigTinyV2/cartridges/<id>/`, spec in
+`docs/CARTRIDGES.md`) rather than code in either app. Kitty knows none of them
+by name:
+
+- **The command list** comes from the engine (`list_cartridges`, cached in
+  `stores/cartridgeStore.ts`, refetched on `config://changed`) and is merged
+  into the composer's own commands (`lib/slashCommands.ts`); the hint says
+  what the command takes and how to ask for its other variant
+  (`lib/cartridges.ts`).
+- **Sending** a cartridge command starts a run instead of a turn
+  (`start_cartridge` → `POST /api/chat/{id}/cartridge`). Pasted chips go as
+  documents, attached files are read to text first, and the message Kitty
+  composes (`turn_text::compose`) is what the chat stores, so the chips come
+  back on reload. The overlay starts the run in a new chat and opens it.
+- **`CartridgeRunCard`** follows `cartridge://progress`: the variant and why
+  it was chosen, the stages, what the current stage is writing, time since
+  its last activity, Watch (the stage's own session) and Stop; at the end it
+  reloads the chat once for the deliverable and offers the other variant
+  (`rerun_cartridge`). The chat takes no turn while a run is going, and
+  Regenerate on a deliverable reruns it.
 
 The two memory engines — behavioural (`plugins/adaptive-pathway_rust`) and
 factual (`plugins/memorabilia_rust`) — are linked into the engine and hosted per

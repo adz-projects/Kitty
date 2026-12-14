@@ -25,7 +25,6 @@ pub struct DebateTurn {
 }
 
 /// A panel host with what the moderator should know to choose between them.
-/// Shared with `/critique` (`bigtiny::critique`), which arms the same panel.
 pub(crate) struct Seat {
     pub(crate) host: PanelHost,
     /// 0–100 from the OpenRouter catalog, when it knows the model.

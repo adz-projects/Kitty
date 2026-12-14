@@ -19,7 +19,8 @@ one click (`commands/v1_import.rs`). Features exist only in V2.
 **The engine is shared.** Other apps (a research pipeline, an AI notebook)
 attach to the same V2 engine on desktop, each with its own sessions, providers,
 MCP servers and schedules. Changes Kitty needs in V2 are therefore additive and
-app-scoped, and V2 stays on the 2.x line.
+app-scoped. The one deliberate break is the `bigtinyv3` branch (API version 3:
+cartridges, the research ledger retired), renamed when it is feature-complete.
 
 **Local inference is LiteRT linked into the engine** (`BigTinyV2/daemon/src/litert/`),
 not llama.cpp and not Ollama. There is **no local chat** — chat always goes to
@@ -76,7 +77,7 @@ module map**; this file plus that one are the spec.
 ## The engine API this app consumes
 
 - **Desktop**: Kitty reads the engine's handshake file, checks the process is a
-  V2 engine of a compatible API version (2), and spawns one under a lock only
+  V2 engine of a compatible API version (3), and spawns one under a lock only
   when none is running. It registers once as the app `kitty` and keeps the
   issued **app key** in the Credential Manager; every call sends it as
   `X-API-Key`. A lost key is reclaimed with the handshake's registration token
@@ -89,8 +90,9 @@ module map**; this file plus that one are the spec.
 - **Routes**: plain REST plus SSE streams — the chat turn
   (`POST /api/chat/{id}/send`, `/stream` to follow a turn running elsewhere)
   and the app-scoped event stream (`GET /api/apps/me/events`: approvals,
-  schedule runs, titles). Both send keepalives every 15 s. Route families:
-  sessions (`/api/chat/...`), search, providers, MCP servers, specialists,
+  schedule runs, titles, cartridge runs). Both send keepalives every 15 s.
+  Route families: sessions (`/api/chat/...`), search, providers, MCP
+  servers, specialists, cartridges (`/api/cartridges`, `/api/cartridge-runs`),
   schedules, HITL rules, memory (`/api/pathway/*`, `/api/memorabilia/*`),
   per-app plugins and data (`/api/apps/me/...`: plugins, pending approvals,
   V1 import, purge). All paths live in `src-tauri/src/bigtiny/` and the
@@ -162,7 +164,8 @@ binaries still match their source (CI runs it). Full detail in
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
-  kitty-tools at the old paths and linked directly by Bacon. Its PDF page
+  kitty-tools at the old paths and linked directly by Bacon, and by Kitty to
+  read an attached file for a cartridge run. Its PDF page
   renderer is a default feature that kitty-tools turns off.
 
   Every paged reader (`lean_file_read`, `lean_word_read_text`,
@@ -232,7 +235,8 @@ engine-managed) and why mixing them is a bug.
   collects reports with `await_specialists`, and a turn cannot end until every
   ticket is collected (`docs/VERSIONS.md`, 0.10.7). Desktop only.
   Kitty switches off the `extractor` and `analyst` built-ins for itself and
-  defines a `debater` and a `critic` (`bigtiny/kitty_specialists.rs`). A message starting
+  defines a `debater` (`bigtiny/kitty_specialists.rs`); the old `critic` is
+  deleted once. A message starting
   `/debate` (`bigtiny/debate.rs`) makes the chat's model a moderator: Kitty
   adds a brief to the turn and arms a panel of hosts for that turn alone —
   Settings → Specialists → Debate panel, any model a provider lists, else the
@@ -240,45 +244,35 @@ engine-managed) and why mixing them is a bug.
   specialist tag and the denylist. Round 1 runs in parallel, later rounds one
   speaker at a time in a random order (`debate_order`). With one model, or
   without `/debate`, the chat's model voices every persona itself.
-- **Writing critique** (`bigtiny/critique.rs`, the `plugins/kitty-critique`
-  library, `CritiquePanel`). A message starting `/critique [options]` with a
-  draft attached or pasted makes the chat's model an editor. It proposes a
-  brief (genre, reader, purpose, stage, a preservation lock) and stops; the
-  user's answer runs the critique. The run maps every paragraph's jobs (the
-  multivalence map), applies the genre's anatomy and lenses as parallel
-  `critic` delegates on the Debate panel's hosts (or alone, without
-  specialists), fact-checks only when asked, triages into four buckets,
-  sketches the top fixes two ways, and writes the memo. Genre packs (op-ed,
-  essay, academic, memo after *Writing for Busy Readers*, proposal, other)
-  are markdown in the crate, which Bacon can link. `docs/VERSIONS.md` has the
-  turn mechanics.
-- **Deep research** (`bigtiny/research.rs`, `commands/research.rs`,
-  `lib/research.ts`, `ResearchPlanPrompt`, `ResearchProgressCard`; engine
-  `BigTinyV2/daemon/src/research/`). A message starting
-  `/deepresearch [turns=N]` runs a brief to a sourced deliverable over N
-  turns (default 4). Turn 0 drafts a plan: deliverable, outline, coverage
-  cells, first questions, budget. The plan is put to the user through the
-  approval system (`submit_research_plan` is an always-ask tool), with
-  Approve, Revise and Reject, where Revise sends the user's words back to the
-  model.
+- **Cartridges** (`bigtiny/cartridges.rs`, `commands/cartridges.rs`,
+  `lib/cartridges.ts`, `stores/cartridgeStore.ts`, `CartridgeRunCard`; engine
+  `BigTinyV2/daemon/src/cartridges/`, definitions in `BigTinyV2/cartridges/`,
+  spec `docs/CARTRIDGES.md`, plan `docs/HARNESS_ADOPTION_PLAN.md`). A
+  cartridge is a slash command the engine runs from a definition: a persona,
+  stages with their prompts, tools and limits, and variants. Kitty knows
+  none by name: the composer's command list and hint come from
+  `GET /api/cartridges`, refetched on `config://changed`. The two built-ins
+  were tuned in the Harness and reproduce its tested conditions exactly
+  (prompts copied byte for byte by `scripts/sync_cartridges.py`, checked by
+  conformance tests):
+  - **`/critique`** — a developmental critique of a pasted or attached draft,
+    in one pass with no tools. Asking for fact-checking ("fact-check" and
+    the like) runs the `factcheck` variant, which may search the web.
+  - **`/deepresearch`** — a sourced report in one pass by default. Asking for
+    a multishot or especially thorough run runs `multishot`: two search waves,
+    then a clean-slate write-up. The report also lands in `outputs/`.
 
-  The engine then drives the run in the background:
-  - **Waves:** a planner on a fresh session reads a projection of an
-    append-only ledger. It records leads read out of the findings, at least
-    one a productive tangent, and sets a frontier. The frontier's tasks run
-    as parallel `researcher`, `summarizer` and `analyst` delegates. `analyst`
-    is used here even though Kitty retires it from chats.
-  - **Critique:** an adversarial pass, on a second model when one is
-    eligible, whose gaps get one targeted search.
-  - **Write-up:** written section by section and citation-checked. The
-    report lands in the chat and in `outputs/`.
-
-  The card above the composer shows the phase, each planner's and
-  researcher's current action (with Watch, which opens its chat), the time
-  since the last activity (warning when that passes the stall threshold),
-  coverage, and Stop. The engine posts a short note in the chat after each
-  wave and after the critique. No local compute, and memorabilia is not
-  involved.
+  A command starts a run instead of a turn (`start_cartridge`): pasted chips
+  go as documents and attached files are read to text by Kitty (`kitty-doc`),
+  since a stage has no folder. The engine picks the variant from trigger
+  words, else from the decision model when it is confident
+  (`cartridge_variant`), else the default, and runs each stage in a child
+  session with memory off. `CartridgeRunCard` shows the variant and why, the
+  stages, the live text, time since the last activity, Watch and Stop; then
+  the chat reloads with the deliverable and the card offers the other
+  variant (`rerun_cartridge`). A web variant without a Brave key gets a
+  notice: every tested run used Brave. The chat takes no turn while a run
+  goes, and Regenerate on a deliverable reruns it. Desktop and Android.
 - **Tidy** (`bigtiny/tidy.rs`, `commands/tidy.rs`, `lib/tidy.ts`,
   `TidyPrompt`; engine `BigTinyV2/daemon/src/tidy/`). Desktop only. A message
   starting `/tidy [wishes]` makes Kitty grade every chat from its figures
@@ -630,7 +624,7 @@ Acceptance: exporting a session that mixes reasoning, tool calls, and plain turn
 ## Known risks & decided fallbacks
 
 - **A hotkey can be taken by another app** (Alt+Space and PowerToys) → registration failure is reported in the hub with a "Choose another hotkey" link; never block startup on it.
-- **Engine API drift** → every path lives in `src-tauri/src/bigtiny/` and the attach code; Kitty refuses an engine older than API version 2 and says why; `docs/VERSIONS.md` records the contract.
+- **Engine API drift** → every path lives in `src-tauri/src/bigtiny/` and the attach code; Kitty refuses an engine older than API version 3 and says why; `docs/VERSIONS.md` records the contract.
 - **The engine is shared with other apps** → Kitty never kills it, never changes another app's data, and restarts it only when no other app is using it (or the user says "Restart anyway").
 - **The artifacts drawer lists only the chat's `outputs/` folder** (`<cwd>/outputs`, read from disk), and a turn's output cards come from a before/after listing of it. After a resume the cards are rebuilt from tool-call paths (a heuristic: tool-name matching), so an output made only by a shell command loses its card but stays in the drawer; false negatives are fine, never fabricate entries.
 - **Reasoning/thinking support varies per model, not per provider** → never assume; feature-detect via `reasoning_models.ts` and fall back to the plain typing indicator with no reasoning panel if unsupported or undetected.

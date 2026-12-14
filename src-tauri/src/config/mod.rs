@@ -367,9 +367,6 @@ pub struct Config {
     /// vars at spawn.
     #[serde(default)]
     pub specialists: SpecialistSettings,
-    /// `/critique` (`bigtiny::critique`).
-    #[serde(default)]
-    pub critique: CritiqueSettings,
     /// The optional decision model (`lifecycle::decider`): where it is, which
     /// of its uses are on, and any threshold overrides. Relayed to the engine
     /// per app (`/api/apps/me/decider`) and to kitty-web through its MCP row.
@@ -528,7 +525,6 @@ impl Default for Config {
             bigtiny_args: default_bigtiny_args(),
             summarizer: SummarizerSettings::default(),
             specialists: SpecialistSettings::default(),
-            critique: CritiqueSettings::default(),
             decider: DeciderSettings::default(),
             overnight: OvernightSettings::default(),
             memory_learning_model: Default::default(),
@@ -888,16 +884,6 @@ pub(crate) fn backup_corrupt_config_file(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `/critique` settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct CritiqueSettings {
-    /// What the author says about their own writing — voice anchors to
-    /// calibrate against, habits to watch, suggestions they always reject.
-    /// Optional; sent with every critique when set.
-    #[serde(default)]
-    pub author_context: String,
-}
-
 /// Limits on delegate (specialist) runs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpecialistSettings {
@@ -1075,6 +1061,10 @@ pub struct DeciderFeatures {
     pub page_classify: bool,
     #[serde(default = "default_true")]
     pub shell_screen: bool,
+    /// Which variant of a cartridge command to run when the user's words
+    /// name none (`/deepresearch` multishot, `/critique` with fact-checking).
+    #[serde(default = "default_true")]
+    pub cartridge_variant: bool,
 }
 
 impl Default for DeciderFeatures {
@@ -1084,6 +1074,7 @@ impl Default for DeciderFeatures {
             ingest_gate: true,
             page_classify: true,
             shell_screen: true,
+            cartridge_variant: true,
         }
     }
 }

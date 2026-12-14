@@ -1,8 +1,9 @@
 // The composer's slash commands, and which to suggest while one is typed.
 // Pure, so what the menu offers is tested without a window. Each command's
-// own parsing lives with it (`parseDebateCommand`, `parseCritiqueCommand`,
-// `parseResearchCommand`, the composer's exact `/compact`); this is only the
-// catalog the suggestion menu draws from.
+// own parsing lives with it (`parseDebateCommand`, `parseCartridgeCommand`,
+// the composer's exact `/compact`); this is only the catalog the suggestion
+// menu draws from. The engine's cartridge commands (`/critique`,
+// `/deepresearch`, ...) come from the engine and are passed in.
 
 export interface SlashCommand {
   /** Without the slash. */
@@ -17,19 +18,8 @@ export interface SlashCommand {
   desktopOnly?: boolean;
 }
 
+/** Kitty's own commands. The engine's come first in the menu. */
 export const SLASH_COMMANDS: SlashCommand[] = [
-  {
-    name: 'deepresearch',
-    args: '[turns=N] what to research and produce',
-    description: 'Research in waves to a sourced report. You approve the plan first.',
-    takesText: true,
-  },
-  {
-    name: 'critique',
-    args: '[genre=…] [stage=…] with the draft attached',
-    description: 'A writing critique of a draft, after you confirm the brief.',
-    takesText: true,
-  },
   {
     name: 'debate',
     args: 'personas, rounds, and what to examine',
@@ -68,11 +58,24 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     the start of a command word, every command beginning with that word,
     case-insensitively. Nothing once a space is typed (the command's own hint
     takes over) or for text that is not a command at all. */
-export function matchSlashCommands(text: string, android = false): SlashCommand[] {
+export function matchSlashCommands(
+  text: string,
+  android = false,
+  engine: SlashCommand[] = []
+): SlashCommand[] {
   const m = /^\/([A-Za-z]*)$/.exec(text);
   if (!m) return [];
   const typed = m[1].toLowerCase();
-  return SLASH_COMMANDS.filter((c) => c.name.startsWith(typed) && !(android && c.desktopOnly));
+  return allCommands(engine).filter(
+    (c) => c.name.toLowerCase().startsWith(typed) && !(android && c.desktopOnly)
+  );
+}
+
+/** The engine's commands, then Kitty's, without a Kitty command the engine
+    also has. */
+function allCommands(engine: SlashCommand[]): SlashCommand[] {
+  const names = new Set(engine.map((c) => c.name));
+  return [...engine, ...SLASH_COMMANDS.filter((c) => !names.has(c.name))];
 }
 
 /** The composer text after choosing `command`. */
@@ -82,6 +85,6 @@ export function completeSlashCommand(command: SlashCommand): string {
 
 /** Whether `text` is already exactly a command name, so Enter should act on
     it rather than complete it. */
-export function isExactSlashCommand(text: string): boolean {
-  return SLASH_COMMANDS.some((c) => text === `/${c.name}`);
+export function isExactSlashCommand(text: string, engine: SlashCommand[] = []): boolean {
+  return allCommands(engine).some((c) => text === `/${c.name}`);
 }

@@ -1,10 +1,11 @@
-import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
+import { cartridgeHint, cartridgeSlashCommands, parseCartridgeCommand } from '@/lib/cartridges';
+import { useCartridgeStore } from '@/stores/cartridgeStore';
 import { parseScheduleCommand } from '@/lib/schedule';
 import { parseSshCommand } from '@/lib/ssh';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { hasSomethingToSend, useChatStore } from '@/stores/chatStore';
-import { parseCritiqueCommand, parseDebateCommand } from '@/stores/chat/messageUtils';
+import { parseDebateCommand } from '@/stores/chat/messageUtils';
 import { pastedFileKind, readAsDataUrl } from '@/lib/pasteFiles';
 import { ipc, pickFiles } from '@/lib/ipc';
 import { UploadIcon } from '@/components/icons/UploadIcon';
@@ -59,8 +60,7 @@ export function Composer({
     text: string,
     opts?: {
       debate?: boolean;
-      critique?: boolean;
-      research?: { maxTurns: number | null };
+      cartridge?: string;
       tidy?: boolean;
       schedule?: boolean;
       ssh?: boolean;
@@ -98,7 +98,13 @@ export function Composer({
     popoverRef: attachPopoverRef,
     style: attachPopoverStyle,
   } = usePopoverPosition(attachMenuOpen, () => setAttachMenuOpen(false));
-  const slashSuggestions = slashDismissedFor === text ? [] : matchSlashCommands(text, isAndroid());
+  // The engine's commands (`/critique`, `/deepresearch`, ...), fetched once
+  // and again when the configuration changes.
+  const catalog = useCartridgeStore((s) => s.catalog);
+  useEffect(() => void useCartridgeStore.getState().init(), []);
+  const engineCommands = useMemo(() => cartridgeSlashCommands(catalog), [catalog]);
+  const slashSuggestions =
+    slashDismissedFor === text ? [] : matchSlashCommands(text, isAndroid(), engineCommands);
   const slashOpen = slashSuggestions.length > 0 && !readOnly;
   const slashActive = Math.min(slashIndex, Math.max(0, slashSuggestions.length - 1));
   useEscapeLayer(slashOpen, () => setSlashDismissedFor(text));
@@ -176,8 +182,7 @@ ${prefill}`
   const submit = () => {
     const value = text.trim();
     const debate = parseDebateCommand(value);
-    const critique = parseCritiqueCommand(value);
-    const research = parseResearchCommand(value);
+    const cartridge = parseCartridgeCommand(value, catalog);
     const tidy = parseTidyCommand(value);
     const schedule = parseScheduleCommand(value);
     const ssh = isAndroid() ? null : parseSshCommand(value);
@@ -204,17 +209,12 @@ ${prefill}`
       resetTextareaHeight();
       return;
     }
-    if (research !== null) {
-      // `/deepresearch` alone has nothing to plan from: the hint says what to add.
-      if (!research.brief || disabled || readOnly || sendBlocked) return;
-      onSend(research.brief, { research: { maxTurns: research.maxTurns } });
-      setText('');
-      resetTextareaHeight();
-      return;
-    }
-    if (critique !== null) {
-      if (disabled || readOnly || sendBlocked) return;
-      onSend(critique, { critique: true });
+    if (cartridge !== null) {
+      // A command alone needs something attached to work on; the hint says what.
+      const chat = useChatStore.getState();
+      const attached = chat.attachments.length > 0 || chat.droppedFiles.length > 0;
+      if ((!cartridge.text && !attached) || disabled || readOnly || sendBlocked) return;
+      onSend(cartridge.text, { cartridge: cartridge.cartridge.command.name });
       setText('');
       resetTextareaHeight();
       return;
@@ -323,8 +323,7 @@ ${prefill}`
   };
 
   const debating = !slashOpen && parseDebateCommand(text) !== null;
-  const critiquing = !slashOpen && parseCritiqueCommand(text) !== null;
-  const researching = !slashOpen && parseResearchCommand(text) !== null;
+  const cartridgeTyped = slashOpen ? null : parseCartridgeCommand(text, catalog);
   const tidying = !slashOpen && parseTidyCommand(text) !== null;
   const scheduling = !slashOpen && parseScheduleCommand(text) !== null;
   const sshing = !slashOpen && !isAndroid() && parseSshCommand(text) !== null;
@@ -357,18 +356,9 @@ ${prefill}`
           Attach or link the item under debate. The panel is set in Settings → Specialists.
         </div>
       )}
-      {critiquing && (
+      {cartridgeTyped && (
         <div className="composer-hint" role="status">
-          Critique: attach or paste the draft. Options: genre=op-ed, essay, academic, memo, proposal
-          or other; stage=early, revising or polish; factcheck; sketches=off. You confirm the brief
-          before the critique runs.
-        </div>
-      )}
-      {researching && (
-        <div className="composer-hint" role="status">
-          Deep research: say what to research and what to produce. Add turns=N to set the budget
-          (default {DEFAULT_RESEARCH_TURNS}: two research waves, a critique, the write-up). You
-          approve the plan before it starts.
+          {cartridgeHint(cartridgeTyped.cartridge)}
         </div>
       )}
       {sshing && (
@@ -427,7 +417,7 @@ ${prefill}`
               }
               if (
                 e.key === 'Tab' ||
-                (e.key === 'Enter' && !e.shiftKey && !isExactSlashCommand(text))
+                (e.key === 'Enter' && !e.shiftKey && !isExactSlashCommand(text, engineCommands))
               ) {
                 e.preventDefault();
                 chooseSlash(slashSuggestions[slashActive]);

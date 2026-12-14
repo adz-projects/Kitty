@@ -38,8 +38,6 @@ pub async fn send_prompt(
     attached_paths: Option<Vec<String>>,
     documents: Option<Vec<crate::bigtiny::turn_text::InlineDocument>>,
     debate: Option<bool>,
-    research: Option<crate::bigtiny::research::ResearchArgs>,
-    critique: Option<String>,
     tidy: Option<bool>,
     schedule: Option<bool>,
     ssh: Option<bool>,
@@ -60,44 +58,6 @@ pub async fn send_prompt(
     } else {
         None
     };
-    // `/critique`: the editor's playbook rides with the first turn; the
-    // user's answer to its brief is armed with the panel the lenses run on.
-    let debate_panel = match critique
-        .as_deref()
-        .and_then(crate::bigtiny::critique::Stage::parse)
-    {
-        Some(stage) => {
-            let turn = crate::bigtiny::critique::prepare(
-                &app,
-                &session_id,
-                stage,
-                &text,
-                &documents,
-                attached_paths.as_deref().unwrap_or_default(),
-            )
-            .await;
-            documents.extend(turn.playbook);
-            turn.panel
-        }
-        None => debate_panel,
-    };
-    // `/deepresearch`: the engine ties this chat to a new run and returns turn
-    // 0's instructions, which ride with the brief so this turn drafts the
-    // plan the user then approves.
-    if let Some(args) = research {
-        let client = crate::bigtiny::client::ensure_client(&app)?;
-        let started = crate::bigtiny::research::start(&client, &session_id, &text, &args)
-            .await
-            .map_err(|e| {
-                tracing::warn!("deep research start for {session_id}: {e}");
-                if e.contains("already has a research run") {
-                    "This chat already has a deep research run in progress.".to_string()
-                } else {
-                    "Could not start deep research.".to_string()
-                }
-            })?;
-        documents.push(crate::bigtiny::research::instructions_document(&started));
-    }
     // `/tidy`: Kitty grades the chats, ties the candidates to this chat, and
     // the list rides with the user's wishes so this turn proposes a tidy.
     if tidy.unwrap_or(false) {

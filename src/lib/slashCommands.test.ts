@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { cartridgeSlashCommands } from './cartridges';
+import { CATALOG } from './cartridges.fixture';
 import {
   completeSlashCommand,
   isExactSlashCommand,
@@ -6,11 +8,16 @@ import {
   SLASH_COMMANDS,
 } from './slashCommands';
 
-const names = (text: string) => matchSlashCommands(text).map((c) => c.name);
+const ENGINE = cartridgeSlashCommands(CATALOG);
+const names = (text: string) => matchSlashCommands(text, false, ENGINE).map((c) => c.name);
 
 describe('matchSlashCommands', () => {
-  it('offers every command for a bare slash', () => {
-    expect(names('/')).toEqual(SLASH_COMMANDS.map((c) => c.name));
+  it('offers the engine commands, then Kitty’s, for a bare slash', () => {
+    expect(names('/')).toEqual(['critique', 'deepresearch', ...SLASH_COMMANDS.map((c) => c.name)]);
+  });
+
+  it('offers only Kitty’s own until the engine has answered', () => {
+    expect(matchSlashCommands('/').map((c) => c.name)).toEqual(SLASH_COMMANDS.map((c) => c.name));
   });
 
   it('narrows as the command word is typed, ignoring case', () => {
@@ -22,7 +29,7 @@ describe('matchSlashCommands', () => {
   });
 
   it('offers /tidy on Android as well as desktop', () => {
-    expect(matchSlashCommands('/t', true).map((c) => c.name)).toEqual(['tidy']);
+    expect(matchSlashCommands('/t', true, ENGINE).map((c) => c.name)).toEqual(['tidy']);
   });
 
   it('stops once the command word ends, or for anything else', () => {
@@ -38,14 +45,16 @@ describe('matchSlashCommands', () => {
 
 describe('completing', () => {
   it('leaves room for text only where the command takes it', () => {
-    const by = (n: string) => SLASH_COMMANDS.find((c) => c.name === n)!;
+    const by = (n: string) => [...ENGINE, ...SLASH_COMMANDS].find((c) => c.name === n)!;
     expect(completeSlashCommand(by('deepresearch'))).toBe('/deepresearch ');
     expect(completeSlashCommand(by('compact'))).toBe('/compact');
   });
 
-  it('knows a finished command name', () => {
+  it('knows a finished command name, the engine’s included', () => {
     expect(isExactSlashCommand('/compact')).toBe(true);
     expect(isExactSlashCommand('/comp')).toBe(false);
     expect(isExactSlashCommand('/compact ')).toBe(false);
+    expect(isExactSlashCommand('/critique', ENGINE)).toBe(true);
+    expect(isExactSlashCommand('/critique')).toBe(false);
   });
 });

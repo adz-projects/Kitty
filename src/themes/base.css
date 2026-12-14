@@ -2037,20 +2037,21 @@ body:has(.overlay-root) {
   gap: 8px;
   flex-wrap: wrap;
 }
-/* A deep research plan awaiting approval (ResearchPlanPrompt). */
-.research-plan-body {
+/* A proposal awaiting approval: its body and the box for a revision
+   (SchedulePrompt, SshPrompts, TidyPrompt). */
+.proposal-body {
   max-height: 22rem;
   overflow: auto;
   padding: 4px 8px;
   background: var(--surface);
   border-radius: var(--radius-sm);
 }
-.research-plan-notes {
+.proposal-notes {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.research-plan-notes textarea {
+.proposal-notes textarea {
   width: 100%;
   resize: vertical;
   font: inherit;
@@ -2237,8 +2238,8 @@ body:has(.overlay-root) {
 .ssh-fingerprints code {
   font-family: var(--mono);
 }
-/* A deep research run's progress, above the composer (ResearchProgressCard). */
-.research-card {
+/* A chat's cartridge run, above the composer (CartridgeRunCard). */
+.run-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2250,73 +2251,74 @@ body:has(.overlay-root) {
   border-radius: var(--radius);
   background: var(--surface);
 }
-.research-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.research-card-stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
-  font-size: 0.9em;
-}
-.research-meter {
-  height: 6px;
-  border-radius: var(--radius-sm);
-  background: var(--border);
-  overflow: hidden;
-}
-.research-meter > span {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-}
-.research-pulse {
-  font-size: 0.85em;
-}
-.research-stalled {
-  color: var(--warn);
-}
-.research-workers {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 0.9em;
-}
-.research-worker-head {
+.run-card-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
 }
-.research-worker-label {
+.run-card-head > .muted {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 0.9em;
 }
-.research-worker-doing {
-  padding-left: 1em;
+.run-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.85em;
+}
+.run-stage {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+.run-stage.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.run-stage-done {
+  color: var(--text);
+}
+.run-card-status {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.run-pulse,
+.run-notice {
+  font-size: 0.85em;
+}
+.run-stalled {
+  color: var(--warn);
+}
+.run-live-text {
+  max-height: 6.5em;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 0.85em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* The newest words are at the bottom: keep them in view. */
+  display: flex;
+  flex-direction: column-reverse;
 }
-.research-workers .link {
+.run-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.run-card .link {
   background: none;
   border: none;
   padding: 0;
   color: var(--accent);
   cursor: pointer;
-}
-.research-steps {
-  margin: 0;
-  padding-left: 1.2em;
-  font-size: 0.9em;
 }
 /* A line under a reply about how it was produced (failover, step limit). */
 /* A label above a popover's items. */

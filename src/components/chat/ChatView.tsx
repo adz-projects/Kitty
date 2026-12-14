@@ -1,4 +1,6 @@
-import { ResearchProgressCard } from './ResearchProgressCard';
+import { CartridgeRunCard } from './CartridgeRunCard';
+import { hasLiveRun } from '@/lib/cartridges';
+import { useCartridgeStore } from '@/stores/cartridgeStore';
 import { useEffect, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { ipc, onConfigChanged, onFileDrop, pickFolder } from '@/lib/ipc';
@@ -104,6 +106,8 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   const dismissBackgroundToast = useChatStore((s) => s.dismissBackgroundToast);
   const startupPhase = useStackStore((s) => s.startupPhase);
   const starting = startupPhase !== 'ready';
+  // A chat takes no turn while a cartridge runs in it (`CartridgeRunCard`).
+  const runGoing = useCartridgeStore((st) => !!sessionId && hasLiveRun(st.runs, sessionId));
 
   useEffect(() => {
     bindEvents();
@@ -318,7 +322,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
       <ChatTranscript />
       <FindBar />
 
-      <ResearchProgressCard sessionId={sessionId} />
+      <CartridgeRunCard sessionId={sessionId} />
       {pendingApprovals
         .filter((a) => a.session_id === sessionId)
         .map((a) => (
@@ -390,7 +394,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
         onStop={() => void cancel()}
         disabled={busy}
         concluded={sessionConcluded}
-        sendBlocked={starting}
+        sendBlocked={starting || runGoing}
         spectating={spectating}
         footerControls={headerSlot === undefined ? <ChatHeaderControls /> : undefined}
       />

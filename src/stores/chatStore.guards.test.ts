@@ -17,11 +17,13 @@ vi.mock('@/lib/ipc', () => ({
     setSessionProvider: vi.fn(),
     cancelPrompt: vi.fn(),
     readFileAny: vi.fn(),
+    startCartridge: vi.fn(),
   },
 }));
 
 const { ipc } = await import('@/lib/ipc');
 const { useChatStore } = await import('./chatStore');
+const { useCartridgeStore } = await import('./cartridgeStore');
 
 const info = (sessionId: string, cwd = '/c'): SessionInfo => ({
   session_id: sessionId,
@@ -93,8 +95,6 @@ describe('chatStore send in-flight guard', () => {
       undefined,
       undefined,
       false,
-      undefined,
-      undefined,
       false,
       false,
       false
@@ -390,8 +390,6 @@ describe('chatStore /debate', () => {
       undefined,
       undefined,
       true,
-      undefined,
-      undefined,
       false,
       false,
       false
@@ -409,55 +407,67 @@ describe('chatStore /debate', () => {
   });
 });
 
-describe('chatStore /critique', () => {
-  it('starts with the playbook, runs on the answer to the brief, then stops', async () => {
-    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false });
-    await useChatStore.getState().send('genre=memo', { critique: true });
-    expect(vi.mocked(ipc.sendPrompt).mock.lastCall?.[7]).toBe('start');
-    const bubble = useChatStore.getState().messages.find((m) => m.role === 'user');
-    expect(bubble?.attachedFiles).toEqual([{ name: 'Critique playbook', kind: 'critique' }]);
+describe('chatStore cartridge commands', () => {
+  const run = {
+    id: 'r1',
+    session_id: 's1',
+    status: 'running' as const,
+    cartridge: { id: 'critique', version: '0.3.0', command: 'critique' },
+    variant: 'default',
+    request: 'r',
+    stages: [],
+  };
 
-    useChatStore.setState({ busy: false });
-    await useChatStore.getState().send('go');
-    expect(vi.mocked(ipc.sendPrompt).mock.lastCall?.[7]).toBe('continue');
-
-    useChatStore.setState({ busy: false });
-    await useChatStore.getState().send('thanks');
-    expect(vi.mocked(ipc.sendPrompt).mock.lastCall?.[7]).toBeUndefined();
-  });
-
-  it('sends a bare /critique', async () => {
-    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false });
+  beforeEach(() => {
+    useCartridgeStore.setState({ runs: [] });
+    vi.mocked(ipc.startCartridge).mockReset();
     vi.mocked(ipc.sendPrompt).mockClear();
-    await useChatStore.getState().send('', { critique: true });
-    expect(ipc.sendPrompt).toHaveBeenCalledTimes(1);
-    expect(useChatStore.getState().messages.slice(-1)[0]?.text).toBe('/critique');
-  });
-});
-
-describe('chatStore /deepresearch', () => {
-  it('sends the brief with the research flag and its budget', async () => {
-    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false });
-    await useChatStore.getState().send('AI in SF', { research: { maxTurns: 6 } });
-    expect(ipc.sendPrompt).toHaveBeenLastCalledWith(
-      's1',
-      'AI in SF',
-      undefined,
-      undefined,
-      undefined,
-      false,
-      { max_turns: 6 },
-      undefined,
-      false,
-      false,
-      false
-    );
   });
 
-  it('sends nothing without a brief', async () => {
-    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false });
-    vi.mocked(ipc.sendPrompt).mockClear();
-    await useChatStore.getState().send('  ', { research: { maxTurns: null } });
+  it('starts a run with the attachments instead of a turn', async () => {
+    vi.mocked(ipc.startCartridge).mockResolvedValue(run);
+    useChatStore.setState({
+      sessionId: 's1',
+      cwd: 'C:/c',
+      busy: false,
+      messages: [],
+      attachments: [{ id: 'a', label: 'draft.md', content: 'Text' }],
+    });
+    await useChatStore.getState().send('fact-check it', { cartridge: 'critique' });
+    expect(ipc.sendPrompt).not.toHaveBeenCalled();
+    expect(ipc.startCartridge).toHaveBeenCalledWith('s1', {
+      command: 'critique',
+      text: 'fact-check it',
+      documents: [{ label: 'draft.md', content: 'Text', pinned: false }],
+      attached_paths: [],
+    });
+    const s = useChatStore.getState();
+    expect(s.busy).toBe(false);
+    expect(s.attachments).toEqual([]);
+    expect(s.messages[0]).toMatchObject({
+      role: 'user',
+      text: '/critique fact-check it',
+      attachedFiles: [{ name: 'draft.md', kind: 'document' }],
+    });
+    expect(useCartridgeStore.getState().runs).toEqual([run]);
+  });
+
+  it('takes the request back out when the engine refuses it', async () => {
+    vi.mocked(ipc.startCartridge).mockRejectedValue('Paste or attach the draft.');
+    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false, messages: [] });
+    await useChatStore.getState().send('please', { cartridge: 'critique' });
+    const s = useChatStore.getState();
+    expect(s.messages).toEqual([]);
+    expect(s.error).toBe('Paste or attach the draft.');
+  });
+
+  it('sends nothing with nothing to work on, or while a run is going', async () => {
+    useChatStore.setState({ sessionId: 's1', cwd: 'C:/c', busy: false, messages: [] });
+    await useChatStore.getState().send('', { cartridge: 'deepresearch' });
+    expect(ipc.startCartridge).not.toHaveBeenCalled();
+
+    useCartridgeStore.setState({ runs: [run] });
+    await useChatStore.getState().send('hello');
     expect(ipc.sendPrompt).not.toHaveBeenCalled();
   });
 });

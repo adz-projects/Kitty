@@ -167,7 +167,7 @@ export function SchedulePrompt({
               </select>
             </dd>
           </dl>
-          <div className="research-plan-body">
+          <div className="proposal-body">
             <MarkdownBlocks text={plan.instructions || '_No instructions._'} />
           </div>
           {problems.length > 0 && (
@@ -182,7 +182,7 @@ export function SchedulePrompt({
       {error && <div className="chat-error">{error}</div>}
       {revising ? (
         <>
-          <label className="research-plan-notes">
+          <label className="proposal-notes">
             <span className="muted">What should change?</span>
             <textarea
               value={notes}
@@ -351,12 +351,12 @@ export function ScheduleChangePrompt({
           {view.instructions && (
             <>
               <p className="muted">New instructions:</p>
-              <div className="research-plan-body">
+              <div className="proposal-body">
                 <MarkdownBlocks text={view.instructions} />
               </div>
               <details>
                 <summary className="muted">The instructions now</summary>
-                <div className="research-plan-body">
+                <div className="proposal-body">
                   <MarkdownBlocks text={view.before_instructions || '_None._'} />
                 </div>
               </details>
@@ -377,7 +377,7 @@ export function ScheduleChangePrompt({
       {error && <div className="chat-error">{error}</div>}
       {revising ? (
         <>
-          <label className="research-plan-notes">
+          <label className="proposal-notes">
             <span className="muted">What should change?</span>
             <textarea
               value={notes}

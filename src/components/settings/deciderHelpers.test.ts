@@ -11,6 +11,7 @@ const base: DeciderSettings = {
     ingest_gate: true,
     page_classify: true,
     shell_screen: true,
+    cartridge_variant: true,
   },
   thresholds: {},
 };

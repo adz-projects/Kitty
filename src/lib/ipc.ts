@@ -1,7 +1,7 @@
 // The ONLY file that calls Tauri `invoke()` / `listen()`. Everything else in the
 // frontend goes through these typed wrappers (CLAUDE.md rule 2).
 
-import type { ResearchDetail } from './research';
+import type { CartridgeInfo, CartridgeRun } from './cartridges';
 import type { ScheduleChangeView, SchedulePlanView, ScheduleSaved } from './schedule';
 import type {
   HostFacts,
@@ -216,12 +216,6 @@ export const ipc = {
     documents?: { label: string; content: string; pinned?: boolean }[],
     /** `/debate`: the backend adds the moderator brief and arms the panel. */
     debate?: boolean,
-    /** `/deepresearch`: the engine ties the chat to a new research run and
-        this turn drafts its plan (`bigtiny::research`). */
-    research?: { max_turns: number | null },
-    /** `/critique`: `start` adds the editor's playbook; `continue` (the answer
-        to its brief) arms the panel the lenses run on (`bigtiny::critique`). */
-    critique?: 'start' | 'continue',
     /** `/tidy`: Kitty grades the chats, ties the candidates to this chat, and
         this turn proposes which to delete (`bigtiny::tidy`). */
     tidy?: boolean,
@@ -239,8 +233,6 @@ export const ipc = {
       attachedPaths: attachedPaths ?? null,
       documents: documents ?? null,
       debate: debate ?? null,
-      research: research ?? null,
-      critique: critique ?? null,
       tidy: tidy ?? null,
       schedule: schedule ?? null,
       ssh: ssh ?? null,
@@ -540,11 +532,27 @@ export const ipc = {
     decision: 'allow' | 'always_allow' | 'reject' | 'revise',
     message?: string
   ) => invoke<void>('answer_approval', { actionId, decision, message: message ?? null }),
-  getResearch: (researchId: string) => invoke<ResearchDetail>('get_research', { researchId }),
-  /** This chat's research runs, newest first. */
-  listResearch: (sessionId?: string) =>
-    invoke<ResearchDetail[]>('list_research', { sessionId: sessionId ?? null }),
-  cancelResearch: (researchId: string) => invoke<void>('cancel_research', { researchId }),
+  /** The engine's cartridge commands (`/critique`, `/deepresearch`, ...). */
+  listCartridges: () => invoke<CartridgeInfo[]>('list_cartridges'),
+  /** Start a cartridge run in a chat. Attached files are read to text by
+      the backend; `variant` skips the engine's choice. */
+  startCartridge: (
+    sessionId: string,
+    args: {
+      command: string;
+      text: string;
+      documents?: { label: string; content: string; pinned?: boolean }[];
+      attached_paths?: string[];
+      variant?: string | null;
+    }
+  ) => invoke<CartridgeRun>('start_cartridge', { sessionId, args }),
+  /** Run an earlier run again, as `variant` or as it ran. */
+  rerunCartridge: (runId: string, variant?: string | null) =>
+    invoke<CartridgeRun>('rerun_cartridge', { runId, variant: variant ?? null }),
+  /** A chat's cartridge runs, newest first. */
+  listCartridgeRuns: (sessionId: string) =>
+    invoke<CartridgeRun[]>('list_cartridge_runs', { sessionId }),
+  cancelCartridgeRun: (runId: string) => invoke<CartridgeRun>('cancel_cartridge_run', { runId }),
   /** A tidy chat's candidates and which the model may read. */
   getTidy: (sessionId: string) => invoke<TidyState>('get_tidy', { sessionId }),
   /** Let the model read these candidates; the proposal goes back to it. */
@@ -989,21 +997,15 @@ export const onHotkeyFailed = (cb: (e: { errors: string[] }) => void) =>
 export const onChatNotice = (cb: (e: ChatNoticeEvent) => void) =>
   listen<ChatNoticeEvent>('chat://notice', (e) => cb(e.payload));
 
-/** A deep research run moved on (`research_progress` from the engine). */
-export const onResearchProgress = (
-  cb: (e: {
-    research_id: string;
-    session_id: string | null;
-    status: string;
-    detail: ResearchDetail | null;
-  }) => void
-) =>
-  listen<{
-    research_id: string;
-    session_id: string | null;
-    status: string;
-    detail: ResearchDetail | null;
-  }>('research://progress', (e) => cb(e.payload));
+/** A cartridge run moved on (`cartridge_progress` from the engine). */
+export interface CartridgeProgressEvent {
+  run_id: string;
+  session_id: string | null;
+  status: string;
+  run: CartridgeRun | null;
+}
+export const onCartridgeProgress = (cb: (e: CartridgeProgressEvent) => void) =>
+  listen<CartridgeProgressEvent>('cartridge://progress', (e) => cb(e.payload));
 
 /** A tidy finished: its chats and the tidy chat itself are gone. */
 export const onTidyDone = (

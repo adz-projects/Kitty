@@ -17,15 +17,12 @@ import { modelAcceptsImages } from '@/lib/vision_models';
 import { pastedFileKind, readAsDataUrl } from '@/lib/pasteFiles';
 import { effortLabel, selectedEffort } from '@/lib/effort';
 import { completeSlashCommand, isExactSlashCommand, matchSlashCommands } from '@/lib/slashCommands';
-import { DEFAULT_RESEARCH_TURNS, parseResearchCommand } from '@/lib/research';
+import { cartridgeHint, cartridgeSlashCommands, parseCartridgeCommand } from '@/lib/cartridges';
+import { useCartridgeStore } from '@/stores/cartridgeStore';
 import { parseScheduleCommand } from '@/lib/schedule';
 import { parseSshCommand } from '@/lib/ssh';
 import { DEFAULT_TIDY_TEXT, parseTidyCommand } from '@/lib/tidy';
-import {
-  isImageFileName,
-  parseCritiqueCommand,
-  parseDebateCommand,
-} from '@/stores/chat/messageUtils';
+import { isImageFileName, parseDebateCommand } from '@/stores/chat/messageUtils';
 import { setupTitle } from '@/components/settings/setups/setupUtils';
 import { UploadIcon } from '@/components/icons/UploadIcon';
 import { CameraIcon } from '@/components/icons/CameraIcon';
@@ -173,12 +170,18 @@ export function App() {
 
   const safeModelHighlight = Math.min(modelHighlight, Math.max(filteredProviders.length - 1, 0));
 
+  // The engine's commands, fetched once and again on a configuration change.
+  const catalog = useCartridgeStore((s) => s.catalog);
+  useEffect(() => void useCartridgeStore.getState().init(), []);
+  const engineCommands = useMemo(() => cartridgeSlashCommands(catalog), [catalog]);
   const slashMatches = useMemo(() => {
     if (slashDismissed) return [];
-    const matches = matchSlashCommands(text, false).filter((c) => c.name !== 'compact');
-    if (matches.length === 1 && isExactSlashCommand(text)) return [];
+    const matches = matchSlashCommands(text, false, engineCommands).filter(
+      (c) => c.name !== 'compact'
+    );
+    if (matches.length === 1 && isExactSlashCommand(text, engineCommands)) return [];
     return matches;
-  }, [slashDismissed, text]);
+  }, [slashDismissed, text, engineCommands]);
   const slashOpen = slashMatches.length > 0;
   const safeSlashIndex = Math.min(slashIndex, Math.max(slashMatches.length - 1, 0));
   const activeProviderId = activeProvider?.id ?? null;
@@ -597,21 +600,19 @@ export function App() {
 
   const trimmedText = text.trim();
   const parsedDebate = !slashOpen ? parseDebateCommand(trimmedText) : null;
-  const parsedCritique = !slashOpen ? parseCritiqueCommand(trimmedText) : null;
-  const parsedResearch = !slashOpen ? parseResearchCommand(trimmedText) : null;
+  const parsedCartridge = !slashOpen ? parseCartridgeCommand(trimmedText, catalog) : null;
   const parsedTidy = !slashOpen ? parseTidyCommand(trimmedText) : null;
   const parsedSchedule = !slashOpen ? parseScheduleCommand(trimmedText) : null;
   const parsedSsh = !slashOpen ? parseSshCommand(trimmedText) : null;
 
   const hasContent =
-    parsedResearch !== null
-      ? Boolean(parsedResearch.brief)
+    parsedCartridge !== null
+      ? Boolean(parsedCartridge.text) || files.length > 0 || docs.length > 0
       : parsedSchedule !== null
         ? Boolean(parsedSchedule)
         : parsedSsh !== null
           ? Boolean(parsedSsh)
           : parsedDebate !== null ||
-            parsedCritique !== null ||
             parsedTidy !== null ||
             trimmedText.length > 0 ||
             files.length > 0 ||
@@ -628,13 +629,15 @@ export function App() {
     try {
       const trimmed = text.trim();
       const debate = parseDebateCommand(trimmed);
-      const critique = parseCritiqueCommand(trimmed);
-      const research = parseResearchCommand(trimmed);
+      const cartridge = parseCartridgeCommand(trimmed, catalog);
       const tidy = parseTidyCommand(trimmed);
       const schedule = parseScheduleCommand(trimmed);
       const ssh = parseSshCommand(trimmed);
 
-      if (research !== null && !research.brief) return;
+      if (cartridge !== null && (images.length > 0 || files.some((f) => isImageFileName(f.name)))) {
+        setNotice(`/${cartridge.cartridge.command.name} reads text, so it can’t take an image.`);
+        return;
+      }
       if (schedule !== null && !schedule) return;
       if (ssh !== null && !ssh) return;
 
@@ -682,13 +685,11 @@ export function App() {
             ? schedule
             : tidy !== null
               ? tidy || DEFAULT_TIDY_TEXT
-              : research !== null
-                ? research.brief
-                : critique !== null
-                  ? critique
-                  : debate !== null
-                    ? debate
-                    : trimmed;
+              : cartridge !== null
+                ? cartridge.text
+                : debate !== null
+                  ? debate
+                  : trimmed;
 
       const request: OverlayPromptRequest = {
         text: sendText,
@@ -699,8 +700,7 @@ export function App() {
           ? { documents: docs.map((d) => ({ label: d.label, content: d.content })) }
           : {}),
         ...(debate !== null ? { debate: true } : {}),
-        ...(research !== null ? { research: { max_turns: research.maxTurns } } : {}),
-        ...(critique !== null ? { critique: 'start' as const } : {}),
+        ...(cartridge !== null ? { cartridge: { command: cartridge.cartridge.command.name } } : {}),
         ...(tidy !== null ? { tidy: true } : {}),
         ...(schedule !== null ? { schedule: true } : {}),
         ...(ssh !== null ? { ssh: true } : {}),
@@ -838,16 +838,9 @@ export function App() {
                 examine. Attach or link the item under debate.
               </div>
             )}
-            {parsedCritique !== null && (
+            {parsedCartridge !== null && (
               <div className="composer-hint overlay-run-hint" role="status">
-                Critique: attach or paste the draft. Options: genre=op-ed, essay, academic, memo,
-                proposal or other; stage=early, revising or polish; factcheck; sketches=off.
-              </div>
-            )}
-            {parsedResearch !== null && (
-              <div className="composer-hint overlay-run-hint" role="status">
-                Deep research: say what to research and what to produce. Add turns=N to set the
-                budget (default {DEFAULT_RESEARCH_TURNS}). You approve the plan before it starts.
+                {cartridgeHint(parsedCartridge.cartridge)}
               </div>
             )}
             {parsedSsh !== null && (

@@ -117,7 +117,9 @@ Added in daemon **2.7.0** (`/debate`). All additive; API version stays 2:
 | `call_specialist`'s description no longer names `extractor` / `analyst` | Kitty retires both with disabled app copies (`bigtiny/kitty_specialists.rs`); other apps still have them |
 
 Added in daemon **2.8.0** (Kitty 1.1.0, `/deepresearch`). All additive; API
-version stays 2:
+version stays 2. **HISTORICAL:** the research rows below (and 2.8.1's) were
+removed with the ledger in API 3; see "Cartridges" below. The approval
+`revise` decision stays.
 
 | Surface | Used for |
 |---|---|
@@ -132,7 +134,11 @@ version stays 2:
 the `debater`. The engine's refusal outside an armed turn still names
 `/debate`; Kitty never calls the critic outside one.
 
-## Writing critique (`/critique`, Kitty 1.1.1)
+## Writing critique (`/critique`, Kitty 1.1.1) — **HISTORICAL**
+
+Replaced by the `critique` cartridge (API 3, "Cartridges" below): the
+playbook, the brief turn, the `critic` specialist and the author-context
+setting are gone. Kept for what the old two-turn exchange did.
 
 A two-turn exchange run by the chat's own model as the editor, with the
 playbook from `plugins/kitty-critique` (shared with Bacon, no dependencies).
@@ -281,6 +287,27 @@ takes `"reschedule": true` to move an `interval` schedule to a new
 is the client's record under the marker's `changed` key, read and removed;
 `propose_schedule`'s `repeat` may be `{"cron": ...}` and its `first_run` is
 optional with one.
+
+## Cartridges (`/critique`, `/deepresearch`) — engine API version 3
+
+Branch `bigtinyv3`. Kitty refuses an engine older than API version 3. A
+cartridge is a command the engine runs from a definition
+(`BigTinyV2/cartridges/<id>/`, `docs/CARTRIDGES.md`), reproducing the
+Harness's tested conditions (`docs/HARNESS_ADOPTION_PLAN.md` §1). Breaking:
+
+| Surface | Used for |
+|---|---|
+| `GET /api/cartridges` (command name, hint, `input`, variants with their `when`, triggers and each stage's tools) | The composer's command list and hint; the card's other-variant buttons and Brave notice |
+| `POST /api/chat/{id}/cartridge` `{command, text, documents, variant?, message?}` → the run; 404 unknown command, 400 unknown variant or no draft, 409 busy or `missing_tools` | `start_cartridge` (`bigtiny/cartridges.rs`). `message` is the turn Kitty composed (`turn_text::compose`), stored as the chat's user message |
+| `POST /api/cartridge-runs/{id}/rerun` `{variant?}`: the same request and documents as a new run | "Run as multishot / with fact-checking", Regenerate on a deliverable |
+| `GET /api/chat/{id}/cartridge-runs`, `GET /api/cartridge-runs/{id}`, `POST .../cancel` | The card on opening a chat; Stop |
+| `cartridge_progress` on the app and chat streams (`run_id`, status in `content`, the run in `run`, with `current.started_ms` / `last_activity_ms`) | `cartridge://progress` for the card; Android's foreground service while a run goes |
+| The decider's `cartridge_variant` use and `cartridge_variant_min` threshold | Settings → Helper Models → Decision model: run the other variant when the request asks for it without a trigger word |
+| Removed: `/api/research*`, `research_progress`, the `research` in-process MCP server, `submit_research_plan` (migration 040 notes runs still going in their chats) | `bigtiny::mcp::RETIRED_BUILTINS` drops the server's row |
+| The built-in `researcher` may call every reader the scraper's hints name (`BUILTIN_VERSION` 2) | Delegates read the PDFs and documents they download |
+
+Kitty deletes its own `critic` specialist once (`kitty_specialists.rs`) and
+no longer has `config.critique`.
 
 ## Ollama — **HISTORICAL, no longer a dependency**
 

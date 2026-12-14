@@ -149,13 +149,12 @@ fn lexical_normalize(path: &Path) -> String {
 /// is allowed. When the folders are unknown, a call that names a path asks:
 /// failing to read the grants must not approve everything.
 /// Tools whose call is itself a question for the person, so Kitty never
-/// answers it: the engine's `hitl::manager::ALWAYS_ASK_TOOLS`. A deep research
-/// run's plan, `/tidy`'s list of chats to delete, `/schedule`'s task, and
+/// answers it: the engine's `hitl::manager::ALWAYS_ASK_TOOLS`. `/tidy`'s list
+/// of chats to delete, `/schedule`'s task, and
 /// `/ssh`'s plan and scripts are approved, revised or rejected by the user and
 /// nobody else. (`/ssh`'s `ssh_inspect` is not here: Kitty runs a command that
 /// only reads on its own, `bigtiny::ssh::on_inspect_pause`.)
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
-    "submit_research_plan",
     "propose_tidy",
     "propose_schedule",
     "propose_schedule_change",
@@ -463,8 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn a_research_plan_is_always_put_to_the_person() {
-        assert!(is_always_ask("submit_research_plan"));
+    fn a_proposed_task_is_always_put_to_the_person() {
+        assert!(is_always_ask("propose_schedule"));
         assert!(!is_always_ask("lean_file_read"));
     }
 }

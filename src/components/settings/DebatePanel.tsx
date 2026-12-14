@@ -70,9 +70,8 @@ export function DebatePanel() {
       <div className="settings-subhead">
         <h3>Debate panel</h3>
         <p className="muted">
-          Models a <code>/debate</code> seats its personas on (and <code>/critique</code> its
-          lenses). Any model a provider lists; the subagent denylist does not apply. With none, your
-          models are used.
+          Models a <code>/debate</code> seats its personas on. Any model a provider lists; the
+          subagent denylist does not apply. With none, your models are used.
         </p>
       </div>
       {error && <div className="chat-error">{error}</div>}

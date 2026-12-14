@@ -34,6 +34,8 @@ import { modelAcceptsImages } from '@/lib/vision_models';
 import { changedEntries, outputEntryOf, outputKey, toOutputRef } from '@/lib/outputs';
 import { listOutputs, snapshotOutputs, useArtifactsStore } from './artifactsStore';
 import { useApprovalStore } from './approvalStore';
+import { useCartridgeStore } from './cartridgeStore';
+import { hasLiveRun, runDelivering } from '@/lib/cartridges';
 import type {
   NetworkTier,
   OutputSnapshotEntry,
@@ -55,7 +57,6 @@ import {
 } from './chat/errorUtils';
 import { hasRepetitionLoop, splitLeakedThinkTag } from './chat/loopGuards';
 import {
-  answersCritiqueBrief,
   closeOpen,
   deriveArtifact,
   extractGooseToolMeta,
@@ -305,8 +306,9 @@ interface ChatState {
     text: string,
     opts?: {
       debate?: boolean;
-      critique?: boolean;
-      research?: { maxTurns: number | null };
+      /** A cartridge command (`/critique`, `/deepresearch`, ...): the engine
+          runs it in this chat instead of a turn (`lib/cartridges`). */
+      cartridge?: string;
       tidy?: boolean;
       schedule?: boolean;
       ssh?: boolean;
@@ -883,6 +885,70 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     });
   };
 
+  /** Start a cartridge run in the chat: the request shows at once, the run's
+      card follows it, and the deliverable arrives when the chat reloads at
+      the end (`CartridgeRunCard`). No turn is in flight meanwhile. */
+  const startCartridge = async (
+    sessionId: string,
+    command: string,
+    text: string,
+    attachments: Attachment[],
+    files: PathInfo[]
+  ): Promise<boolean> => {
+    if (files.some((f) => f.is_dir)) {
+      set({ error: `/${command} reads files, not folders. Attach the files themselves.` });
+      return false;
+    }
+    if (files.some((f) => isImageFileName(f.name)) || get().pendingImages.length) {
+      set({ error: `/${command} reads text, so it can’t take an image.` });
+      return false;
+    }
+    const userMsg: Message = {
+      id: newId(),
+      role: 'user',
+      text: text ? `/${command} ${text}` : `/${command}`,
+      reasoning: '',
+      toolCalls: [],
+      streaming: false,
+      open: false,
+      attachedFiles: [
+        ...files.map((f) => ({ name: f.name, kind: 'file' as const })),
+        ...attachments.map((a) => ({ name: a.label, kind: 'document' as const })),
+      ],
+    };
+    if (!userMsg.attachedFiles?.length) userMsg.attachedFiles = undefined;
+    set((s) => ({
+      messages: [...s.messages, userMsg],
+      droppedFiles: [],
+      attachments: [],
+      error: null,
+      errorType: null,
+    }));
+    try {
+      await useCartridgeStore.getState().start(sessionId, {
+        command,
+        text,
+        documents: attachments.map((a) => ({
+          label: a.label,
+          content: a.content,
+          pinned: a.pinned ?? false,
+        })),
+        attached_paths: files.map((f) => f.path),
+      });
+      return true;
+    } catch (e) {
+      // Nothing was stored: take the request back out and hand the
+      // attachments back to the composer.
+      set((s) => ({
+        messages: s.messages.filter((m) => m.id !== userMsg.id),
+        droppedFiles: s.sessionId === sessionId ? files : s.droppedFiles,
+        attachments: s.sessionId === sessionId ? attachments : s.attachments,
+        error: String(e),
+      }));
+      return false;
+    }
+  };
+
   const doSend = async (
     text: string,
     snapshot?: {
@@ -891,11 +957,8 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       pendingImages: PendingImage[];
     },
     debate = false,
-    /** `/deepresearch`: start a research run with this turn as its turn 0. */
-    research?: { maxTurns: number | null },
-    /** `/critique`: `start` for the command's own turn, `continue` for the
-        answer to its brief. */
-    critique?: 'start' | 'continue',
+    /** A cartridge command: the engine runs it instead of a turn. */
+    cartridge?: string,
     /** `/tidy`: Kitty grades the chats and this turn proposes a tidy. */
     tidy = false,
     /** `/schedule`: this turn proposes a scheduled task. */
@@ -928,6 +991,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // not have this prompt prepared (and later sent) against the session
       // it was started for — abort cleanly instead.
       if (get().sessionId !== sessionId) return false;
+      if (cartridge) return await startCartridge(sessionId, cartridge, trimmed, attachments, files);
 
       // Agentic-mode images go as native ACP image content blocks instead of a
       // bare filesystem path reference (Round-3 item 17 — fixes untrusted/remote
@@ -991,7 +1055,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // there'd be no record of it on the sent message at all (Round-7 fix).
       const attachedFiles: {
         name: string;
-        kind: 'file' | 'document' | 'image' | 'debate' | 'critique';
+        kind: 'file' | 'document' | 'image' | 'debate';
       }[] = [
         ...otherFiles.map((f) => ({ name: f.name, kind: 'file' as const })),
         ...imageFiles.map((f) => ({ name: f.name, kind: 'image' as const })),
@@ -1001,8 +1065,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
           kind: 'image' as const,
         })),
         ...(debate ? [{ name: 'Debate brief', kind: 'debate' as const }] : []),
-        ...(critique === 'start' ? [{ name: 'Critique playbook', kind: 'critique' as const }] : []),
-        ...(research ? [{ name: 'Deep research instructions', kind: 'document' as const }] : []),
         ...(tidy ? [{ name: 'Tidy candidates', kind: 'document' as const }] : []),
         ...(schedule ? [{ name: 'Scheduling instructions', kind: 'document' as const }] : []),
         ...(ssh ? [{ name: 'Server instructions', kind: 'document' as const }] : []),
@@ -1014,7 +1076,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         text:
           trimmed ||
           (debate ? '/debate' : '') ||
-          (critique === 'start' ? '/critique' : '') ||
           (attachments.length
             ? `(${attachments.length} document(s))`
             : pendingImages.length
@@ -1069,8 +1130,6 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         attachedPaths,
         documents,
         debate,
-        research ? { max_turns: research.maxTurns } : undefined,
-        critique,
         tidy,
         schedule,
         ssh
@@ -2183,6 +2242,21 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         messages.slice(assistantIndex + 1).some((m) => m.role === 'assistant' || m.role === 'user')
       )
         return;
+      // A cartridge's deliverable is run again by the engine, the same way,
+      // rather than asked of the chat's own model; the chat reloads with the
+      // new one when it is done (`CartridgeRunCard`).
+      const cartridges = useCartridgeStore.getState();
+      const sessionRuns = cartridges.runs.filter((r) => r.session_id === sessionId);
+      const delivering = runDelivering(sessionRuns, target.text);
+      if (delivering) {
+        if (hasLiveRun(sessionRuns, sessionId)) return;
+        try {
+          await cartridges.rerun(delivering.id, delivering.variant);
+        } catch (e) {
+          set({ error: String(e) });
+        }
+        return;
+      }
 
       // The same chat asks its last question again (the backend re-sends the
       // original turn, images and inlined documents included, with a note to
@@ -2228,8 +2302,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       text: string,
       opts?: {
         debate?: boolean;
-        critique?: boolean;
-        research?: { maxTurns: number | null };
+        cartridge?: string;
         tidy?: boolean;
         schedule?: boolean;
         ssh?: boolean;
@@ -2237,27 +2310,26 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
     ) => {
       const trimmed = text.trim();
       const debate = opts?.debate ?? false;
-      const research = opts?.research;
+      const cartridge = opts?.cartridge;
       const tidy = opts?.tidy ?? false;
       const schedule = opts?.schedule ?? false;
       const ssh = opts?.ssh ?? false;
-      // `/critique` starts one; the next message answers its brief and runs it.
-      const critique: 'start' | 'continue' | undefined = opts?.critique
-        ? 'start'
-        : answersCritiqueBrief(get().messages)
-          ? 'continue'
-          : undefined;
-      // A research run needs a brief to plan from.
-      if (research && !trimmed) return;
+      // A chat runs one thing at a time: no turn while a cartridge runs.
+      const sid = get().sessionId;
+      if (sid && hasLiveRun(useCartridgeStore.getState().runs, sid)) return;
+      // A command with nothing to work on is the composer's hint to show.
+      if (cartridge && !trimmed && !get().attachments.length && !get().droppedFiles.length) return;
       // So does a scheduled task: `/schedule` alone has nothing to schedule.
       if (schedule && !trimmed) return;
       // Nor does `/ssh` alone say what to do on the server.
       if (ssh && !trimmed) return;
-      // `/debate` and `/critique` alone are requests too: the brief says what to do.
+      // `/debate` alone is a request too: the brief says what to do. So is a
+      // cartridge command alone, which runs its default request on what is
+      // attached.
       if (
         sendInFlight ||
         get().busy ||
-        !(debate || critique === 'start' || hasSomethingToSend(trimmed, get()))
+        !(debate || cartridge || hasSomethingToSend(trimmed, get()))
       ) {
         return;
       }
@@ -2267,7 +2339,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
       // and enqueue two prompts.
       sendInFlight = true;
       try {
-        await doSend(trimmed, undefined, debate, research, critique, tidy, schedule, ssh);
+        await doSend(trimmed, undefined, debate, cartridge, tidy, schedule, ssh);
       } finally {
         sendInFlight = false;
       }

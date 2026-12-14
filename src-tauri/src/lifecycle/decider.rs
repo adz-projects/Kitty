@@ -90,6 +90,7 @@ pub fn desired(
             "ingest_gate": f.ingest_gate,
             "page_classify": f.page_classify,
             "shell_screen": f.shell_screen,
+            "cartridge_variant": f.cartridge_variant,
         },
         "thresholds": Value::Object(settings.thresholds.clone()),
         "tool_groups": tool_groups(),

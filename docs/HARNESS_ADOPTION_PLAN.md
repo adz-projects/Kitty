@@ -233,6 +233,14 @@ require 3.
     `ResearchProgressCard`, `research://progress`, and `submit_research_plan` from
     `approvals::ALWAYS_ASK_TOOLS`;
   - Settings → Specialists → Writing critique. Author context, if kept, becomes one line of the request.
+- **As built (Phase 5):**
+  - Author context was dropped rather than kept.
+  - The engine stores a run's documents, so `POST /api/cartridge-runs/{id}/rerun` serves both the
+    other-variant button and Regenerate on a deliverable.
+  - `start` takes the `message` Kitty composed, so a reloaded chat shows the request's chips.
+  - The running stage reports `started_ms` and `last_activity_ms`, which the card's liveness line uses.
+  - The overlay starts a run in a new chat and opens that chat.
+  - The chat takes no turn while a run is going.
 
 ### Bacon
 
