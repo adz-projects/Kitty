@@ -307,6 +307,12 @@ Android), `pnpm build`, and the tests named.
 7. **Harness.** Add an `engine` runner to `trainer/runner.py` that calls `POST /api/chat/{id}/cartridge`. From
    then on, the Harness tunes and scores exactly the code path the apps ship, and conformance holds by
    construction.
+   *Deferred (2026-12-14): tooling only, nothing an app ships depends on it; build it when cartridges are
+   next tuned. Decided: the runner reuses the engine's own `cartridge.toml` and swaps in the Harness's
+   current prompt files (by `SOURCES.json`'s mapping), registering the result as the Harness's own
+   cartridge, and always names the variant (`critique` → default, `critique-verify` → factcheck,
+   `scholarly-research` → oneshot or multishot). Stage traces are rebuilt from each stage session's
+   history, stats and timings; `MIN_API_VERSION` goes to 3.*
 8. **Android.** The in-process engine carries the same module. Check both commands on the device: the
    Python guest is not needed, and kitty-web and kitty-tools are in-process there.
 
