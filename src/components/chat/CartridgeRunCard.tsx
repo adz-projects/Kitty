@@ -6,9 +6,12 @@ import {
   otherVariants,
   runDelivering,
   runForSession,
+  reportLabel,
+  runStartedMs,
   runStatusLine,
   stageLabel,
   usesWebSearch,
+  variantLabel,
 } from '@/lib/cartridges';
 import { ipc } from '@/lib/ipc';
 import { isAndroid } from '@/lib/platform';
@@ -100,6 +103,8 @@ export function CartridgeRunCard({ sessionId }: { sessionId: string | null }) {
   const braveNotice = usesWebSearch(run, catalog) && braveConfigured === false;
   const cur = run.current ?? null;
   const stalled = isStalled(run, now);
+  const variant = variantLabel(run, catalog);
+  const started = runStartedMs(run);
 
   const watch = (stageSession: string, label: string) => {
     if (isAndroid()) {
@@ -127,13 +132,27 @@ export function CartridgeRunCard({ sessionId }: { sessionId: string | null }) {
     }
   };
 
+  // A new chat that starts from the deliverable: it rides as a document
+  // chip, so the next message is about the report, not a copy of it.
+  const continueInNewChat = async () => {
+    const report = run.deliverable ?? '';
+    if (!report.trim()) return;
+    setError(null);
+    try {
+      const chat = useChatStore.getState();
+      await chat.newSession();
+      useChatStore.getState().addPastedText(report, reportLabel(report, name));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   return (
     <section className="run-card" aria-label={`${name} run`}>
       <div className="run-card-head">
         <strong>{name}</strong>
         <span className="muted" title={run.choice_reason ?? undefined}>
-          {run.variant}
-          {run.choice_reason ? ` · ${run.choice_reason}` : ''}
+          {variant ? `${variant}${run.choice_reason ? ` · ${run.choice_reason}` : ''}` : ''}
         </span>
         {live && (
           <button onClick={() => void cancel(run.id)} title="Stop the run. Nothing is posted.">
@@ -156,31 +175,32 @@ export function CartridgeRunCard({ sessionId }: { sessionId: string | null }) {
         </ol>
       )}
       <div role="status" className="run-card-status">
+        {live && <span className="progress-dot" aria-hidden="true" />}
         <span>{runStatusLine(run)}</span>
+        {live && started !== null && (
+          <span className="muted run-elapsed">{formatDuration(now - started)}</span>
+        )}
         {cur && (
           <button
             className="link"
-            onClick={() => watch(cur.session_id, `${name}: ${stageLabel(cur.stage)}`)}
+            onClick={() =>
+              watch(
+                cur.session_id,
+                run.stages.length > 1 ? `${name}: ${stageLabel(cur.stage)}` : name
+              )
+            }
             title="Open this stage's chat in a new window and follow it live"
           >
             Watch
           </button>
         )}
       </div>
-      {live && cur && (
-        <div className={stalled ? 'run-pulse run-stalled' : 'run-pulse muted'}>
-          {stalled
-            ? `No activity for ${formatDuration(now - cur.last_activity_ms)}. It may be stuck: Stop it, or give it a little longer.`
-            : [
-                `Last activity ${formatDuration(now - cur.last_activity_ms)} ago`,
-                `this stage ${formatDuration(now - cur.started_ms)}`,
-                cur.tool_calls ? `${cur.tool_calls} tool calls` : null,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+      {live && stalled && cur && (
+        <div className="run-notice run-stalled">
+          No activity for {formatDuration(now - cur.last_activity_ms)}. It may be stuck: Stop it, or
+          give it a little longer.
         </div>
       )}
-      {live && cur?.text && <div className="run-live-text muted">{cur.text}</div>}
       {braveNotice && (
         <div className="run-notice">
           This searches the web without a Brave key, so it uses DuckDuckGo and Bing. Kitty’s tested
@@ -192,6 +212,14 @@ export function CartridgeRunCard({ sessionId }: { sessionId: string | null }) {
       )}
       {!live && (
         <div className="run-card-actions">
+          {run.status === 'done' && run.deliverable && (
+            <button
+              onClick={() => void continueInNewChat()}
+              title="Start a new chat with this as its context"
+            >
+              New chat from this
+            </button>
+          )}
           {run.status !== 'done' && (
             <>
               <button onClick={() => void runAgain(run.variant)}>Run again</button>

@@ -267,10 +267,12 @@ engine-managed) and why mixing them is a bug.
   since a stage has no folder. The engine picks the variant from trigger
   words, else from the decision model when it is confident
   (`cartridge_variant`), else the default, and runs each stage in a child
-  session with memory off. `CartridgeRunCard` shows the variant and why, the
-  stages, the live text, time since the last activity, Watch and Stop; then
-  the chat reloads with the deliverable and the card offers the other
-  variant (`rerun_cartridge`). A web variant without a Brave key gets a
+  session with memory off, and names an unnamed chat from the request and
+  document. `CartridgeRunCard` shows a non-default variant and why, the
+  stages, what it is doing with the time since it started, Watch (the
+  stage's session, joined live: `/stream?from=now`) and Stop; then the chat
+  reloads with the deliverable and the card offers a new chat from it and
+  the other variant (`rerun_cartridge`). A web variant without a Brave key gets a
   notice: every tested run used Brave. The chat takes no turn while a run
   goes, and Regenerate on a deliverable reruns it. Desktop and Android.
 - **Tidy** (`bigtiny/tidy.rs`, `commands/tidy.rs`, `lib/tidy.ts`,

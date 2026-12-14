@@ -1302,15 +1302,18 @@ fn urlencoding_component(s: &str) -> String {
         .collect()
 }
 
-/// Follow a turn already running in another place (a specialist's own chat,
-/// opened to watch it): its frames so far, then live, as `chat://*` events,
-/// ending with `chat://complete`. `Ok(false)` when nothing is running there.
+/// Follow a turn already running in another place (a specialist's or a
+/// cartridge stage's own chat, opened to watch it), as `chat://*` events
+/// ending with `chat://complete`. The window has just loaded the transcript,
+/// which holds the finished steps, so it joins where the turn is
+/// (`?from=now`): the step under way's text so far, then live. `Ok(false)`
+/// when nothing is running there.
 pub async fn attach_session_stream(app: &AppHandle, session_id: &str) -> Result<bool, String> {
     let client = ensure_client(app)?;
     let resp = client
         .request_stream(
             reqwest::Method::GET,
-            &format!("/api/chat/{session_id}/stream"),
+            &format!("/api/chat/{session_id}/stream?from=now"),
         )
         .send()
         .await

@@ -201,17 +201,41 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
-/** One line on where a run is. */
+/** What a tool call is doing, in words. */
+const TOOL_ACTIVITY: Record<string, string> = {
+  lean_web_search: 'Searching the web',
+  lean_web_search_read_chunk: 'Reading search results',
+  lean_web_scrape: 'Reading a page',
+  lean_web_find_document: 'Looking for a document',
+  lean_pdf_read_text: 'Reading a PDF',
+  lean_pdf_read_outline: 'Reading a PDF',
+  lean_word_read_text: 'Reading a document',
+  lean_word_read_outline: 'Reading a document',
+  lean_excel_inspect: 'Reading a spreadsheet',
+  lean_excel_read_rows: 'Reading a spreadsheet',
+  lean_file_read: 'Reading a file',
+  lean_doc_read_chunk: 'Reading a document',
+  lean_doc_search: 'Searching a document',
+};
+
+/** One line on where a run is: the stage when there is more than one, and
+    what it is doing. */
 export function runStatusLine(run: CartridgeRun): string {
   switch (run.status) {
     case 'running': {
       const cur = run.current;
       if (!cur) return 'Starting…';
+      const running = cur.tools.filter((t) => t.status === 'running').map((t) => t.name);
+      const last = running[running.length - 1];
+      const doing = last
+        ? (TOOL_ACTIVITY[last] ?? 'Using a tool')
+        : cur.text
+          ? 'Writing'
+          : 'Thinking';
+      if (run.stages.length < 2) return `${doing}…`;
       const i = run.stages.findIndex((s) => s.id === cur.stage);
-      const of = run.stages.length > 1 && i >= 0 ? ` (${i + 1} of ${run.stages.length})` : '';
-      const tools = cur.tools.filter((t) => t.status === 'running').map((t) => t.name);
-      const doing = tools.length ? `: ${tools.join(', ')}` : cur.text ? ': writing' : '';
-      return `${stageLabel(cur.stage)}${of}${doing}`;
+      const of = i >= 0 ? ` (${i + 1} of ${run.stages.length})` : '';
+      return `${stageLabel(cur.stage)}${of}: ${doing.toLowerCase()}…`;
     }
     case 'done':
       return run.output_path ? `Done. Saved to ${run.output_path}` : 'Done.';
@@ -222,4 +246,39 @@ export function runStatusLine(run: CartridgeRun): string {
     default:
       return run.error ? `Failed: ${run.error}` : 'Failed.';
   }
+}
+
+/** The chip label for a deliverable carried into a new chat: its first
+    heading when it starts with one, else the cartridge's name. */
+export function reportLabel(report: string, name: string): string {
+  const first = report.trimStart().split('\n', 1)[0] ?? '';
+  const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(first)?.[1]?.replace(/[*_`]/g, '').trim();
+  if (!heading) return name;
+  return heading.length > 80 ? `${heading.slice(0, 79)}…` : heading;
+}
+
+/** When a run started, in ms: the engine stores `created_at` as SQLite's UTC
+    `YYYY-MM-DD HH:MM:SS`. Falls back to the current stage's start. */
+export function runStartedMs(run: CartridgeRun): number | null {
+  if (run.created_at) {
+    const iso = run.created_at.includes('T') ? run.created_at : run.created_at.replace(' ', 'T');
+    const ms = Date.parse(/(?:[zZ]|[+-]\d\d:?\d\d)$/.test(iso) ? iso : `${iso}Z`);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  return run.current?.started_ms ?? null;
+}
+
+const VARIANT_LABELS: Record<string, string> = {
+  factcheck: 'with fact-checking',
+  multishot: 'multishot',
+  oneshot: 'one pass',
+};
+
+/** How the card names a run's variant: nothing for the cartridge's default
+    (a critique is always one pass), else words for it. */
+export function variantLabel(run: CartridgeRun, catalog: CartridgeInfo[]): string | null {
+  const def =
+    run.default_variant ?? catalog.find((c) => c.id === run.cartridge.id)?.default_variant;
+  if (!run.variant || run.variant === def) return null;
+  return VARIANT_LABELS[run.variant] ?? run.variant;
 }

@@ -2288,25 +2288,18 @@ body:has(.overlay-root) {
 }
 .run-card-status {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
-.run-pulse,
+.run-elapsed {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.9em;
+}
 .run-notice {
   font-size: 0.85em;
 }
 .run-stalled {
   color: var(--warn);
-}
-.run-live-text {
-  max-height: 6.5em;
-  overflow: hidden;
-  font-size: 0.85em;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  /* The newest words are at the bottom: keep them in view. */
-  display: flex;
-  flex-direction: column-reverse;
 }
 .run-card-actions {
   display: flex;

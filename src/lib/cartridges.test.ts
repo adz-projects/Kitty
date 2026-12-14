@@ -7,13 +7,16 @@ import {
   isStalled,
   otherVariants,
   parseCartridgeCommand,
+  reportLabel,
   runDelivering,
   runForSession,
+  runStartedMs,
   runStatusLine,
   stageLabel,
   STALL_MS,
   upsertRun,
   usesWebSearch,
+  variantLabel,
   type CartridgeRun,
 } from './cartridges';
 import { CATALOG, CRITIQUE, DEEP_RESEARCH } from './cartridges.fixture';
@@ -139,15 +142,59 @@ describe('a run', () => {
       started_ms: 0,
       last_activity_ms: 0,
     };
-    expect(runStatusLine(run({ current }))).toBe('Wave 2 (2 of 3): lean_web_search');
+    expect(runStatusLine(run({ current }))).toBe('Wave 2 (2 of 3): searching the web…');
     expect(runStatusLine(run({ current: { ...current, tools: [], text: 'So' } }))).toBe(
-      'Wave 2 (2 of 3): writing'
+      'Wave 2 (2 of 3): writing…'
     );
+    // One stage: no stage name to give, just what it is doing.
+    const one = run({
+      cartridge: { id: 'critique', version: '0.3.0', command: 'critique' },
+      variant: 'default',
+      stages: [{ id: 'oneshot', status: 'running' }],
+      current: { ...current, stage: 'oneshot', tools: [] },
+    });
+    expect(runStatusLine(one)).toBe('Thinking…');
+    expect(
+      runStatusLine({
+        ...one,
+        current: {
+          ...current,
+          stage: 'oneshot',
+          tools: [{ call_id: '2', name: 'x', status: 'running' }],
+        },
+      })
+    ).toBe('Using a tool…');
     expect(runStatusLine(run())).toBe('Starting…');
     expect(runStatusLine(run({ status: 'done', output_path: 'C:/o.md' }))).toBe(
       'Done. Saved to C:/o.md'
     );
     expect(runStatusLine(run({ status: 'failed', error: 'timed out' }))).toBe('Failed: timed out');
+  });
+
+  it('names a variant only when it is not the default', () => {
+    const critique = run({
+      cartridge: { id: 'critique', version: '0.3.0', command: 'critique' },
+      variant: CRITIQUE.default_variant,
+    });
+    expect(variantLabel(critique, CATALOG)).toBeNull();
+    expect(variantLabel({ ...critique, variant: 'factcheck' }, CATALOG)).toBe('with fact-checking');
+    expect(variantLabel(run({ variant: DEEP_RESEARCH.default_variant }), CATALOG)).toBeNull();
+    expect(variantLabel(run({ variant: 'multishot' }), CATALOG)).toBe('multishot');
+  });
+
+  it('times a run from when it started', () => {
+    expect(runStartedMs(run({ created_at: '2026-12-14 10:00:00' }))).toBe(
+      Date.UTC(2026, 11, 14, 10, 0, 0)
+    );
+    expect(runStartedMs(run({ created_at: '2026-12-14T10:00:00+01:00' }))).toBe(
+      Date.UTC(2026, 11, 14, 9, 0, 0)
+    );
+    expect(runStartedMs(run({ created_at: '' }))).toBeNull();
+  });
+
+  it('labels a carried-over report by its heading', () => {
+    expect(reportLabel('# **Cats** and dogs\n\nBody', 'Deep research')).toBe('Cats and dogs');
+    expect(reportLabel('No heading here', 'Critique')).toBe('Critique');
   });
 
   it('labels stages and durations', () => {

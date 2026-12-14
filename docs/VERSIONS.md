@@ -305,6 +305,8 @@ Harness's tested conditions (`docs/HARNESS_ADOPTION_PLAN.md` §1). Breaking:
 | The decider's `cartridge_variant` use and `cartridge_variant_min` threshold | Settings → Helper Models → Decision model: run the other variant when the request asks for it without a trigger word |
 | Removed: `/api/research*`, `research_progress`, the `research` in-process MCP server, `submit_research_plan` (migration 040 notes runs still going in their chats) | `bigtiny::mcp::RETIRED_BUILTINS` drops the server's row |
 | The built-in `researcher` may call every reader the scraper's hints name (`BUILTIN_VERSION` 2) | Delegates read the PDFs and documents they download |
+| `GET /api/chat/{id}/stream?from=now`: the step under way's text so far, then live; a cartridge stage's turn keeps its text | Watch on the card: the window reads the stage's transcript, then follows it (`attach_session_stream`, also a specialist's Watch) |
+| A run's unnamed chat is titled from the cartridge, request and first document; `session_title` on the app stream | The chat list names a run's chat like any other |
 
 Kitty deletes its own `critic` specialist once (`kitty_specialists.rs`) and
 no longer has `config.critique`.

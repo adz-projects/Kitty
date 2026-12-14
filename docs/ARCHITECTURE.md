@@ -277,11 +277,17 @@ by name:
   composes (`turn_text::compose`) is what the chat stores, so the chips come
   back on reload. The overlay starts the run in a new chat and opens it.
 - **`CartridgeRunCard`** follows `cartridge://progress`: the variant and why
-  it was chosen, the stages, what the current stage is writing, time since
-  its last activity, Watch (the stage's own session) and Stop; at the end it
-  reloads the chat once for the deliverable and offers the other variant
-  (`rerun_cartridge`). The chat takes no turn while a run is going, and
-  Regenerate on a deliverable reruns it.
+  it was chosen (nothing for the default, so a critique never says
+  "oneshot"), the stages when there are several, one line on what it is doing
+  with a pulsing dot and the time since the run started, a warning when it
+  has been silent for minutes, Watch and Stop. Watch opens the stage's own
+  session, which reads its transcript and then joins the turn where it is
+  (`/stream?from=now`), so the model's writing streams in. At the end the
+  card reloads the chat once for the deliverable and offers "New chat from
+  this" (a new chat with the deliverable as a document chip) and the other
+  variant (`rerun_cartridge`). The chat takes no turn while a run is going,
+  and Regenerate on a deliverable reruns it. The engine names a run's chat
+  from its request and document.
 
 The two memory engines — behavioural (`plugins/adaptive-pathway_rust`) and
 factual (`plugins/memorabilia_rust`) — are linked into the engine and hosted per
