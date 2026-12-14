@@ -81,6 +81,13 @@ struct TurnBuffer {
     /// served the tail and closed immediately rather than waiting on a turn
     /// that has already finished.
     finished: bool,
+    /// A watched turn ([`ReplayBuffers::begin_watched`]): text deltas are
+    /// kept, so someone following it sees the model write.
+    keep_text: bool,
+    /// A watched turn's text since its last step boundary (a model call's
+    /// end or a tool call): what a watcher joining now has missed of the
+    /// step under way, since the transcript holds only finished steps.
+    partial: String,
 }
 
 impl TurnBuffer {
@@ -92,6 +99,8 @@ impl TurnBuffer {
             next_id: 1,
             dropped_deltas: 0,
             finished: false,
+            keep_text: false,
+            partial: String::new(),
         }
     }
 }
@@ -127,6 +136,31 @@ impl ReplayBuffers {
         self.turns.insert(session_id.to_string(), TurnBuffer::new());
     }
 
+    /// Start a buffer for a turn that runs with no client of its own (a
+    /// cartridge stage) and that someone may open to watch: its text is kept
+    /// as well. The caller sends deltas coalesced, so the buffer's caps still
+    /// hold minutes of a turn.
+    pub fn begin_watched(&self, session_id: &str) {
+        self.sweep_expired(FINISHED_TTL);
+        let mut buf = TurnBuffer::new();
+        buf.keep_text = true;
+        self.turns.insert(session_id.to_string(), buf);
+    }
+
+    /// Where a watcher joining a running turn now starts: after the newest
+    /// event held, with the step under way's text so far. `None` when no
+    /// turn is running there.
+    pub fn join_now(&self, session_id: &str) -> Option<JoinNow> {
+        let buf = self.turns.get(session_id)?;
+        if buf.finished {
+            return None;
+        }
+        Some(JoinNow {
+            last_id: buf.events.back().map(|(r, _)| r.id),
+            partial: buf.partial.clone(),
+        })
+    }
+
     /// Drop the buffers of turns that finished longer than `ttl` ago.
     fn sweep_expired(&self, ttl: Duration) {
         self.turns
@@ -146,7 +180,15 @@ impl ReplayBuffers {
     /// text deltas are deliberately best-effort.
     pub fn record(&self, session_id: &str, event: &SSEEvent) -> Option<u64> {
         let mut buf = self.turns.get_mut(session_id)?;
-        if !is_structural(event) {
+        if buf.keep_text {
+            match event.event_type {
+                SSEEventType::LlmDelta => buf
+                    .partial
+                    .push_str(event.content.as_deref().unwrap_or_default()),
+                SSEEventType::LlmStop | SSEEventType::ToolStart => buf.partial.clear(),
+                _ => {}
+            }
+        } else if !is_structural(event) {
             // Counted, not stored. See the module docs.
             buf.dropped_deltas += 1;
             return None;
@@ -232,6 +274,15 @@ impl ReplayBuffers {
     }
 }
 
+/// Where a watcher joins a running turn ([`ReplayBuffers::join_now`]).
+#[derive(Debug)]
+pub struct JoinNow {
+    /// Follow from after this event; `None` when nothing is held yet.
+    pub last_id: Option<u64>,
+    /// The step under way's text so far.
+    pub partial: String,
+}
+
 /// What a resuming client is given.
 #[derive(Debug)]
 pub struct Replay {
@@ -260,6 +311,36 @@ mod tests {
 
     fn delta(text: &str) -> SSEEvent {
         SSEEvent::content(text)
+    }
+
+    #[test]
+    fn a_watched_turn_keeps_its_text_and_is_joined_mid_step() {
+        let b = ReplayBuffers::new();
+        b.begin_watched("s");
+        b.record("s", &delta("Thinking about "));
+        b.record("s", &tool());
+        b.record("s", &delta("The answer "));
+        b.record("s", &delta("is 42"));
+        let all = b.since("s", None).unwrap();
+        assert_eq!(all.events.len(), 4, "deltas are kept");
+        assert_eq!(all.dropped_deltas, 0);
+
+        let join = b.join_now("s").unwrap();
+        assert_eq!(join.last_id, Some(4));
+        assert_eq!(join.partial, "The answer is 42", "only the step under way");
+
+        let mut end = delta("");
+        end.is_last = true;
+        b.record("s", &end);
+        assert!(b.join_now("s").is_none(), "nothing to join once it ends");
+
+        b.begin("t");
+        b.record("t", &delta("dropped"));
+        assert_eq!(
+            b.join_now("t").unwrap().partial,
+            "",
+            "a /send turn keeps no text"
+        );
     }
 
     fn tool() -> SSEEvent {

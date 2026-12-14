@@ -232,6 +232,39 @@ impl Agent {
         &self.decider
     }
 
+    /// Name a chat that has no turn of its own (a cartridge run's), the way a
+    /// turn names its chat: in the background, once, and only while it has no
+    /// name, drawn from `source` (what the chat is about). The title reaches
+    /// the owning app on its event stream.
+    pub fn title_in_background(
+        &self,
+        session_id: &str,
+        provider_id: Option<String>,
+        model: Option<String>,
+        source: String,
+    ) {
+        let pool = self.db.clone();
+        let summarizer = self.summarizer.clone();
+        let app_events = self.app_events.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            // Nobody follows this chat's turn stream: the app stream is the
+            // title's only reader.
+            let (tx, _unread) = mpsc::unbounded_channel();
+            loop_::derive_and_set_title(
+                &pool,
+                &session_id,
+                &summarizer,
+                provider_id.as_deref(),
+                model,
+                &tx,
+                Some(app_events),
+                Some(&source),
+            )
+            .await;
+        });
+    }
+
     /// Where events an app should hear about outside a turn's own stream are
     /// published (see `server::app_events`).
     pub fn app_events(&self) -> &Arc<crate::server::app_events::AppEvents> {

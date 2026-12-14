@@ -166,6 +166,14 @@ the turn, so they were never recoverable. A resume that lost text is announced
 with a `session_status` of `ResumedWithGap` before the replay — a gap you know
 about can be repaired by reading `/history`; one you do not know about cannot.
 
+**Watching (API 3).** `GET /api/chat/{id}/stream?from=now` is for a client
+that has just read the session's `/history`, which holds the turn's finished
+steps: it is sent the step under way's text so far as one `llm_delta`, then
+follows what comes next, so nothing is shown twice. A cartridge stage's
+session is watchable this way: its turn keeps its text too (sent in chunks,
+about every 250 ms). For a turn started with `/send`, text is not kept and
+`from=now` starts with nothing. **404** when no turn is running there.
+
 ## Jobs
 
 Detached work: a turn with no stream attached, so it survives your process
@@ -263,6 +271,16 @@ chat's stream when it has one: `run_id`, `session_id` (the chat), `content`
 (the status) and `run` (the object above). One is sent when the run starts,
 at each stage, step and tool call, at most every 400 ms for text, and when it
 ends.
+
+**Watching a stage.** `current.session_id` can be followed live with
+`GET /api/chat/{id}/stream?from=now` after reading its `/history` (see
+Resuming).
+
+**The chat's title.** A run started in a chat with no name names it, as a
+turn would: in the background, from the cartridge's name, the request and the
+start of the first document, so a bare `/critique` still gets a title that
+says what the draft is about. The `session_title` event reaches the app on
+its event stream.
 
 ## Deep research (removed in API 3)
 

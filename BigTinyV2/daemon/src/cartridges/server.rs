@@ -34,6 +34,7 @@ fn runner(state: &AppState) -> Runner {
         pool: state.db.clone(),
         agent: state.agent.clone(),
         mcp: state.mcp.clone(),
+        replay: state.replay.clone(),
     }
 }
 

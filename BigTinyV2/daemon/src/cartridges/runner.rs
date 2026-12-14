@@ -286,6 +286,9 @@ pub struct Runner {
     pub pool: SqlitePool,
     pub agent: Arc<Agent>,
     pub mcp: Arc<MCPManager>,
+    /// Where a stage's events are kept for someone watching its session
+    /// (`GET /api/chat/{id}/stream?from=now`).
+    pub replay: crate::server::replay::SharedReplay,
 }
 
 impl Runner {
@@ -407,6 +410,17 @@ impl Runner {
             drop(release);
             return Err(StartError::Internal(e.to_string()));
         }
+        // A chat that is only a run is named like any other, from what it
+        // is about; one already named (a rerun, a run in a longer chat)
+        // keeps its name.
+        let chat_meta = chat_metadata(&self.pool, chat).await;
+        let text = |k: &str| chat_meta.get(k).and_then(Value::as_str).map(str::to_string);
+        self.agent.title_in_background(
+            chat,
+            text("provider"),
+            text("model"),
+            title_source(&cartridge.name, &req.text, &documents),
+        );
 
         let task = spec::render_task(&cartridge.command, &req.text, &documents);
         let view = run_view(&row, &cartridge, None);
@@ -674,6 +688,8 @@ impl Runner {
         };
         set_current(live, &current);
         self.publish(row, cartridge, Some(&current));
+        self.replay.begin_watched(session);
+        let mut watch = WatchFeed::new(session, self.replay.clone());
 
         let (otx, mut orx) = mpsc::unbounded_channel::<SSEEvent>();
         let turn = self
@@ -694,6 +710,7 @@ impl Runner {
                 biased;
                 r = &mut turn => break r,
                 Some(ev) = orx.recv() => {
+                    watch.push(&ev);
                     text.observe(&ev);
                     current.last_activity_ms = chrono::Utc::now().timestamp_millis();
                     if update_current(&mut current, &ev, text.since_tool())
@@ -716,9 +733,11 @@ impl Runner {
         };
         // The watcher has finished, so the rest of the events are queued.
         while let Some(ev) = orx.recv().await {
+            watch.push(&ev);
             text.observe(&ev);
             update_current(&mut current, &ev, text.since_tool());
         }
+        watch.flush();
         StageOutcome {
             text: text.finish(),
             tool_calls: current.tool_calls,
@@ -740,6 +759,62 @@ struct StageOutcome {
     error: Option<String>,
     timed_out: bool,
     cancelled: bool,
+}
+
+/// How often a watched stage's text goes to its replay buffer: one chunk per
+/// tick rather than one event per token, so the buffer's caps hold minutes.
+const WATCH_TEXT_EVERY: Duration = Duration::from_millis(250);
+
+/// A stage's events on their way to its replay buffer, text deltas merged.
+struct WatchFeed {
+    session: String,
+    replay: crate::server::replay::SharedReplay,
+    /// Text of one kind (answer or reasoning) not yet recorded.
+    pending: Option<SSEEvent>,
+    since: Instant,
+}
+
+impl WatchFeed {
+    fn new(session: &str, replay: crate::server::replay::SharedReplay) -> Self {
+        Self {
+            session: session.to_string(),
+            replay,
+            pending: None,
+            since: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, ev: &SSEEvent) {
+        let text = matches!(
+            ev.event_type,
+            SSEEventType::LlmDelta | SSEEventType::ReasoningDelta
+        ) && !ev.is_last;
+        if !text {
+            self.flush();
+            self.replay.record(&self.session, ev);
+            return;
+        }
+        match &mut self.pending {
+            Some(p) if p.event_type == ev.event_type => {
+                let more = ev.content.as_deref().unwrap_or_default();
+                p.content.get_or_insert_with(String::new).push_str(more);
+            }
+            _ => {
+                self.flush();
+                self.pending = Some(ev.clone());
+                self.since = Instant::now();
+            }
+        }
+        if self.since.elapsed() >= WATCH_TEXT_EVERY {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.replay.record(&self.session, &p);
+        }
+    }
 }
 
 fn set_current(live: &LiveRun, current: &Current) {
@@ -859,6 +934,21 @@ fn bare_view(row: &RunRow) -> Value {
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     })
+}
+
+/// What a run's chat is titled from: the cartridge, the request, and the start
+/// of the first document (a draft to critique often comes with no request).
+fn title_source(cartridge: &str, request: &str, documents: &[String]) -> String {
+    let request = request.trim();
+    let head = if request.is_empty() {
+        format!("{cartridge} of this document")
+    } else {
+        format!("{cartridge}: {request}")
+    };
+    match documents.iter().map(|d| d.trim()).find(|d| !d.is_empty()) {
+        Some(doc) => format!("{head}\n\n{}", doc.chars().take(1500).collect::<String>()),
+        None => head,
+    }
 }
 
 async fn chat_metadata(pool: &SqlitePool, session: &str) -> Value {

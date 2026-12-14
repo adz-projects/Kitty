@@ -22,6 +22,7 @@ use bigtiny2::config::{BigTinyConfig, ProviderConfig};
 use bigtiny2::hitl::manager::HITLManager;
 use bigtiny2::mcp::MCPManager;
 use bigtiny2::provider::router::ProviderRouter;
+use bigtiny2::server::events::SSEEventType;
 use bigtiny2::storage::{messages, sessions};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -45,6 +46,8 @@ struct Rig {
     /// Unique per rig: runs in progress are tracked process-wide by chat.
     chat: String,
     runner: Runner,
+    /// The runner's replay buffers: what a watcher of a stage is served.
+    replay: bigtiny2::server::replay::SharedReplay,
     bodies: Bodies,
     _server: mockito::ServerGuard,
     _dir: tempfile::TempDir,
@@ -134,12 +137,16 @@ where
         bigtiny2::plugins::test_plugin_host(&pool),
         bigtiny2::plugins::test_memorabilia_host(&pool),
     ));
+    let replay: bigtiny2::server::replay::SharedReplay =
+        Arc::new(bigtiny2::server::replay::ReplayBuffers::new());
     Rig {
         runner: Runner {
             pool: pool.clone(),
             agent,
             mcp,
+            replay: replay.clone(),
         },
+        replay,
         pool,
         chat,
         bodies,
@@ -287,6 +294,55 @@ async fn the_chat_stores_the_apps_own_message_when_it_sends_one() {
         chat_messages(&rig.pool, &rig.chat).await[0].1,
         "--- draft.md ---\nThe draft.\n--- end of draft.md ---\n\n/critique"
     );
+}
+
+/// A chat that is only a run is named like any other: from what it is about,
+/// not from its bare command.
+#[tokio::test]
+async fn a_runs_chat_is_named_from_what_it_is_about() {
+    let rig = rig(false, |_, _| text_sse("The memo.")).await;
+    sessions::update_session_name(&rig.pool, &rig.chat, "")
+        .await
+        .unwrap();
+    let view = run(&rig, request("critique", "", &["\nA draft about cats.\n"])).await;
+    assert_eq!(view["status"], "done", "{view:#}");
+    let mut name = String::new();
+    for _ in 0..200 {
+        name = sessions::get_session(&rig.pool, &rig.chat)
+            .await
+            .unwrap()
+            .and_then(|r| r.name)
+            .unwrap_or_default();
+        if !name.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!name.is_empty(), "the chat is named");
+    assert!(!name.starts_with('/'), "not from the bare command: {name}");
+}
+
+/// Watch follows a stage's own session: its events, text included, are kept
+/// for the stream route, and the buffer ends when the stage does.
+#[tokio::test]
+async fn a_stage_can_be_watched_text_and_all() {
+    let rig = rig(false, |_, _| text_sse("The memo.")).await;
+    let view = run(&rig, request("critique", "", &["\nThe draft.\n"])).await;
+    assert_eq!(view["status"], "done", "{view:#}");
+    let stage = &stage_sessions(&view)[0];
+    let kept = rig
+        .replay
+        .since(stage, None)
+        .expect("a buffer for the stage");
+    assert!(kept.finished, "the stage's end closes it");
+    let text: String = kept
+        .events
+        .iter()
+        .filter(|r| r.event.event_type == SSEEventType::LlmDelta && !r.event.is_last)
+        .filter_map(|r| r.event.content.clone())
+        .collect();
+    assert_eq!(text, "The memo.");
+    assert_eq!(kept.dropped_deltas, 0);
 }
 
 #[tokio::test]

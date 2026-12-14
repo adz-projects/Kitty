@@ -1692,6 +1692,66 @@ async fn a_finished_turn_replays_its_tail_and_closes() {
 }
 
 #[tokio::test]
+async fn a_watcher_joins_a_watched_turn_where_it_is() {
+    // Someone opening a cartridge stage's session has just read its
+    // transcript: they get the step under way's text so far, then what
+    // follows, and nothing they have already seen.
+    use bigtiny2::server::events::{SSEEvent, SSEEventType};
+    let state = test_state().await;
+    let session = create_session(state.clone(), APP_A).await;
+    state.replay.begin_watched(&session);
+    state
+        .replay
+        .record(&session, &SSEEvent::content("Before the tool."));
+    state.replay.record(
+        &session,
+        &SSEEvent {
+            event_type: SSEEventType::ToolStart,
+            tool_name: Some("read_file".into()),
+            ..Default::default()
+        },
+    );
+    state.replay.record(&session, &SSEEvent::content("So far"));
+
+    let replay = state.replay.clone();
+    let later = session.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        replay.record(&later, &SSEEvent::content(", and more."));
+        replay.record(
+            &later,
+            &SSEEvent {
+                event_type: SSEEventType::SessionStatus,
+                content: Some("Completed".into()),
+                is_last: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let resp = router_as(state, APP_A)
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/chat/{session}/stream?from=now"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("So far"), "the step so far: {body}");
+    assert!(body.contains(", and more."), "then live: {body}");
+    assert!(body.contains("Completed"));
+    assert!(!body.contains("Before the tool"), "an earlier step: {body}");
+    assert!(
+        !body.contains("read_file"),
+        "already in the transcript: {body}"
+    );
+}
+
+#[tokio::test]
 async fn resuming_returns_only_what_came_after_the_given_id() {
     let state = test_state().await;
     let session = create_session(state.clone(), APP_A).await;

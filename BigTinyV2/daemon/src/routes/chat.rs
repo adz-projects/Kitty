@@ -279,6 +279,13 @@ fn sse_frame(event_id: Option<u64>, event: &SSEEvent) -> String {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AttachQuery {
+    /// `now`: join a running turn where it is, after reading its transcript.
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
 /// `GET /api/chat/{id}/stream` — rejoin a turn already in progress.
 ///
 /// This is the corollary of detached work: once a turn can outlive its
@@ -287,20 +294,42 @@ fn sse_frame(event_id: Option<u64>, event: &SSEEvent) -> String {
 ///
 /// `Last-Event-ID` (the standard SSE resume header) names the last frame the
 /// client saw. Anything after it is replayed, then the live stream continues.
+///
+/// `?from=now` is for a watcher that has just read the transcript, which
+/// holds the turn's finished steps: it starts with the step under way's text
+/// so far (kept only for a watched turn, `ReplayBuffers::begin_watched`) and
+/// then follows, so nothing is shown twice.
 pub async fn attach_stream(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<AppIdentity>,
     Path(id): Path<String>,
+    Query(query): Query<AttachQuery>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     if let Some(denied) = deny_unless_owned(&state, &id, &identity).await {
         return denied;
     }
 
-    let last_id = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut frames: Vec<String> = Vec::new();
+    let last_id = if query.from.as_deref() == Some("now") {
+        let Some(join) = state.replay.join_now(&id) else {
+            return err_response(
+                StatusCode::NOT_FOUND,
+                "no turn to attach to for this session",
+            );
+        };
+        if !join.partial.is_empty() {
+            let mut so_far = SSEEvent::content(&join.partial);
+            so_far.session_id = Some(id.clone());
+            frames.push(sse_frame(None, &so_far));
+        }
+        join.last_id
+    } else {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
 
     let Some(replay) = state.replay.since(&id, last_id) else {
         return err_response(
@@ -308,8 +337,6 @@ pub async fn attach_stream(
             "no turn to attach to for this session",
         );
     };
-
-    let mut frames: Vec<String> = Vec::new();
 
     // Tell the client up front if its transcript has a hole, rather than
     // handing it a silently incomplete one. A gap it knows about can be

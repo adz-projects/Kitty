@@ -1282,7 +1282,11 @@ fn truncate_title(s: &str) -> String {
 /// (see the call site in `run_tool_loop`), so it re-fetches the session's
 /// own persisted messages rather than reusing anything off the caller's
 /// stack.
-async fn derive_and_set_title(
+///
+/// `source` stands in for the first message when the chat's own says little
+/// (a cartridge run's is often just its command): what the title is drawn from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_and_set_title(
     pool: &SqlitePool,
     session_id: &str,
     summarizer: &SummarizerChain,
@@ -1290,6 +1294,7 @@ async fn derive_and_set_title(
     model: Option<String>,
     event_tx: &mpsc::UnboundedSender<SSEEvent>,
     app_events: Option<Arc<crate::server::app_events::AppEvents>>,
+    source: Option<&str>,
 ) {
     let Ok(Some(row)) = sessions::get_session(pool, session_id).await else {
         return;
@@ -1298,20 +1303,22 @@ async fn derive_and_set_title(
         return; // named by something else (e.g. a rename) while this was queued
     }
 
-    let title = match summarizer_title(pool, session_id, summarizer, provider_id, model).await {
-        Some(t) => t,
-        None => {
-            // Every summarizer leg failed — fall back to the same naive
-            // first-line derivation the send-time path used to do,
-            // sourced from the session's own persisted first message
-            // rather than a caller-supplied string (this runs detached,
-            // long after the original `user_message` argument existed).
-            match crate::storage::messages::get_first_user_message(pool, session_id).await {
-                Ok(Some(m)) => derive_title(&m.content.unwrap_or_default()),
-                _ => return,
+    let title =
+        match summarizer_title(pool, session_id, summarizer, provider_id, model, source).await {
+            Some(t) => t,
+            None if source.is_some() => derive_title(source.unwrap_or_default()),
+            None => {
+                // Every summarizer leg failed — fall back to the same naive
+                // first-line derivation the send-time path used to do,
+                // sourced from the session's own persisted first message
+                // rather than a caller-supplied string (this runs detached,
+                // long after the original `user_message` argument existed).
+                match crate::storage::messages::get_first_user_message(pool, session_id).await {
+                    Ok(Some(m)) => derive_title(&m.content.unwrap_or_default()),
+                    _ => return,
+                }
             }
-        }
-    };
+        };
     if title.is_empty() {
         return;
     }
@@ -1352,10 +1359,16 @@ async fn summarizer_title(
     summarizer: &SummarizerChain,
     provider_id: Option<&str>,
     model: Option<String>,
+    source: Option<&str>,
 ) -> Option<String> {
-    let row = crate::storage::messages::get_first_user_message(pool, session_id)
-        .await
-        .ok()??;
+    let first = match source {
+        Some(s) => s.to_string(),
+        None => crate::storage::messages::get_first_user_message(pool, session_id)
+            .await
+            .ok()??
+            .content
+            .unwrap_or_default(),
+    };
     // Strip the same leading `--- <label> ---` attachment/paste markers
     // `derive_title`'s naive fallback strips (see its doc comment) — a
     // small/weak model given raw marker text as the most prominent thing in
@@ -1364,8 +1377,7 @@ async fn summarizer_title(
     // text --- 130 words."). Stripping before the model ever sees it is the
     // actual fix; `sanitize_title` below is only a second line of defense
     // for whatever slips past that.
-    let first =
-        strip_leading_attachment_markers(&strip_prompt_wrappers(&row.content.unwrap_or_default()));
+    let first = strip_leading_attachment_markers(&strip_prompt_wrappers(&first));
     let first = first.trim();
     if first.is_empty() {
         return None;
@@ -4820,6 +4832,7 @@ impl AgentLoop {
                     title_provider_model,
                     &event_tx,
                     app_events,
+                    None,
                 )
                 .await;
             });
