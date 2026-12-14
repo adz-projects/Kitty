@@ -242,3 +242,10 @@ jobs:
           key: lfs-${{ hashFiles('.lfs-assets-id') }}
       - run: git lfs pull
       - run: python3 plugins/build.py --verify-manifest
+
+  cartridges:
+    name: built-in cartridges are valid and unedited
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/sync_cartridges.py --check

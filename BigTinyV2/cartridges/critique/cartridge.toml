@@ -1,0 +1,68 @@
+# Translated by hand from the Harness cartridges `critique` 0.3.0 (the default variant) and
+# `critique-verify` 0.3.0 (the factcheck variant). The prompts and capability cards are copied from
+# them unchanged by scripts/sync_cartridges.py; edit them in the Harness, never here.
+#
+# Tested conditions reproduced (docs/CARTRIDGES.md, docs/HARNESS_ADOPTION_PLAN.md §1): one session, one
+# turn; system head as persona; thinking effort high; no memory; no folder. Default: no tools,
+# max_steps 4. Factcheck: lean_web_search only, max_steps 8, at most five tool calls.
+
+id = "critique"
+version = "0.3.0"
+name = "Critique"
+description = "Deep developmental and peer-review critique of scholarly drafts and sourced public arguments, with strict epistemic abstention on unverified external facts."
+
+[command]
+name = "critique"
+hint = "a draft, and what you want from the critique"
+input = "draft"
+default_variant = "default"
+default_request = "Could you read this draft and tell me what most limits it?"
+
+[session]
+persona = "prompts/system_head.md"
+thinking_effort = "high"
+memory = "off"
+folder = "none"
+
+[variants.default]
+stages = ["oneshot"]
+
+[variants.factcheck]
+when = "the facts, sources, quotations, dates, figures or citations in the draft to be checked or looked up"
+triggers = [
+  "fact-check",
+  "fact check",
+  "factcheck",
+  "fact-checking",
+  "fact checking",
+  "check the facts",
+  "check the sources",
+  "check the citations",
+  "check the figures",
+  "check the dates",
+  "check the quotes",
+  "verify the facts",
+  "verify the sources",
+  "verify the citations",
+  "verify the figures",
+]
+capability = "variants/factcheck/capability.md"
+persona = "variants/factcheck/prompts/system_head.md"
+stages = ["factcheck"]
+
+[stages.oneshot]
+session = "new"
+prompt = "prompts/oneshot.md"
+tools = []
+max_steps = 4
+
+[stages.factcheck]
+session = "new"
+prompt = "variants/factcheck/prompts/oneshot.md"
+tools = ["lean_web_search"]
+max_steps = 8
+max_tool_calls = 5
+
+[output]
+deliverable = "last"
+file = false

@@ -1,0 +1,73 @@
+{
+  "harness_cartridges": {
+    "critique": {
+      "version": "0.3.0",
+      "cartridge_toml_sha256": "7dd9089b979162a9612d5f91d411a16aab3e145a6ea2fc0fad9a6f8fce9a392b"
+    },
+    "critique-verify": {
+      "version": "0.3.0",
+      "cartridge_toml_sha256": "56e751746b77c1a86523d1467fe59a247e466083fdcd266b09e35caca858ebfe"
+    },
+    "scholarly-research": {
+      "version": "0.4.0",
+      "cartridge_toml_sha256": "0c35d612f20cfe949f2dbaa7e43cc327145662a89160731799bd9263b0d5cda8"
+    }
+  },
+  "files": [
+    {
+      "target": "critique/capability.md",
+      "source": "critique/capability.md",
+      "sha256": "e8831d1144560d35d602472fb11269254f38ee2604537317e7688bd2087c54f9"
+    },
+    {
+      "target": "critique/prompts/system_head.md",
+      "source": "critique/prompts/system_head.md",
+      "sha256": "5429a2e982bed69b0bcd44db71f2fe673ce2bcdcceb31af54354b06f28e43a7f"
+    },
+    {
+      "target": "critique/prompts/oneshot.md",
+      "source": "critique/prompts/oneshot.md",
+      "sha256": "b6759f51b0f29893cf97431cc8717db47579824d7b4cd96d65d7a8eaffe81bf4"
+    },
+    {
+      "target": "critique/variants/factcheck/capability.md",
+      "source": "critique-verify/capability.md",
+      "sha256": "930ebdf68664cbbbbf9caf426d35b3e2b5cd0ae6f7b2c468506a6f1f6694e623"
+    },
+    {
+      "target": "critique/variants/factcheck/prompts/system_head.md",
+      "source": "critique-verify/prompts/system_head.md",
+      "sha256": "c9b039c1b154ad3558fa32f109d83a59ea05a4e51ef2223d16a92d6d335ac995"
+    },
+    {
+      "target": "critique/variants/factcheck/prompts/oneshot.md",
+      "source": "critique-verify/prompts/oneshot.md",
+      "sha256": "4ec2479799f288423fa1457d70d4ae0c05afc0ebf683a36e87e058ccc988b7c1"
+    },
+    {
+      "target": "deepresearch/capability.md",
+      "source": "scholarly-research/capability.md",
+      "sha256": "a7481d57fa4cf38d1226774e268904cfc37366f1bacde0b3cd0eb949cf083c5a"
+    },
+    {
+      "target": "deepresearch/prompts/system_head.md",
+      "source": "scholarly-research/prompts/system_head.md",
+      "sha256": "71a3b7196e20bb702b637ba97d53d925727d315f197e4b7bd39f43efd38e685f"
+    },
+    {
+      "target": "deepresearch/prompts/oneshot.md",
+      "source": "scholarly-research/prompts/oneshot.md",
+      "sha256": "9b85bf82d70b9b9f20943d90dabceecd56f4f38d9d54a897d5b82cf3aa316433"
+    },
+    {
+      "target": "deepresearch/prompts/search.md",
+      "source": "scholarly-research/prompts/search.md",
+      "sha256": "f5f60ce328a1a94b3911ddefbe7d59b3738de64920f6d27baa25bc54ae9447e7"
+    },
+    {
+      "target": "deepresearch/prompts/write.md",
+      "source": "scholarly-research/prompts/write.md",
+      "sha256": "56d8293a8d4023bf95bc03428aabe9958609fc0b5481bd270a6a77d59ce60d3e"
+    }
+  ]
+}

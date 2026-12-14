@@ -1,0 +1,87 @@
+# Translated by hand from the Harness cartridge `scholarly-research` 0.4.0. Its prompts and capability
+# card are copied unchanged by scripts/sync_cartridges.py; edit them in the Harness, never here.
+#
+# Tested conditions reproduced (docs/CARTRIDGES.md, docs/HARNESS_ADOPTION_PLAN.md §1): system head as
+# persona; thinking effort high; no memory; no folder.
+# - oneshot (Harness `direct` mode): one session, one turn, max_steps 12, at most 16 tool calls.
+# - multishot (Harness `research` mode with plan_stage, fork_critique and post_critique_search off and
+#   clean_slate_write on): waves 1 and 2 in one session, max_steps 12 and at most 12 tool calls each;
+#   then a new session with no tools and max_steps 2 writes from both waves' final texts.
+
+id = "deepresearch"
+version = "0.4.0"
+name = "Deep research"
+description = "High-breadth, evidence-grounded scholarly investigation with a sourced report: one turn by default, or two search waves and a clean-slate write-up."
+
+[command]
+name = "deepresearch"
+hint = "a research question or brief"
+input = "text"
+default_variant = "oneshot"
+
+[session]
+persona = "prompts/system_head.md"
+thinking_effort = "high"
+memory = "off"
+folder = "none"
+
+[variants.oneshot]
+stages = ["oneshot"]
+
+[variants.multishot]
+when = "a multi-stage, multishot or especially thorough research run rather than a single pass"
+triggers = [
+  "multishot",
+  "multi-shot",
+  "multi shot",
+  "multistage",
+  "multi-stage",
+  "multi stage",
+  "three-stage",
+  "three stage",
+]
+stages = ["wave1", "wave2", "write"]
+
+[stages.oneshot]
+session = "new"
+prompt = "prompts/oneshot.md"
+tools = [
+  "lean_web_search",
+  "lean_web_search_read_chunk",
+  "lean_web_scrape",
+  "lean_web_find_document",
+  "lean_file_read",
+  "lean_pdf_read_text",
+  "lean_doc_read_chunk",
+  "lean_doc_search",
+]
+max_steps = 12
+max_tool_calls = 16
+
+[stages.wave1]
+session = "new"
+prompt = "prompts/search.md"
+vars = { wave = "1", max_waves = "2" }
+tools = "@oneshot"
+max_steps = 12
+max_tool_calls = 12
+collect = "evidence"
+
+[stages.wave2]
+session = "wave1"
+prompt = "prompts/search.md"
+vars = { wave = "2", max_waves = "2" }
+tools = "@oneshot"
+max_steps = 12
+max_tool_calls = 12
+collect = "evidence"
+
+[stages.write]
+session = "new"
+prompt = "prompts/write.md"
+tools = []
+max_steps = 2
+
+[output]
+deliverable = "last"
+file = true
