@@ -206,9 +206,10 @@ Kitty repository is the format). The built-ins are `critique` and
 | `GET /api/cartridges` | `{cartridges}`: the app's own, then the built-ins. Each is `{id, version, name, description, builtin, shadowed, command: {name, hint, input, default_request}, default_variant, variants: [{id, when, triggers, stages: [{id, tools}]}], output_file}`, without prompt text. A built-in one of the app's own replaces is `shadowed: true` |
 | `POST /api/cartridges` | `{manifest, files: {path: text}}`: register one of the app's own, or replace it by id. **201** with its entry; **422** `{error, problems: [...]}` lists every problem; **409** when another of the app's cartridges has the command. At most 256 KiB and 32 files |
 | `DELETE /api/cartridges/{id}` | **204**; **404** for a built-in or another app's |
-| `POST /api/chat/{id}/cartridge` | `{command, text?, documents?, variant?}`: start a run tied to the chat. **202** with the run. **404** for an unknown command, **400** for an unknown `variant` or a `draft` command with no document, **409** while the chat has a turn or a run in progress, or `{error, missing_tools}` when the app lacks a tool the variant needs |
+| `POST /api/chat/{id}/cartridge` | `{command, text?, documents?, variant?, message?}`: start a run tied to the chat. `message` is the request as the chat should store it, for an app that lays out documents its own way. **202** with the run. **404** for an unknown command, **400** for an unknown `variant` or a `draft` command with no document, **409** while the chat has a turn or a run in progress, or `{error, missing_tools}` when the app lacks a tool the variant needs |
 | `GET /api/chat/{id}/cartridge-runs` | `{runs}`, newest first |
 | `GET /api/cartridge-runs/{run_id}` | the run |
+| `POST /api/cartridge-runs/{run_id}/rerun` | `{variant?}`: run its request again in its chat, with the documents it was given, as `variant` or else the variant it ran. The chat gets the command line alone. Answers as the start route; **404** for another app's run |
 | `POST /api/cartridge-runs/{run_id}/cancel` | stops the running stage; the run ends `cancelled`. A run already over is returned as it is |
 
 **Which variant.** `text` is the user's words after the command; documents
@@ -219,7 +220,8 @@ yes (`thresholds.cartridge_variant_min`, default 0.85). Otherwise the default
 runs. `variant` names one outright (a card's "run the other one").
 
 **A run.** The chat gets the user's request at once, as a user message: the
-command line, then each document after a `---` line. Each stage then runs in
+app's `message`, else the command line, then each document after a `---`
+line. Each stage then runs in
 a session of its own, a child of the chat (`parent_session_id`), with the
 cartridge's persona as `persona_override`, the stage's tools as `tool_allow`
 (pre-approved), `max_steps`, `max_tool_calls`, `thinking_effort`, the chat's
@@ -238,11 +240,12 @@ The run:
  "variant": "multishot", "variants": ["oneshot", "multishot"], "default_variant": "oneshot",
  "choice": {"variant": "multishot", "reason": "trigger", "trigger": "multishot"},
  "choice_reason": "asked for \u201cmultishot\u201d",
- "request": "...",
+ "request": "...", "documents": 1,
  "stages": [{"id": "wave1", "session_id": "...", "status": "done", "tool_calls": 9}],
  "current": {"stage": "wave2", "session_id": "...", "step": 3, "tool_calls": 4,
              "tools": [{"call_id": "...", "name": "lean_web_scrape", "status": "running"}],
-             "text": "<the stage's text since its last tool call, last 4000 characters>"},
+             "text": "<the stage's text since its last tool call, last 4000 characters>",
+             "started_ms": 1765700000000, "last_activity_ms": 1765700042000},
  "deliverable": null, "output_path": null, "error": null,
  "created_at": "...", "updated_at": "..."}
 ```
@@ -251,7 +254,9 @@ The run:
 engine stopped mid-run; a run is never resumed). A stage's `status` is
 `pending`, `running`, `done`, `timed_out`, `failed` or `cancelled`. `reason`
 is `trigger`, `decision_model` (with `probability`), `default` or
-`requested`. `current` is present only while a stage runs.
+`requested`. `current` is present only while a stage runs; its
+`last_activity_ms` moves with any sign of life, reasoning included, which may
+write no text for minutes.
 
 **Progress.** `cartridge_progress` events go on the app stream and on the
 chat's stream when it has one: `run_id`, `session_id` (the chat), `content`

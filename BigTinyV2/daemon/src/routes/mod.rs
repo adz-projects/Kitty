@@ -192,6 +192,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/cartridge-runs/{run_id}/cancel",
             post(crate::cartridges::server::cancel),
         )
+        .route(
+            "/api/cartridge-runs/{run_id}/rerun",
+            post(crate::cartridges::server::rerun),
+        )
         // Ollama-compatible on purpose — see routes/embeddings.rs.
         .route("/api/embeddings", post(embeddings::embed))
         .route(

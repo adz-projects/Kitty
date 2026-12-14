@@ -136,8 +136,8 @@ async fn owned(state: &AppState, chat: &str, identity: &AppIdentity) -> Option<R
     }
 }
 
-/// `POST /api/chat/{id}/cartridge` `{command, text, documents, variant?}`:
-/// start a run. 202 with the run's state; progress follows as
+/// `POST /api/chat/{id}/cartridge` `{command, text, documents, variant?,
+/// message?}`: start a run. 202 with the run's state; progress follows as
 /// `cartridge_progress`.
 pub async fn start(
     State(state): State<Arc<AppState>>,
@@ -148,11 +148,37 @@ pub async fn start(
     if let Some(denied) = owned(&state, &chat, &identity).await {
         return denied;
     }
-    match runner(&state).start(&identity.app_id, &chat, req).await {
+    started(runner(&state).start(&identity.app_id, &chat, req).await)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RerunRequest {
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
+/// `POST /api/cartridge-runs/{run_id}/rerun` `{variant?}`: run its request
+/// again in its chat, with the same documents. Answers as `start`.
+pub async fn rerun(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<AppIdentity>,
+    Path(run_id): Path<String>,
+    body: Option<Json<RerunRequest>>,
+) -> Response {
+    let variant = body.and_then(|Json(b)| b.variant);
+    started(
+        runner(&state)
+            .rerun(&identity.app_id, &run_id, variant)
+            .await,
+    )
+}
+
+fn started(result: Result<Value, StartError>) -> Response {
+    match result {
         Ok(view) => (StatusCode::ACCEPTED, Json(view)).into_response(),
         Err(e) => {
             let status = match &e {
-                StartError::UnknownCommand(_) => StatusCode::NOT_FOUND,
+                StartError::UnknownCommand(_) | StartError::UnknownRun(_) => StatusCode::NOT_FOUND,
                 StartError::UnknownVariant { .. } | StartError::NeedsDocument(_) => {
                     StatusCode::BAD_REQUEST
                 }

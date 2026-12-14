@@ -23,6 +23,8 @@ pub struct RunRow {
     pub variant: String,
     pub choice: String,
     pub request: String,
+    /// The documents it was given, a JSON array of strings.
+    pub documents: String,
     pub status: String,
     pub stages: String,
     pub deliverable: Option<String>,
@@ -33,14 +35,14 @@ pub struct RunRow {
 }
 
 const COLUMNS: &str = "id, app_id, session_id, cartridge_id, cartridge_version, command, \
-     variant, choice, request, status, stages, deliverable, output_path, error, created_at, \
+     variant, choice, request, documents, status, stages, deliverable, output_path, error, created_at, \
      updated_at";
 
 pub async fn insert(pool: &SqlitePool, run: &RunRow) -> Result<(), StorageError> {
     sqlx::query(
         "INSERT INTO cartridge_runs (id, app_id, session_id, cartridge_id, cartridge_version, \
-         command, variant, choice, request, status, stages) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         command, variant, choice, request, documents, status, stages) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&run.id)
     .bind(&run.app_id)
@@ -51,6 +53,7 @@ pub async fn insert(pool: &SqlitePool, run: &RunRow) -> Result<(), StorageError>
     .bind(&run.variant)
     .bind(&run.choice)
     .bind(&run.request)
+    .bind(&run.documents)
     .bind(&run.status)
     .bind(&run.stages)
     .execute(pool)

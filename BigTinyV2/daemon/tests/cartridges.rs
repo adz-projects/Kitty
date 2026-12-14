@@ -177,15 +177,20 @@ fn request(command: &str, text: &str, documents: &[&str]) -> StartRequest {
         text: text.into(),
         documents: documents.iter().map(|d| d.to_string()).collect(),
         variant: None,
+        message: None,
     }
 }
 
 /// Start a run and wait for it to end.
 async fn run(rig: &Rig, req: StartRequest) -> Value {
     let started = rig.runner.start(APP, &rig.chat, req).await.expect("starts");
-    let id = started["id"].as_str().unwrap().to_string();
+    wait(rig, started["id"].as_str().unwrap()).await
+}
+
+/// Wait for a started run to end.
+async fn wait(rig: &Rig, id: &str) -> Value {
     for _ in 0..1000 {
-        let v = rig.runner.view(APP, &id).await.unwrap();
+        let v = rig.runner.view(APP, id).await.unwrap();
         if v["status"] != "running" {
             return v;
         }
@@ -262,6 +267,28 @@ fn builtin(id: &str) -> &'static bigtiny2::cartridges::spec::Cartridge {
 
 // ---- the built-ins, both variants ------------------------------------------
 
+/// An app that lays out documents its own way sends the chat's copy of the
+/// request; the stage is still sent the cartridge's own rendering.
+#[tokio::test]
+async fn the_chat_stores_the_apps_own_message_when_it_sends_one() {
+    let rig = rig(false, |_, _| text_sse("The memo.")).await;
+    let mut req = request("critique", "", &["\nThe draft.\n"]);
+    req.message = Some("--- draft.md ---\nThe draft.\n--- end of draft.md ---\n\n/critique".into());
+    let view = run(&rig, req).await;
+    assert_eq!(view["status"], "done", "{view:#}");
+    let stage = &builtin("critique").default_variant().stages[0];
+    let expected_task =
+        "Could you read this draft and tell me what most limits it?\n\n---\n\nThe draft.\n";
+    assert_eq!(
+        last_user(&rig.bodies.lock().unwrap()[0]),
+        stage.prompt.replace("{{task}}", expected_task)
+    );
+    assert_eq!(
+        chat_messages(&rig.pool, &rig.chat).await[0].1,
+        "--- draft.md ---\nThe draft.\n--- end of draft.md ---\n\n/critique"
+    );
+}
+
 #[tokio::test]
 async fn critique_runs_one_turn_without_tools_and_answers_in_the_chat() {
     let rig = rig(false, |_, _| text_sse("The memo.")).await;
@@ -312,6 +339,52 @@ async fn critique_runs_one_turn_without_tools_and_answers_in_the_chat() {
         .await
         .unwrap()
         .contains(session));
+}
+
+/// The card's "run it with fact-checking": the same request and draft, as
+/// the other variant, without the app sending the draft again. The chat gets
+/// the command line alone; the draft is already above it.
+#[tokio::test]
+async fn a_run_can_be_run_again_as_the_other_variant() {
+    let rig = rig(true, reply_n).await;
+    let first = run(&rig, request("critique", "is it ready?", &["The draft."])).await;
+    assert_eq!(first["variant"], "default");
+    assert_eq!(first["documents"], 1);
+
+    let again = rig
+        .runner
+        .rerun(APP, first["id"].as_str().unwrap(), Some("factcheck".into()))
+        .await
+        .expect("reruns");
+    let again = wait(&rig, again["id"].as_str().unwrap()).await;
+    assert_eq!(again["status"], "done", "{again:#}");
+    assert_eq!(again["variant"], "factcheck");
+    assert_eq!(again["choice"]["reason"], "requested");
+
+    let bodies = rig.bodies.lock().unwrap().clone();
+    assert!(last_user(bodies.last().unwrap()).contains("The draft."));
+    let chat: Vec<String> = chat_messages(&rig.pool, &rig.chat)
+        .await
+        .into_iter()
+        .map(|(role, text)| format!("{role}: {text}"))
+        .collect();
+    assert_eq!(chat[2], "user: /critique is it ready?", "{chat:#?}");
+    assert_eq!(chat.len(), 4, "{chat:#?}");
+
+    // The same variant again when none is named.
+    let third = rig
+        .runner
+        .rerun(APP, again["id"].as_str().unwrap(), None)
+        .await
+        .expect("reruns");
+    assert_eq!(
+        wait(&rig, third["id"].as_str().unwrap()).await["variant"],
+        "factcheck"
+    );
+    assert!(matches!(
+        rig.runner.rerun(APP, "nope", None).await,
+        Err(bigtiny2::cartridges::runner::StartError::UnknownRun(_))
+    ));
 }
 
 #[tokio::test]

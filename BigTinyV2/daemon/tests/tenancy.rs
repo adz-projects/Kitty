@@ -2883,6 +2883,7 @@ async fn an_apps_cartridges_and_runs_are_its_own() {
         variant: "default".into(),
         choice: json!({"variant": "default", "reason": "default"}).to_string(),
         request: "r".into(),
+        documents: "[\"draft\"]".into(),
         status: "done".into(),
         stages: "[]".into(),
         deliverable: Some("memo".into()),
@@ -2907,6 +2908,7 @@ async fn an_apps_cartridges_and_runs_are_its_own() {
     for (method, uri) in [
         (Method::GET, "/api/cartridge-runs/run-a"),
         (Method::POST, "/api/cartridge-runs/run-a/cancel"),
+        (Method::POST, "/api/cartridge-runs/run-a/rerun"),
     ] {
         let (status, _) = call_as(&state, APP_B, method, uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");

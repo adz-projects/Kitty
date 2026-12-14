@@ -83,6 +83,11 @@ pub struct Current {
     pub tools: Vec<ToolActivity>,
     /// The tail of what the stage has written since its last tool call.
     pub text: String,
+    /// When the stage started, and when it last did anything (text,
+    /// reasoning, a step, a tool call): Unix milliseconds. A model can reason
+    /// for minutes without writing, so this, not the text, says it is alive.
+    pub started_ms: i64,
+    pub last_activity_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +124,11 @@ pub struct StartRequest {
     /// variant").
     #[serde(default)]
     pub variant: Option<String>,
+    /// The user's message as the chat should store it, when the app lays out
+    /// documents its own way (so its chat shows them as it shows any turn's).
+    /// Absent: the command line, then each document after a `---` line.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +146,8 @@ pub enum StartError {
     },
     #[error("this chat is busy: {0}")]
     Busy(String),
+    #[error("no such run: {0}")]
+    UnknownRun(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -364,6 +376,7 @@ impl Runner {
             variant: choice.variant.clone(),
             choice: serde_json::to_string(&choice).unwrap_or_default(),
             request: req.text.trim().to_string(),
+            documents: serde_json::to_string(&documents).unwrap_or_else(|_| "[]".into()),
             status: store::STATUS_RUNNING.into(),
             stages: serde_json::to_string(&stages).unwrap_or_default(),
             deliverable: None,
@@ -381,13 +394,14 @@ impl Runner {
 
         let started = async {
             store::insert(&self.pool, &row).await?;
-            append_message(
-                &self.pool,
-                chat,
-                "user",
-                &chat_request(&command, &req.text, &documents),
-            )
-            .await
+            let message = req
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| chat_request(&command, &req.text, &documents));
+            append_message(&self.pool, chat, "user", &message).await
         };
         if let Err(e) = started.await {
             drop(release);
@@ -403,6 +417,30 @@ impl Runner {
             me.drive(row, cartridge, task, live).await;
         });
         Ok(view)
+    }
+
+    /// Run an earlier run's request again in its chat, with the documents it
+    /// was given: as `variant`, else as the variant it ran. The chat gets the
+    /// command line alone, since the documents are already above it.
+    pub async fn rerun(
+        &self,
+        app_id: &str,
+        run_id: &str,
+        variant: Option<String>,
+    ) -> Result<Value, StartError> {
+        let row = store::get_for_app(&self.pool, app_id, run_id)
+            .await
+            .map_err(|e| StartError::Internal(e.to_string()))?
+            .ok_or_else(|| StartError::UnknownRun(run_id.to_string()))?;
+        let documents: Vec<String> = serde_json::from_str(&row.documents).unwrap_or_default();
+        let request = StartRequest {
+            message: Some(chat_request(&row.command, &row.request, &[])),
+            command: row.command,
+            text: row.request,
+            documents,
+            variant: Some(variant.filter(|v| !v.is_empty()).unwrap_or(row.variant)),
+        };
+        self.start(app_id, &row.session_id, request).await
     }
 
     /// Stop a run. Returns its state, or `None` when there is no such run.
@@ -626,9 +664,12 @@ impl Runner {
         message: &str,
         live: &LiveRun,
     ) -> StageOutcome {
+        let started_ms = chrono::Utc::now().timestamp_millis();
         let mut current = Current {
             stage: stage.id.clone(),
             session_id: session.to_string(),
+            started_ms,
+            last_activity_ms: started_ms,
             ..Default::default()
         };
         set_current(live, &current);
@@ -654,6 +695,7 @@ impl Runner {
                 r = &mut turn => break r,
                 Some(ev) = orx.recv() => {
                     text.observe(&ev);
+                    current.last_activity_ms = chrono::Utc::now().timestamp_millis();
                     if update_current(&mut current, &ev, text.since_tool())
                         || last_publish.elapsed() >= TEXT_PUBLISH_EVERY
                     {
@@ -808,6 +850,7 @@ fn bare_view(row: &RunRow) -> Value {
         "choice": choice,
         "choice_reason": described,
         "request": row.request,
+        "documents": serde_json::from_str::<Vec<String>>(&row.documents).map_or(0, |d| d.len()),
         "status": row.status,
         "stages": stages,
         "deliverable": row.deliverable,
