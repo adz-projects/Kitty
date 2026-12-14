@@ -147,7 +147,10 @@ shape asks for — no preamble, no restating the request, no commentary around i
 ///
 /// 1: the preamble's budget and answer-shape clauses, and `lean_shell_ro` on
 ///    the locator (engine 2.3.0).
-pub const BUILTIN_VERSION: i64 = 1;
+/// 2: the researcher can read what `lean_web_scrape` downloads (the PDF,
+///    Word, Excel and text readers, and the extract-once cache), and is told
+///    how (API 3).
+pub const BUILTIN_VERSION: i64 = 2;
 
 pub fn researcher() -> Specialist {
     builtin(
@@ -159,12 +162,28 @@ pub fn researcher() -> Specialist {
         "You research a question and report what you found. Search, read, and corroborate before \
          answering. Every claim you report must be traceable to a source you actually opened — \
          if you could not verify something, put it in `open_questions` rather than asserting it. \
-         Prefer a few well-sourced findings over many thin ones.",
+         Prefer a few well-sourced findings over many thin ones. To read any remote PDF or \
+         downloadable document, call `lean_web_scrape` first to download it, then pass its \
+         returned `cached_path` to `lean_pdf_read_text` (`lean_word_read_text` for Word, \
+         `lean_excel_inspect` for Excel, `lean_file_read` for text or JSON). Never pass an \
+         `http://` or `https://` URL to those readers.",
         &[
             "lean_web_search",
             "lean_web_search_read_chunk",
             "lean_web_scrape",
             "lean_web_find_document",
+            // What `lean_web_scrape` downloads, read from its `cached_path`
+            // (the scrape's own hint names these), and the extract-once cache
+            // the paged readers write through.
+            "lean_pdf_read_text",
+            "lean_pdf_read_outline",
+            "lean_word_read_text",
+            "lean_word_read_outline",
+            "lean_excel_inspect",
+            "lean_excel_read_rows",
+            "lean_file_read",
+            "lean_doc_read_chunk",
+            "lean_doc_search",
         ],
         answer_schema(props(vec![
             (
@@ -527,6 +546,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The researcher's PDF gap: `lean_web_scrape` downloads a document and
+    /// hands back a `cached_path` with a hint naming the reader to call on
+    /// it. Every reader a hint names must be one the researcher may call, or
+    /// a downloaded report is a dead end.
+    #[test]
+    fn the_researcher_can_call_every_reader_the_scraper_names() {
+        let scrape = include_str!("../../../../plugins/kitty-web/src/scrape.rs");
+        let mut named = Vec::new();
+        for (i, _) in scrape.match_indices("\nconst HINT_") {
+            let hint = &scrape[i..i + scrape[i..].find(';').unwrap()];
+            let mut rest = hint;
+            while let Some(at) = rest.find("lean_") {
+                let name: String = rest[at..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                rest = &rest[at + name.len()..];
+                named.push(name);
+            }
+        }
+        assert!(named.len() >= 4, "found the hints: {named:?}");
+        let researcher = researcher();
+        for name in &named {
+            assert!(
+                researcher.tool_allow.contains(name),
+                "the scraper tells the researcher to call {name}, which it cannot"
+            );
+        }
+        assert!(researcher.system_prompt.contains("cached_path"));
     }
 
     #[test]
