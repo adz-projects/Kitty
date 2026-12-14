@@ -278,7 +278,9 @@ def sync(harness: Path) -> int:
             )
     info = harness_info(harness)
     SOURCES_JSON.write_text(
-        json.dumps({"harness_cartridges": info, "files": files}, indent=2) + "\n", encoding="utf-8"
+        json.dumps({"harness_cartridges": info, "files": files}, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
     for f in changed:
         print(f"copied  {f}")
