@@ -163,7 +163,7 @@ New module `daemon/src/cartridges/`:
 | Part | Does |
 |---|---|
 | `spec.rs` | Parses and validates `cartridge.toml`, a port of `trainer/cartridge.py validate` extended to spec v3. Covers: unknown tools, stage references that resolve, no cycles, and prompts that exist. |
-| `registry.rs` | **Built-ins**, embedded from `BigTinyV2/cartridges/` with `include_str!` and versioned like specialists (a stored built-in with a lower version is replaced). **App cartridges**, registered over the API and scoped to the app, so Bacon can ship its own. |
+| `registry.rs` | **Built-ins**, compiled in from `BigTinyV2/cartridges/` with `include_str!` and never stored, so an engine always offers its own version. **App cartridges**, registered over the API and stored per app (`app_cartridges`, migration 038), so Bacon can ship its own. |
 | `resolve.rs` | Command → cartridge → variant. See below. |
 | `runner.rs` | Runs a variant's stages: creates each stage's session as a child of the user's chat, sets the session config of §1, renders and sends, takes the final text, and collects variables. It emits `cartridge_progress` (stage, step, tool activity and the live text of the current stage), honours Stop, and writes the deliverable. |
 | `server.rs` | The routes. |

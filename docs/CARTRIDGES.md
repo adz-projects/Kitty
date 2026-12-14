@@ -160,19 +160,27 @@ A cartridge is rejected, with every error listed, when any of these fail:
 - Every variant lists at least one stage, and every stage it lists exists.
 - Within a variant, the first stage has `session = "new"`, and a continuing stage names a stage that runs
   earlier in that variant, with the same persona and tools.
-- `tools = "@x"` names a stage with a literal list. Every tool name is a known tool name.
+- `tools = "@x"` names a stage with a literal list. Every tool name is a known tool name. Which tools
+  exist depends on the servers an app has, so the engine checks a name's shape when a cartridge is
+  registered and checks that the tool exists when a run starts. `sync_cartridges.py --check` checks the
+  built-ins' tools against the bundled MCP servers.
 - `max_steps` is at least 1, and `max_tool_calls`, if present, is at least 0.
 - Every placeholder in a stage's prompt has a value in every variant that runs that stage: `task`, one of
   the stage's `vars`, or a `collect` variable filled by an earlier stage. The runner would leave an
   unfilled one as written, so in a built-in it is an error.
 - Triggers are non-empty strings and are not shared between variants of one cartridge.
+- No key is unknown. A misspelled key such as `max_step` is an error, not a default.
+- A `vars` or `collect` name is not `task`.
+- An app's cartridge is at most 256 KiB in total (manifest plus files) and has at most 32 files.
 
 ## 7. Built-ins, app cartridges and versions
 
-- **Built-ins** ship in the engine. A stored built-in with a lower `version` is replaced on start, as with
-  built-in specialists.
-- **App cartridges** are registered by an app over the API and are visible only to it. If one has the same
-  command name as a built-in, the app's own wins for that app.
+- **Built-ins** are compiled into the engine from `BigTinyV2/cartridges/` and never stored, so an engine
+  always offers its own version of them.
+- **App cartridges** are registered by an app over the API and are visible only to it. Registering an id
+  again replaces it. Each command name belongs to one of the app's cartridges. If one has the same command
+  name as a built-in, the app's own wins for that app, and removing it brings the built-in back. Purging an
+  app removes its cartridges.
 - A cartridge is never modified at run time. A run records the cartridge `id` and `version` it used.
 
 ## 8. Provenance and keeping in step with the Harness

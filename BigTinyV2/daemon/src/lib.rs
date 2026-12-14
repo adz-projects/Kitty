@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod cartridges;
 pub mod config;
 pub mod discovery;
 pub mod crypto;
