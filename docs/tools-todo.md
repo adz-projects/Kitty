@@ -87,4 +87,5 @@ readable folders).
 
 ## Reading budgets
 
-To be designed: see the discussion that follows this review.
+Replaced by a single approach with no quick/deep split: a deterministic document index (map, term and
+object indexes, numbered passages) read through three tools. See `docs/DOCUMENT_INDEX.md`.
