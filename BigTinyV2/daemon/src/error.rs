@@ -28,6 +28,10 @@ pub enum DaemonError {
 
     #[error("crypto init error: {0}")]
     Crypto(String),
+
+    /// Another engine holds this data folder (`discovery::lock_data_dir`).
+    #[error("{0}")]
+    AlreadyRunning(String),
 }
 
 #[derive(Error, Debug)]

@@ -124,6 +124,19 @@ have run; a client validates PID liveness, process name, and a per-launch
 `instance_id` echoed on `/api/health` before attaching. A spawn lock ensures
 two apps launching together produce one daemon, not two.
 
+**One daemon per data folder.** The daemon takes an OS lock on
+`daemon.lock` in its data folder before it opens any database, and holds it
+for its life (the OS releases it on any exit, a crash included). A second
+daemon started on the same folder waits up to 10 s, for a restart whose old
+process is still exiting, then exits with an error instead of sharing the
+stores. A client keeps waiting for the daemon it spawned for as long as that
+process is still starting (up to 3 minutes; a cold start once spent 48 s in
+its retention pass), so a slow start is never mistaken for a failed one.
+
+A daemon withdraws the handshake only if the file still names it, and puts
+its own back every 30 s if it goes missing or names another daemon, so a
+running daemon cannot be left undiscoverable.
+
 The rule that replaces V1's `kill_stale_orphan`: **never kill a daemon that has
 not been proven dead.**
 
@@ -142,8 +155,8 @@ them is entitled to. Instead it exits itself after `--idle-exit-mins`
 - no job or scheduled run active — detached work has no client at all, which
   is exactly why it must not be mistaken for inactivity.
 
-The handshake is withdrawn on the way out, so nobody attaches to a daemon
-already leaving.
+The handshake is withdrawn on the way out (if it is still this daemon's), so
+nobody attaches to a daemon already leaving.
 
 ### Per-app plugins
 

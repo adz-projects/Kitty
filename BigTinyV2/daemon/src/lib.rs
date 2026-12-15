@@ -111,6 +111,36 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
         }
     }
 
+    // One engine per data folder, taken before any database is opened: two
+    // engines on one folder share its stores (one could not swap a rebuilt
+    // memorabilia database into place) and its handshake (one withdrew the
+    // other's). A restart's new engine may start before the old one has
+    // exited, so wait a little for it to let go. Held until `run` returns.
+    let _instance_lock = if options.data_dir.is_empty() {
+        None
+    } else {
+        match discovery::lock_data_dir(
+            std::path::Path::new(&options.data_dir),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(lock) => Some(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::error!("not starting: {e}");
+                return Err(DaemonError::AlreadyRunning(e.to_string()));
+            }
+            // A folder that cannot hold a lock file must not stop the engine.
+            Err(e) => {
+                tracing::warn!(
+                    "could not lock data dir {}: {e}; starting anyway",
+                    options.data_dir
+                );
+                None
+            }
+        }
+    };
+
     // Must run before anything below that might decrypt a stored value
     // (`router.load_providers`, `mcp.connect_all`).
     crypto::init(
@@ -468,6 +498,12 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
         // start.
         tracing::error!("failed to publish handshake: {e}");
     }
+    // Put the handshake back if it goes missing while this engine runs.
+    let handshake_keeper = discovery::keep(
+        std::path::PathBuf::from(&options.data_dir),
+        handshake,
+        std::time::Duration::from_secs(30),
+    );
 
     // Idle exit. Three conditions, all required -- an idle *connection* is not
     // an idle daemon:
@@ -585,7 +621,8 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
             // its way out. Removal is best-effort -- a killed daemon leaves the
             // file behind regardless, which is why clients validate it rather
             // than trusting that it exists.
-            discovery::withdraw(std::path::Path::new(&options.data_dir)).await;
+            handshake_keeper.abort();
+            discovery::withdraw(std::path::Path::new(&options.data_dir), &instance_id).await;
             match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
                 // The drain finished inside the cap — propagate a serve
                 // error the way the original `await?` did.
@@ -608,7 +645,8 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     mcp.disconnect_all().await;
     plugins.shutdown().await;
     memorabilia.shutdown().await;
-    discovery::withdraw(std::path::Path::new(&options.data_dir)).await;
+    handshake_keeper.abort();
+    discovery::withdraw(std::path::Path::new(&options.data_dir), &instance_id).await;
 
     Ok(())
 }

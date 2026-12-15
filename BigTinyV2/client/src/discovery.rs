@@ -30,22 +30,27 @@ use crate::client::loopback_client;
 use crate::error::{ClientError, Result};
 use crate::paths;
 
-/// How long to wait for a spawned daemon to answer `/api/health`.
-///
-/// Ported from V1's 60 x 250ms poll (`bigtiny_proc.rs:191-197`), which is
-/// empirically enough for a cold start with migrations on a slow disk.
+/// How long to wait for a spawned daemon to publish a handshake once it has
+/// exited, or would have to: another engine may hold the data folder and be
+/// about to publish (the daemon refuses to start beside it).
 const READINESS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait while the daemon we spawned is still running. A cold
+/// start can be slow: one start spent 48 s in its retention pass, the client
+/// gave up at 15 s, released the spawn lock, and the next attach started a
+/// second engine on the same data folder. While the child lives, it is
+/// starting, so keep waiting.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const READINESS_POLL: Duration = Duration::from_millis(250);
 
 /// How long a losing spawn-lock contender waits for the winner's handshake.
-/// Longer than [`READINESS_TIMEOUT`], because the winner must finish its own
-/// readiness wait before it publishes.
-const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longer than [`STARTUP_TIMEOUT`], because the winner holds the lock for its
+/// whole readiness wait.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(200);
 const LOCK_POLL: Duration = Duration::from_millis(100);
 
 /// A lock older than this is assumed abandoned. Comfortably longer than a
 /// worst-case spawn, so a slow-but-live contender is never robbed of it.
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(240);
 
 /// Earlier daemon logs kept beside the current one (`daemon.log.1` is the run
 /// before this one, `.2` the one before that).
@@ -323,22 +328,34 @@ async fn spawn_and_wait(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| ClientError::NotFound(format!("{:?}: {e}", config.daemon_binary)))?;
 
     // Poll for a handshake we can validate, rather than watching the child's
     // stdout, so this behaves identically whether we spawned the daemon or
     // (in a future supervised mode) something else did.
-    let deadline = tokio::time::Instant::now() + READINESS_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let mut exited_at = None;
     loop {
         if let Some(found) = try_attach(client, handshake_path, config.min_api_version).await? {
             return Ok(Located {
-                spawned_by_us: true,
+                // An engine that was not ours (we lost to one already
+                // starting) is attached, not spawned.
+                spawned_by_us: exited_at.is_none(),
                 ..found
             });
         }
+        if exited_at.is_none() && !matches!(child.try_wait(), Ok(None)) {
+            exited_at = Some(tokio::time::Instant::now());
+        }
+        let deadline = match exited_at {
+            Some(at) => at + READINESS_TIMEOUT,
+            None => started + STARTUP_TIMEOUT,
+        };
         if tokio::time::Instant::now() >= deadline {
-            return Err(ClientError::ReadinessTimeout(READINESS_TIMEOUT));
+            let waited = tokio::time::Instant::now() - started;
+            return Err(ClientError::ReadinessTimeout(waited));
         }
         tokio::time::sleep(READINESS_POLL).await;
     }
