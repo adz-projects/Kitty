@@ -96,7 +96,7 @@ impl DocIndexServer {
 
 /// Open by path, inside the allowed folders.
 fn open_path(store: &Store, path: &str) -> Result<Arc<Document>, String> {
-    let resolved = resolve(path);
+    let resolved = locate(path);
     if !path_within_allowed(&resolved) {
         return Err(format!(
             "Error: {} is outside the folders this session may read. {}",
@@ -110,10 +110,64 @@ fn open_path(store: &Store, path: &str) -> Result<Arc<Document>, String> {
     store.open(&resolved).map_err(|e| format!("Error: {e}"))
 }
 
+/// A path as given; a relative one ("report.pdf", "docs/report.pdf") is
+/// looked for in the folders the session may read, where the model saw it,
+/// rather than in the server's own working folder.
+fn locate(path: &str) -> std::path::PathBuf {
+    let given = std::path::Path::new(path.trim());
+    if given.is_absolute() {
+        return resolve(path.trim());
+    }
+    let roots = kitty_doc::paths::allowed_roots();
+    let direct: Vec<std::path::PathBuf> = roots
+        .iter()
+        .map(|r| r.join(given))
+        .filter(|p| p.is_file())
+        .collect();
+    if let [one] = direct.as_slice() {
+        return resolve(&one.to_string_lossy());
+    }
+    // A bare name: one file of that name a level or two down.
+    if given.components().count() == 1 && direct.is_empty() {
+        let mut found = Vec::new();
+        for r in &roots {
+            find_named(r, given.as_os_str(), 2, &mut found);
+        }
+        found.sort();
+        found.dedup();
+        if let [one] = found.as_slice() {
+            return resolve(&one.to_string_lossy());
+        }
+    }
+    resolve(path.trim())
+}
+
+fn find_named(
+    dir: &std::path::Path,
+    name: &std::ffi::OsStr,
+    depth: usize,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten().take(500) {
+        let p = e.path();
+        if p.is_file() && p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(name)) {
+            out.push(p);
+        } else if depth > 0 && p.is_dir() {
+            find_named(&p, name, depth - 1, out);
+        }
+    }
+}
+
 /// A document by id, or by path when that is what was given.
 fn document(store: &Store, which: &str) -> Result<Arc<Document>, String> {
     let w = which.trim();
     if let Some(d) = store.get(w) {
+        return Ok(d);
+    }
+    if let Some(d) = store.by_file_name(w) {
         return Ok(d);
     }
     if w.contains(['/', '\\']) || w.contains('.') {
@@ -162,7 +216,7 @@ impl DocIndexServer {
 
     #[tool(
         name = "doc_read",
-        description = "Read part of an opened document: a section (\"s2.1\"), passages (\"p12,p40\" or \"p12-p15\", each with the passage either side), or \"next\" to continue after the last read. Every passage is labelled with its id, page and section, for citing. To read a whole document, read \"s1\", then \"next\" until it says the end."
+        description = "Read part of an opened document: a section (\"s2.1\") or a run of sections (\"s2-s5\"), passages (\"p12,p40\" or \"p12-p15\", each with the passage either side), or \"next\" to continue after the last read. Every passage is labelled with its id, page and section, for citing. To read a whole document, read \"s1\", then \"next\" until it says the end."
     )]
     pub async fn doc_read(&self, Parameters(req): Parameters<ReadRequest>) -> String {
         let store = self.store.clone();

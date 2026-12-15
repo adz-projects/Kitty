@@ -81,6 +81,9 @@ pub fn open(doc: &Document, section: Option<&str>, budget: usize) -> String {
     if doc.has_labels {
         out.push_str("Page numbers are as printed on the pages.\n");
     }
+    if !doc.paged {
+        out.push_str("It has no pages: p1, p2… are passage ids. Cite its sections.\n");
+    }
     if !doc.scanned.is_empty() {
         out.push_str(&format!(
             "Scanned pages with no text (not indexed): {}\n",
@@ -529,6 +532,8 @@ pub enum Target {
 
 pub enum Item {
     Section(usize),
+    /// Sections from one to another ("s2-s5"): every passage between.
+    Sections(usize, usize),
     Passages(usize, usize),
 }
 
@@ -569,6 +574,16 @@ pub fn parse_target(doc: &Document, target: &str) -> Result<Target, String> {
                     items.push(Item::Passages(a, a));
                 }
             }
+        } else if let Some((a, b)) = part
+            .split_once(['-', '–'])
+            .and_then(|(a, b)| Some((doc.section_by_id(a.trim())?, doc.section_by_id(b.trim())?)))
+        {
+            let (ra, rb) = (&doc.sections[a].passages, &doc.sections[b].passages);
+            let start = ra.start.min(rb.start);
+            let end = ra.end.max(rb.end);
+            if start < end {
+                items.push(Item::Sections(start, end - 1));
+            }
         } else {
             match doc.section_by_id(part) {
                 Some(s) => items.push(Item::Section(s)),
@@ -581,7 +596,7 @@ pub fn parse_target(doc: &Document, target: &str) -> Result<Target, String> {
         }
     }
     if items.is_empty() {
-        return Err("Give a target: a section (\"s2.1\"), passages (\"p12,p40\" or \"p12-p15\"), or \"next\".".into());
+        return Err("Give a target: a section (\"s2.1\") or sections (\"s2-s5\"), passages (\"p12,p40\" or \"p12-p15\"), or \"next\".".into());
     }
     Ok(Target::Items(items))
 }
@@ -640,6 +655,12 @@ pub fn read(
                         runs.push((r.start, r.end - 1));
                         if scope_end.is_none() {
                             scope_end = Some(r.end - 1);
+                        }
+                    }
+                    Item::Sections(a, b) => {
+                        runs.push((a, b));
+                        if scope_end.is_none() {
+                            scope_end = Some(b);
                         }
                     }
                     Item::Passages(a, b) => {

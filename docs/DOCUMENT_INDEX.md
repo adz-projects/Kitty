@@ -351,6 +351,47 @@ The first build exposed the structure problems the pass above now handles:
   statute book) as a heading. The Fed report's figure "Box 1—continued" lines
   are headings. A one-word definition ("You means …") is missed.
 
+### Third round: a real model (2026-12-14)
+
+Qwen4 35B (`qwen4-35b-a3b`, thinking effort high) through the installed
+engine (API 2), as the Harness app, with the index served as a stdio MCP
+server registered for the test and removed after. Each question got a fresh
+session with `tool_allow` set to one arm's tools and memory off. Fifteen
+questions over the five documents: twelve lookups and three that need the
+structure (every Part 3 section that draws the higher maximum penalty, with
+titles; three averages from BERT's flattened GLUE table; a summary of the Fed
+report's Box 1). The baseline arm had today's readers (`lean_pdf_read_text`,
+`lean_file_read`, `lean_doc_search`, `lean_doc_read_chunk`).
+
+| | Index tools | Today's readers |
+|---|---|---|
+| Correct | 15 / 15 | 15 / 15 in substance; the penalty list wrote £20m for the Act's €20 million and dropped "(1)" from ss. 38 and 39 |
+| Calls | 46, none failed | 27 |
+| Input tokens | 176k | 369k |
+| Tool output | 162k chars | 944k chars (the engine clips a long read) |
+| Wall time | 116 s | 207 s |
+
+- **Every answer named its place:** section and printed page for the PDFs,
+  section and passage for plain text. The model used the map as intended: the
+  Part 3 penalty list took the titles from the map of Part 3, and the Box 1
+  summary read three sections in one call.
+- **What the first run exposed, now fixed:**
+  - The model often passes a bare file name. It was resolved against the
+    engine's working folder (`C:\Program Files\Kitty`), and the error's hint
+    listed three cache folders and not the session's folder, so 23 of 55 calls
+    failed. A relative name is now looked for in the readable folders (and
+    matched against open documents), and kitty-doc's hint lists the session's
+    own grants first.
+  - In plain text the model cited passage `p6` as "page 6". Pages are now
+    written out ("page 41", not "p. 41"), and the map of an unpaged document
+    says its `p` ids are passages.
+  - It asked for `s2-s9`; a run of sections is now a target.
+- **The lookups do not separate the arms.** A reader with a query parameter
+  finds a definition or a figure as well as the index does, at about twice the
+  tokens. Where the index should matter more is a document past the context
+  window read in full, or a question that needs the outline; three questions
+  are too few to show that.
+
 ## Later, if it holds up
 
 - Move the converter and index into `kitty-doc`; Bacon switches to it.

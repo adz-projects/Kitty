@@ -98,7 +98,8 @@ impl Document {
         }
     }
 
-    /// "p. 34", "pp. 34–36", "slide 4", or "" for a flowing document.
+    /// "page 34", "pages 34–36", "slide 4", or "" for a flowing document.
+    /// Spelled out, so a page is never read as a passage id ("p34").
     pub fn page_ref(&self, pages: Option<(u32, u32)>, labels: Option<&(String, String)>) -> String {
         let Some((a, b)) = pages else {
             return String::new();
@@ -115,9 +116,9 @@ impl Document {
             None => (a.to_string(), b.to_string()),
         };
         if la == lb {
-            format!("p. {la}")
+            format!("page {la}")
         } else {
-            format!("pp. {la}–{lb}")
+            format!("pages {la}–{lb}")
         }
     }
 

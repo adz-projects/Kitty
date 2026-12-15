@@ -41,6 +41,27 @@ impl Store {
         Some(d)
     }
 
+    /// An open document by its file name alone ("report.pdf"), when exactly
+    /// one open document has that name.
+    pub fn by_file_name(&self, name: &str) -> Option<Arc<Document>> {
+        let id = {
+            let docs = self.docs.lock().expect("store lock");
+            let hits: Vec<&Arc<Document>> = docs
+                .iter()
+                .filter(|d| {
+                    d.path
+                        .file_name()
+                        .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name))
+                })
+                .collect();
+            match hits.as_slice() {
+                [one] => one.id.clone(),
+                _ => return None,
+            }
+        };
+        self.get(&id)
+    }
+
     pub fn cursor(&self, id: &str) -> Option<usize> {
         self.cursors.lock().expect("cursor lock").get(id).copied()
     }

@@ -245,9 +245,18 @@ pub fn allowed_roots_hint() -> String {
     if roots.is_empty() {
         return "No directory is currently readable; the host granted none.".to_string();
     }
-    // A handful, not all of them: the tail is cache and scratch machinery that
-    // is true but useless to suggest.
-    let listed: Vec<String> = roots
+    // A handful, not all of them, and the session's own grants (its folder,
+    // what the user attached) first: the rest is cache and scratch machinery
+    // that is true but useless to suggest.
+    let config = crate::config::current();
+    let granted: Vec<PathBuf> = config
+        .allowed_dirs_file
+        .as_deref()
+        .map(grant_file_roots)
+        .unwrap_or_default();
+    let mut ordered: Vec<&PathBuf> = roots.iter().filter(|r| granted.contains(r)).collect();
+    ordered.extend(roots.iter().filter(|r| !granted.contains(r)));
+    let listed: Vec<String> = ordered
         .iter()
         .take(3)
         .map(|r| r.to_string_lossy().replace('\\', "/"))
