@@ -3,6 +3,8 @@
 //! this is built from blocks, and nothing splits one except a block far over
 //! the passage size, which is cut at sentence, item or row boundaries.
 
+use std::ops::Range;
+
 use crate::convert::{pdf, Converted};
 use crate::text::sentences;
 
@@ -29,6 +31,25 @@ pub struct Block {
     /// Kept as text, never a heading: an entry of a printed table of
     /// contents, or a running head.
     pub aside: bool,
+    /// For a flowing document (Markdown, text): the bytes of the source it
+    /// came from, so a section can be rewritten in the file. Exact when `md`
+    /// is that text unchanged (`exact`).
+    pub src: Option<Range<usize>>,
+    pub exact: bool,
+}
+
+/// Widen `a` to cover `b` too, for two blocks merged into one.
+pub fn join_src(a: &mut Block, b: &Block) {
+    a.exact = false;
+    a.src = match (a.src.take(), &b.src) {
+        (Some(x), Some(y)) => Some(x.start.min(y.start)..x.end.max(y.end)),
+        _ => None,
+    };
+}
+
+/// Byte offset of `part` (a slice of `base`) within `base`.
+fn offset(base: &str, part: &str) -> usize {
+    part.as_ptr() as usize - base.as_ptr() as usize
 }
 
 /// A block over this many characters is cut.
@@ -38,23 +59,31 @@ const PIECE: usize = 1200;
 
 pub fn blocks(doc: &Converted) -> Vec<Block> {
     let mut out = Vec::new();
+    let flowing = !doc.paged && doc.pages.len() == 1;
     for page in &doc.pages {
         let mut parsed = if doc.format == "text" {
-            parse_text(&page.markdown)
+            parse_text_spanned(&page.markdown)
         } else {
-            parse(&page.markdown)
+            parse_spanned(&page.markdown)
         };
         if doc.format == "pdf" {
-            cover_page(&mut parsed);
+            let mut plain: Vec<(Kind, String)> = parsed.drain(..).map(|(k, m, _)| (k, m)).collect();
+            cover_page(&mut plain);
+            parsed = plain.into_iter().map(|(k, m)| (k, m, 0..0)).collect();
         }
-        for (kind, md) in parsed {
-            for piece in cut(kind, md) {
+        for (kind, md, span) in parsed {
+            let exact = flowing && page.markdown.get(span.clone()) == Some(md.as_str());
+            let pieces = cut(kind, md);
+            let whole = pieces.len() == 1;
+            for piece in pieces {
                 out.push(Block {
                     kind,
                     md: piece,
                     page: page.number,
                     label: page.label.clone(),
                     aside: false,
+                    src: flowing.then(|| span.clone()),
+                    exact: exact && whole,
                 });
             }
         }
@@ -67,17 +96,25 @@ pub fn blocks(doc: &Converted) -> Vec<Block> {
 /// lines inside one are joined. Nothing is Markdown, so indentation and
 /// leading numbers are kept as written.
 pub fn parse_text(text: &str) -> Vec<(Kind, String)> {
+    parse_text_spanned(text)
+        .into_iter()
+        .map(|(k, m, _)| (k, m))
+        .collect()
+}
+
+fn parse_text_spanned(text: &str) -> Vec<(Kind, String, Range<usize>)> {
     let mut out = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     for line in text.lines().chain(std::iter::once("")) {
         if line.trim().is_empty() {
-            if !current.is_empty() {
+            if let (Some(first), Some(last)) = (current.first(), current.last()) {
+                let span = offset(text, first)..offset(text, last) + last.len();
                 let joined = current
                     .iter()
                     .map(|l| l.trim())
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.push((Kind::Paragraph, crate::text::escape_plain(&joined)));
+                out.push((Kind::Paragraph, crate::text::escape_plain(&joined), span));
                 current.clear();
             }
             continue;
@@ -140,21 +177,40 @@ fn is_table_row(line: &str) -> bool {
 
 /// Split one page's Markdown into typed blocks.
 pub fn parse(md: &str) -> Vec<(Kind, String)> {
-    let mut out: Vec<(Kind, String)> = Vec::new();
+    parse_spanned(md)
+        .into_iter()
+        .map(|(k, m, _)| (k, m))
+        .collect()
+}
+
+/// [`parse`], with each block's byte range in `md`.
+fn parse_spanned(md: &str) -> Vec<(Kind, String, Range<usize>)> {
+    let mut out: Vec<(Kind, String, Range<usize>)> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut current_kind = Kind::Paragraph;
-    let flush = |current: &mut Vec<&str>, kind: Kind, out: &mut Vec<(Kind, String)>| {
-        if current.iter().any(|l| !l.trim().is_empty()) {
-            let text = current.join("\n").trim_matches('\n').to_string();
-            let kind = if kind == Kind::Paragraph && pdf::needs_vision(&text) {
-                Kind::Note
-            } else {
-                kind
-            };
-            out.push((kind, text));
+    let span_of = |lines: &[&str]| -> Range<usize> {
+        let mut kept = lines.iter().filter(|l| !l.trim().is_empty());
+        match (
+            kept.next(),
+            lines.iter().rev().find(|l| !l.trim().is_empty()),
+        ) {
+            (Some(a), Some(b)) => offset(md, a)..offset(md, b) + b.len(),
+            _ => 0..0,
         }
-        current.clear();
     };
+    let flush =
+        |current: &mut Vec<&str>, kind: Kind, out: &mut Vec<(Kind, String, Range<usize>)>| {
+            if current.iter().any(|l| !l.trim().is_empty()) {
+                let text = current.join("\n").trim_matches('\n').to_string();
+                let kind = if kind == Kind::Paragraph && pdf::needs_vision(&text) {
+                    Kind::Note
+                } else {
+                    kind
+                };
+                out.push((kind, text, span_of(current)));
+            }
+            current.clear();
+        };
     let mut lines = md.lines().peekable();
     while let Some(line) = lines.next() {
         // Fenced code stays whole.
@@ -167,13 +223,19 @@ pub fn parse(md: &str) -> Vec<(Kind, String)> {
                     break;
                 }
             }
-            out.push((Kind::Code, code.join("\n")));
+            let span = span_of(&code);
+            out.push((Kind::Code, code.join("\n"), span));
             current_kind = Kind::Paragraph;
             continue;
         }
         if let Some(level) = heading_level(line) {
             flush(&mut current, current_kind, &mut out);
-            out.push((Kind::Heading(level), line.trim().to_string()));
+            let t = line.trim();
+            out.push((
+                Kind::Heading(level),
+                t.to_string(),
+                offset(md, t)..offset(md, t) + t.len(),
+            ));
             current_kind = Kind::Paragraph;
             continue;
         }

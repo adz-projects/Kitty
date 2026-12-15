@@ -3,6 +3,8 @@
 Status: **design, with a prototype** (`plugins/kitty-docindex/`, a standalone
 MCP server not yet bundled or registered). Written 2026-12-14 for BigTinyV3.
 Replaces the "quick and deep modes" idea in `tools-todo.md` ("Reading budgets").
+Writing (drafts by section, Word export, Office files in place) is
+`docs/DOCUMENT_WRITING.md`, on the same map and ids.
 
 ## The problem
 
@@ -119,7 +121,9 @@ the sequence.
 ### 3. Sections
 
 **Author headings first.** Markdown headings (from Word styles, PDF type sizes
-and verified bookmarks, slide titles) form the section tree.
+and verified bookmarks, slide titles) form the section tree. One heading over
+everything is the document's title: it heads the map, and its line belongs to
+no section (so in a draft, `s1` is the first `##` heading).
 
 **Generated sections where there are none.** A document with no headings, or a
 section far longer than one read, is divided by **TextTiling** (Hearst, 1994–97):
@@ -310,7 +314,8 @@ long Markdown docs. Public documents follow in the second round below.
   building the index for the 21-page PDF takes 0.3 s.
 - **Known gaps.** PDF footnote markers come through as bare numbers between
   paragraphs; a wrapped reference-list entry counts as two references; the
-  generated title of an opening section repeats the document's title words.
+  generated title of an opening section repeated the document's title words
+  (fixed 2026-12-15: the title line is no longer part of the opening).
 
 ### Second round: public documents (2026-12-14)
 

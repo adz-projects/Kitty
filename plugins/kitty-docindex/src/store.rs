@@ -13,6 +13,9 @@ const KEEP: usize = 8;
 pub struct Store {
     docs: Mutex<Vec<Arc<Document>>>,
     cursors: Mutex<HashMap<String, usize>>,
+    /// Files doc_export wrote, with their fingerprint then: one still the
+    /// same may be written again; one changed since is someone's edit.
+    exported: Mutex<HashMap<std::path::PathBuf, String>>,
 }
 
 impl Store {
@@ -54,12 +57,35 @@ impl Store {
                         .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name))
                 })
                 .collect();
-            match hits.as_slice() {
-                [one] => one.id.clone(),
-                _ => return None,
+            // Earlier versions of a file stay open beside its newest; they
+            // are one file, and the newest (last) is the one meant.
+            let newest = hits.last()?;
+            if hits.iter().any(|d| d.path != newest.path) {
+                return None;
             }
+            newest.id.clone()
         };
         self.get(&id)
+    }
+
+    pub fn exported_unchanged(&self, path: &Path) -> bool {
+        let Ok(now) = document::document_id(path) else {
+            return false;
+        };
+        self.exported
+            .lock()
+            .expect("export lock")
+            .get(path)
+            .is_some_and(|id| *id == now)
+    }
+
+    pub fn record_export(&self, path: &Path) {
+        if let Ok(id) = document::document_id(path) {
+            self.exported
+                .lock()
+                .expect("export lock")
+                .insert(path.to_path_buf(), id);
+        }
     }
 
     pub fn cursor(&self, id: &str) -> Option<usize> {

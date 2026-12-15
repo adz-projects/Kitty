@@ -3,7 +3,7 @@ name = "kitty-docindex"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Prototype: a deterministic document index (map, term and object indexes, numbered passages) read through three MCP tools. See docs/DOCUMENT_INDEX.md."
+description = "Prototype: a deterministic document index (map, term and object indexes, numbered passages) read through three MCP tools, and Markdown drafts written by section and exported to Word through two more. See docs/DOCUMENT_INDEX.md and docs/DOCUMENT_WRITING.md."
 
 # Standalone package, not a workspace member, for the same reasons as
 # kitty-tools (MSRV, profile and feature isolation). A prototype: not built by

@@ -191,6 +191,12 @@ pub fn open(doc: &Document, section: Option<&str>, budget: usize) -> String {
             .map(|r| doc.sections[*r].id.clone())
             .unwrap_or_else(|| "s1".into())
     ));
+    if matches!(doc.format, "markdown" | "text") {
+        out.push_str(&format!(
+            "\nTo edit it: doc_write with document \"{}\" (this id, not the file name).",
+            doc.id
+        ));
+    }
     out
 }
 

@@ -566,6 +566,14 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
                                 let mut head = blocks[i].clone();
                                 let body = blocks[i].md[at..].trim().to_string();
                                 head.md = blocks[i].md[..at].trim().to_string();
+                                // Split the source range too when it is exact.
+                                if let (true, Some(r)) = (blocks[i].exact, blocks[i].src.clone()) {
+                                    head.src = Some(r.start..r.start + at);
+                                    blocks[i].src = Some(r.start + at..r.end);
+                                } else {
+                                    head.exact = false;
+                                    blocks[i].exact = false;
+                                }
                                 make_heading(&mut head, 2);
                                 blocks[i].md = body;
                                 blocks.insert(i, head);
@@ -714,7 +722,8 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
                     && !tb.trim_end().ends_with('.')
                 {
                     blocks[i].md = format!("{} {}: {}", "#".repeat(la as usize), ta, tb.trim());
-                    blocks.remove(i + 1);
+                    let gone = blocks.remove(i + 1);
+                    crate::blocks::join_src(&mut blocks[i], &gone);
                     continue;
                 }
             }
@@ -749,7 +758,8 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
                     format!("{ta} {tb}")
                 };
                 blocks[i].md = format!("{} {}", "#".repeat(la as usize), joined);
-                blocks.remove(i + 1);
+                let gone = blocks.remove(i + 1);
+                crate::blocks::join_src(&mut blocks[i], &gone);
                 // One merge per heading: a third line is the next heading.
             }
             i += 1;

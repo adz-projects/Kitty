@@ -54,6 +54,9 @@ pub struct Section {
     pub tokens: usize,
     pub terms: Vec<String>,
     pub central: Option<String>,
+    /// For a flowing document: the bytes of the source the section and its
+    /// subsections came from, heading included.
+    pub span: Option<Range<usize>>,
 }
 
 pub struct Document {
@@ -365,7 +368,8 @@ pub fn build(path: &Path) -> Result<Document, String> {
         let only = root.children.pop().expect("one child");
         title = only.title.clone();
         let mut body = std::mem::take(&mut root.body);
-        body.extend(only.body);
+        // The title line itself is the card's title, not text of a section.
+        body.extend(only.body.into_iter().skip(1));
         root.body = body;
         root.children = only.children;
     }
@@ -464,6 +468,8 @@ fn flatten(
     carry: &mut Vec<Block>,
 ) -> usize {
     let idx = sections.len();
+    // The section's source: its own blocks and, below, its subsections'.
+    let mut parts: Vec<Option<Range<usize>>> = node.body.iter().map(|b| b.src.clone()).collect();
     sections.push(Section {
         id: id.clone(),
         title: node.title,
@@ -475,6 +481,7 @@ fn flatten(
         tokens: 0,
         terms: Vec::new(),
         central: None,
+        span: None,
     });
     // Own body: pack blocks; headings never end a passage on their own.
     let mut current: Vec<Block> = std::mem::take(carry);
@@ -513,13 +520,22 @@ fn flatten(
             carry,
         );
         sections[idx].children.push(c);
+        parts.push(sections[c].span.clone());
     }
+    sections[idx].span = parts.into_iter().reduce(union).flatten();
     sections[idx].passages.end = passages.len();
     sections[idx].tokens = passages[sections[idx].passages.clone()]
         .iter()
         .map(|p| p.tokens)
         .sum();
     idx
+}
+
+fn union(a: Option<Range<usize>>, b: Option<Range<usize>>) -> Option<Range<usize>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.start.min(b.start)..a.end.max(b.end)),
+        _ => None,
+    }
 }
 
 fn push_passage(passages: &mut Vec<Passage>, blocks: &[Block], section: usize) {
