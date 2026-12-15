@@ -112,6 +112,9 @@ pub struct Search {
     avg: f64,
     lower: Vec<String>,
     forms: HashMap<String, HashMap<String, usize>>,
+    /// How much of each passage reads as words rather than figures (a
+    /// chart's axis labels, a table of numbers), 0.5 to 1.
+    prose: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +145,13 @@ impl Search {
                 s.postings.entry(k.to_string()).or_default().push((i, n));
             }
             s.lower.push(normalize(&p.plain));
+            let tokens: Vec<&str> = p.plain.split_whitespace().collect();
+            let wordy = tokens
+                .iter()
+                .filter(|t| t.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+                .count();
+            let share = wordy as f64 / tokens.len().max(1) as f64;
+            s.prose.push(0.5 + 0.5 * (share / 0.7).min(1.0));
         }
         s.avg = s.lens.iter().sum::<usize>() as f64 / s.lens.len().max(1) as f64;
         s
@@ -195,7 +205,9 @@ impl Search {
             .map(|(passage, (score, matched))| Hit {
                 passage,
                 // Passages using more of the query's words rank first.
-                score: score * (1.0 + matched as f64 / of.max(1) as f64),
+                score: score
+                    * (1.0 + matched as f64 / of.max(1) as f64)
+                    * self.prose.get(passage).copied().unwrap_or(1.0),
                 matched,
                 of,
             })
@@ -339,12 +351,18 @@ fn glossary(bodies: &[String]) -> Vec<Entry> {
     static PAREN: OnceLock<Regex> = OnceLock::new();
     static ACRO: OnceLock<Regex> = OnceLock::new();
     let means = MEANS.get_or_init(|| {
-        re(r#"["“]([^"”]{2,60})["”]\s*(?:,\s*)?(?:shall\s+)?(?:means?|refers?\s+to|is\s+defined\s+as|has\s+the\s+meaning|shall\s+have\s+the\s+meaning)\b"#)
+        re(r#"["“]([^"“”]{2,60})["”]\s*(?:,\s*)?(?:shall\s+)?(?:means?|refers?\s+to|is\s+defined\s+as|has\s+the\s+meaning|shall\s+have\s+the\s+meaning)\b"#)
     });
     let paren = PAREN.get_or_init(|| {
-        re(r#"\((?:together,\s+|collectively,\s+)?(?:the\s+|each\s+a\s+|each,\s+a\s+|a\s+|an\s+)?(?:hereinafter\s+(?:referred\s+to\s+as\s+)?(?:the\s+)?)?["“]([^"”]{2,60})["”]\)"#)
+        re(r#"\((?:together,\s+|collectively,\s+)?(?:the\s+|each\s+a\s+|each,\s+a\s+|a\s+|an\s+)?(?:hereinafter\s+(?:referred\s+to\s+as\s+)?(?:the\s+)?)?["“]([^"“”]{2,60})["”]\)"#)
     });
     let acro = ACRO.get_or_init(|| re(r"\(([A-Z][A-Za-z0-9&]{1,9})\)"));
+    // A definition without quotation marks, as a clause opens one:
+    // "a. Adapted Material means material…".
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    let bare = BARE.get_or_init(|| {
+        re(r"(?:^|\s\(?[a-z0-9]{1,3}[.)]\s+)(?:\(?[a-z0-9]{1,3}[.)]\s+)?([A-Z][\w’'-]*(?:\s+(?:[A-Z][\w’'-]*|of|and|or|the|for|to|in|on)){0,5})\s+(?:means|shall\s+mean|refers\s+to|is\s+defined\s+as)\b")
+    });
     let mut out: Vec<Entry> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut add = |key: String, detail: String, p: usize, out: &mut Vec<Entry>| {
@@ -364,6 +382,23 @@ fn glossary(bodies: &[String]) -> Vec<Entry> {
         });
     };
     for (p, body) in bodies.iter().enumerate() {
+        // Unquoted definitions open a line (a lettered clause) or a sentence.
+        for (a, b) in sentences(body) {
+            let s = body[a..b].trim_start();
+            // At the start, or after a clause letter inside the text (the
+            // plain text runs a list's items together).
+            for c in bare.captures_iter(s) {
+                let term = c[1].trim().to_string();
+                let ws: Vec<&str> = term.split_whitespace().collect();
+                if ws.iter().any(|w| !text::is_stop(&w.to_lowercase()))
+                    && !matches!(ws[0], "This" | "That" | "It" | "Which" | "What" | "There")
+                {
+                    let rest = s[c.get(0).expect("match").end()..].trim();
+                    let end = rest.find('\n').unwrap_or(rest.len());
+                    add(term, clip(&rest[..end], 220), p, &mut out);
+                }
+            }
+        }
         for (a, b) in sentences(body) {
             let s = &body[a..b];
             for c in means.captures_iter(s) {
@@ -771,7 +806,7 @@ fn xrefs(
 ) -> Vec<Entry> {
     static R: OnceLock<Regex> = OnceLock::new();
     let r = R.get_or_init(|| {
-        re(r"\b(Sections?|§§?|Chapters?|Tables?|Figures?|Figs?\.|Appendix|Appendices|Annex|Exhibit|Schedule|Article|Clause|Part)\s*([0-9]+(?:\.[0-9]+)*[A-Za-z]?|[A-Z](?:\.[0-9]+)?\b|[IVX]+\b)")
+        re(r"\b((?i:sections?|chapters?|tables?|figures?|figs?\.|appendix|appendices|annex|exhibit|schedule|article|clause|part)|§§?)\s*([0-9]+(?:\.[0-9]+)*[A-Za-z]?|[A-Z](?:\.[0-9]+)?\b|[IVX]+\b)")
     });
     let mut by_key: HashMap<String, Entry> = HashMap::new();
     for (p, body) in bodies.iter().enumerate() {
@@ -793,13 +828,12 @@ fn xrefs(
             } else if word.starts_with("append") {
                 "Appendix"
             } else {
-                let w = &c[1];
-                match w {
-                    "Annex" => "Annex",
-                    "Exhibit" => "Exhibit",
-                    "Schedule" => "Schedule",
-                    "Article" => "Article",
-                    "Clause" => "Clause",
+                match word.as_str() {
+                    "annex" => "Annex",
+                    "exhibit" => "Exhibit",
+                    "schedule" => "Schedule",
+                    "article" => "Article",
+                    "clause" => "Clause",
                     _ => "Part",
                 }
             };

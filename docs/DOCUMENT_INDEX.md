@@ -77,6 +77,44 @@ prose to read, and kitty-web can reuse the same index for long scraped pages.
 The Markdown is split into blocks: a heading, a paragraph, a list, a table, a
 code block. Each keeps its page. Blocks are what everything else is built from;
 nothing ever splits inside one except a paragraph far over the passage size.
+Plain text is split at blank lines only, with no Markdown read into it.
+
+Then a structure pass (`structure.rs`) decides which blocks are headings, from
+the document's own evidence. It adapts the PDF remediator's heading model
+(`remediator/stages/heading_model.py`, `repair_headings.py`,
+`front_matter.py`) without the parts that need a model, a page image or the
+type itself:
+
+- **Not headings:** a line with a URL or an e-mail address, a field or caption
+  label ("Figure 3", "Definition:"), a sentence of prose, and a figure's own
+  labels (no real words, the same text three times, or a stack of mostly
+  one- and two-word "headings" with nothing between them). A running head is a
+  line that, digits aside, opens or closes two pages or more.
+- **A printed table of contents** (everything under a "Contents" heading up to
+  the first paragraph of prose, and any dense run of numbered entries) is kept
+  as text, out of the tree.
+- **The numbering scheme:** "2.3", "IV.", "A.1", "Appendix B", "Part 2",
+  "Chapter 3", "Schedule 4", "Section 5". A numbered line, or a numbered
+  lead-in at the head of a paragraph ("2.1 Unsupervised Feature-based
+  Approaches Learning widely…", "2. Grant of Copyright License. Subject to…"),
+  becomes a heading only when its number **continues** the numbers the
+  document's headings already carry: the parent ("2" for "2.3") or an adjacent
+  sibling. A numbered list item begins the same way, and the sequence is what
+  tells them apart. A scheme no heading carries (an Act whose section titles
+  are set as body lines, a licence in plain text) is counted from its longest
+  run of lines numbered 1, 2, 3. A number is used once; chapters restart in
+  each part; when one number comes twice on a page, the later line is the
+  heading (a running head sits above it).
+- **Levels** come from the numbering: part, then chapter, then the depth of
+  the number. In a numbered document an unnumbered heading survives only as a
+  standard section name (Abstract, References) or the title.
+- **Split headings** are joined: "PART 2" over "GENERAL PROCESSING", and a
+  title set on two lines when one line cannot stand alone.
+
+The remediator's best evidence for a run-in heading is bold type, which the
+layout extraction does not record (pdf-extract does not hand the font to its
+output device); without it, a lead-in is split only when its number continues
+the sequence.
 
 ### 3. Sections
 
@@ -204,6 +242,8 @@ passage, `context` passages either side of a passage target, up to `max_tokens`
 ```
 
 Reading a whole document is `doc_read s1`, then `doc_read next` until the end.
+`next` reads the rest of the current section and then as many whole sections
+as fit the budget, so a long document takes as few calls as the budget allows.
 The cursor is stored per document in the server and also printed in every
 result, so a model that wanders off can always return by id.
 
@@ -243,8 +283,7 @@ document, one with tables, one Word file with no headings):
 
 Only on documents already on this machine: one scholarly PDF (a 21-page
 humanities book chapter from a repository, no bookmarks) and the repo's own
-long Markdown docs. Public test PDFs (two-column, a long report with tables, a
-contract) are still to come.
+long Markdown docs. Public documents follow in the second round below.
 
 - **Generated sections follow the argument.** In the chapter, which has no
   internal headings, the 13 generated sections track its movement (Winterson,
@@ -272,6 +311,45 @@ contract) are still to come.
 - **Known gaps.** PDF footnote markers come through as bare numbers between
   paragraphs; a wrapped reference-list entry counts as two references; the
   generated title of an opening section repeats the document's title words.
+
+### Second round: public documents (2026-12-14)
+
+Five public documents, chosen for the shapes the first round did not cover: a
+two-column paper (BERT, NAACL 2019, 16 pages), a long report with charts and
+boxes (the Federal Reserve's June 2025 Monetary Policy Report, 81 pages), an
+Act of Parliament (the UK Data Protection Act 2018, 354 pages), and two
+licences in plain text (Apache 2.0, CC BY 4.0).
+
+The first build exposed the structure problems the pass above now handles:
+
+| Document | Before | After |
+|---|---|---|
+| BERT | 66 sections; diagram labels ("Tok", "E1 EN E[") as headings; "3.1", "4", "4.2", "5", "A.2"… left as plain lines; "2.1", "5.3", "C.1" run into their paragraphs | 32 sections, 26 of them the paper's own: §1–6 with every subsection, References, Appendices A and B with A.2–A.5 and B.1 |
+| Monetary Policy Report | cover lines as headings; "Recent Economic and Financial" / "Developments" split | Part 1's title one heading, its stack of section headings kept |
+| UK DPA 2018 | the 15-page contents read as structure; 355 of 396 sections generated; 21 of 271 cross-references resolved | Parts → Chapters → numbered sections (1 Overview … 215), contents kept as text; 296 of 449 cross-references resolved |
+| Apache 2.0 | 2 passages; the indented text read as one Markdown list | 9 numbered sections, run-in titles split |
+| CC BY 4.0 | "Section 1 – Definitions." not recognised; 2 glossary entries | Sections 1–8; 12 glossary entries from unquoted "X means …" definitions |
+
+- **Known-answer lookups** all land first after three ranking fixes: a passage
+  that is mostly figures (a chart's axis labels) scores at most half; the
+  opening passage of a section whose author's title carries every query word
+  scores triple ("right of access" → §45 *Right of access by the data
+  subject*, §94 *Right of access*); a glossary key equal to the query ranks
+  first ("personal data" → s. 3(2) of the Act). The others: the May
+  unemployment rate in the Fed report, BERT's test F1 and its 80/10/10
+  masking, the Act's maximum penalty (§157), Apache's patent-litigation
+  termination (§3).
+- **Reading through.** CC BY reads in 3 calls at the default budget; the
+  354-page Act in 78 (28 at 8,000 tokens). The labels add about 5% to the
+  text.
+- **TextTiling is unchanged** on the first round's Markdown (56–64% exact
+  boundaries); the evaluation now feeds its stripped Markdown as Markdown.
+- **Cost.** 0.5 s for BERT, 1.2 s for the Fed report, 3.8 s for the Act.
+- **Known gaps.** BERT's title still splits over two headings, and
+  "2.3 Transfer Learning from Supervised Data" carries words from the other
+  column; "A.1" and "C.1" still run into their paragraphs. The Act's cover keeps "CHAPTER 12" (its chapter number in the
+  statute book) as a heading. The Fed report's figure "Box 1—continued" lines
+  are headings. A one-word definition ("You means …") is missed.
 
 ## Later, if it holds up
 

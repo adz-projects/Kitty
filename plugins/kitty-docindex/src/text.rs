@@ -429,6 +429,12 @@ fn regex_link() -> &'static regex::Regex {
     R.get_or_init(|| regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)").expect("static regex"))
 }
 
+/// Plain text made safe to read as Markdown: characters that would start
+/// markup at a line's start or inside it are escaped.
+pub fn escape_plain(s: &str) -> String {
+    kitty_doc::markdown::escape_line_start(&kitty_doc::markdown::escape_inline(s))
+}
+
 /// Rough token count: four characters a token.
 pub fn tokens(chars: usize) -> usize {
     chars.div_ceil(4)

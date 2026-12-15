@@ -9,5 +9,6 @@ pub mod index;
 pub mod render;
 pub mod server;
 pub mod store;
+pub mod structure;
 pub mod text;
 pub mod tiling;

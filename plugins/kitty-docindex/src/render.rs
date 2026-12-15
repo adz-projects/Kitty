@@ -274,8 +274,27 @@ pub fn find(doc: &Document, query: Option<&str>, kind: Option<&str>, limit: usiz
 }
 
 fn find_text(doc: &Document, q: &str, limit: usize) -> String {
-    let hits = doc.index.search.query(q);
+    let mut hits = doc.index.search.query(q);
     let words: Vec<_> = content_words(q);
+    // A section the author titled with every query word: its opening
+    // passage goes first.
+    let stems: HashSet<String> = words.iter().map(|w| w.stem.clone()).collect();
+    if !stems.is_empty() {
+        for h in hits.iter_mut() {
+            let sec = &doc.sections[doc.passages[h.passage].section];
+            let titled = !sec.generated && sec.passages.start == h.passage && {
+                let t: HashSet<String> = content_words(&sec.title)
+                    .into_iter()
+                    .map(|w| w.stem)
+                    .collect();
+                stems.iter().all(|s| t.contains(s))
+            };
+            if titled {
+                h.score *= 3.0;
+            }
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.passage.cmp(&b.passage)));
+    }
     let missing: Vec<String> = words
         .iter()
         .filter(|w| !doc.index.search.knows(&w.stem))
@@ -387,11 +406,16 @@ fn find_entries(
                 .collect();
             let lower_q = q.to_lowercase();
             for e in entries {
-                let exact = e.key.to_lowercase().contains(&lower_q);
+                let key = e.key.to_lowercase();
+                let exact = key.contains(&lower_q);
+                let equal = key.trim() == lower_q.trim();
                 let (n, in_hit) = entry_matches(e, &stems, &text_hits);
                 if exact || n > 0 {
                     list.push((
-                        if exact { 100 } else { 0 } + n * 10 + usize::from(in_hit),
+                        if equal { 200 } else { 0 }
+                            + if exact { 100 } else { 0 }
+                            + n * 10
+                            + usize::from(in_hit),
                         e,
                     ));
                 }
@@ -588,7 +612,20 @@ pub fn read(
                     .to_string();
             }
             let sec = &doc.sections[doc.passages[start].section];
-            let end = own_end(doc, sec, start);
+            let mut end = own_end(doc, sec, start);
+            // Whole sections that follow, while they fit: reading a document
+            // through takes as few calls as the budget allows.
+            let mut total: usize = doc.passages[start..=end].iter().map(|p| p.tokens).sum();
+            while end + 1 < doc.passages.len() {
+                let ns = &doc.sections[doc.passages[end + 1].section];
+                let nend = own_end(doc, ns, end + 1);
+                let more: usize = doc.passages[end + 1..=nend].iter().map(|p| p.tokens).sum();
+                if total + more > budget {
+                    break;
+                }
+                total += more;
+                end = nend;
+            }
             runs.push((start, end));
             scope_end = Some(end);
         }

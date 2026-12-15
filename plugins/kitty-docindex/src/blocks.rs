@@ -26,6 +26,9 @@ pub struct Block {
     pub page: Option<u32>,
     /// The page as printed, when known.
     pub label: Option<String>,
+    /// Kept as text, never a heading: an entry of a printed table of
+    /// contents, or a running head.
+    pub aside: bool,
 }
 
 /// A block over this many characters is cut.
@@ -36,7 +39,11 @@ const PIECE: usize = 1200;
 pub fn blocks(doc: &Converted) -> Vec<Block> {
     let mut out = Vec::new();
     for page in &doc.pages {
-        let mut parsed = parse(&page.markdown);
+        let mut parsed = if doc.format == "text" {
+            parse_text(&page.markdown)
+        } else {
+            parse(&page.markdown)
+        };
         if doc.format == "pdf" {
             cover_page(&mut parsed);
         }
@@ -47,11 +54,36 @@ pub fn blocks(doc: &Converted) -> Vec<Block> {
                     md: piece,
                     page: page.number,
                     label: page.label.clone(),
+                    aside: false,
                 });
             }
         }
     }
-    pseudo_headings(&mut out);
+    crate::structure::apply(&mut out, doc.format);
+    out
+}
+
+/// Plain text: paragraphs are separated by blank lines, and hard-wrapped
+/// lines inside one are joined. Nothing is Markdown, so indentation and
+/// leading numbers are kept as written.
+pub fn parse_text(text: &str) -> Vec<(Kind, String)> {
+    let mut out = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                let joined = current
+                    .iter()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push((Kind::Paragraph, crate::text::escape_plain(&joined)));
+                current.clear();
+            }
+            continue;
+        }
+        current.push(line);
+    }
     out
 }
 
@@ -79,93 +111,6 @@ fn cover_page(page: &mut [(Kind, String)]) {
             }
             *k = Kind::Paragraph;
             *md = md.trim_start_matches('#').trim().to_string();
-        }
-    }
-}
-
-/// Section names a converter can miss when they are set as plain lines
-/// ("Bibliography:", "4. Results").
-const SECTION_NAMES: &[&str] = &[
-    "abstract",
-    "summary",
-    "executive summary",
-    "introduction",
-    "background",
-    "methods",
-    "methodology",
-    "materials and methods",
-    "results",
-    "findings",
-    "discussion",
-    "conclusion",
-    "conclusions",
-    "recommendations",
-    "acknowledgements",
-    "acknowledgments",
-    "references",
-    "bibliography",
-    "works cited",
-    "literature cited",
-    "notes",
-    "endnotes",
-    "appendix",
-    "appendices",
-    "glossary",
-    "definitions",
-    "limitations",
-    "related work",
-    "future work",
-];
-
-fn heading_text_ok(text: &str) -> bool {
-    let t = text.trim();
-    !(t.contains("http://")
-        || t.contains("https://")
-        || t.contains("www.")
-        || (t.contains('@') && t.contains('.'))
-        || t.chars().count() > 150)
-}
-
-fn pseudo_headings(blocks: &mut [Block]) {
-    // Headings that cannot be headings are lines of text.
-    for b in blocks.iter_mut() {
-        if let Kind::Heading(_) = b.kind {
-            let text = b.md.trim_start_matches('#').trim();
-            if !heading_text_ok(text) {
-                b.md = text.to_string();
-                b.kind = Kind::Paragraph;
-            }
-        }
-    }
-    // The level a promoted line gets: the shallowest level used below a
-    // leading title, else 1.
-    let levels: Vec<u8> = blocks
-        .iter()
-        .filter_map(|b| match b.kind {
-            Kind::Heading(l) => Some(l),
-            _ => None,
-        })
-        .collect();
-    let level = match levels.as_slice() {
-        [] => 1,
-        [only] => only + 1,
-        [_, rest @ ..] => *rest.iter().min().expect("non-empty"),
-    };
-    for b in blocks.iter_mut() {
-        if b.kind != Kind::Paragraph || b.md.chars().count() > 45 || b.md.contains('\n') {
-            continue;
-        }
-        let t = b.md.trim().trim_end_matches(':').trim();
-        let words = t
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
-            .trim()
-            .to_lowercase();
-        let named = SECTION_NAMES.iter().any(|n| {
-            words == *n || (words.starts_with(n) && *n == "appendix" && words.len() <= 12)
-        });
-        if named {
-            b.md = format!("{} {}", "#".repeat(level as usize), t);
-            b.kind = Kind::Heading(level);
         }
     }
 }
@@ -268,6 +213,21 @@ fn cut(kind: Kind, md: String) -> Vec<String> {
     if md.chars().count() <= BLOCK_MAX {
         return vec![md];
     }
+    let pieces = cut_once(kind, md);
+    // A piece still oversized (one list item, one huge row) is cut at sentences.
+    pieces
+        .into_iter()
+        .flat_map(|p| {
+            if p.chars().count() <= BLOCK_MAX || kind == Kind::Paragraph {
+                vec![p]
+            } else {
+                cut_once(Kind::Paragraph, p)
+            }
+        })
+        .collect()
+}
+
+fn cut_once(kind: Kind, md: String) -> Vec<String> {
     match kind {
         Kind::Paragraph => pack(
             sentences(&md)
