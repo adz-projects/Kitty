@@ -251,7 +251,7 @@ binaries match their source.
   (`embedded.rs`), falls back to its AMP/WordPress/feed version or the Wayback
   Machine (`alternates.rs`), and lists the document files a page links or
   hides (`discover.rs`).
-- **`kitty-wasm`**: 4 tools running Python or any WASI module in a wasmtime
+- **`kitty-wasm`**: 3 tools running Python or any WASI module in a wasmtime
   sandbox.
 
 Two plugins are plain libraries, linked rather than run: **`kitty-doc`** (the

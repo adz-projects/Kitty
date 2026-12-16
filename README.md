@@ -111,7 +111,7 @@ snapshot, labelled with its date. Every page also reports the documents it
 links or hides. There is no headless browser, so a page that only renders
 from an API at runtime still comes back empty.
 
-**`kitty-wasm` — 4 tools.** Runs Python — or any WASI module — inside a
+**`kitty-wasm` — 3 tools.** Runs Python — or any WASI module — inside a
 wasmtime sandbox with enforced time and memory ceilings, no network, and no
 filesystem beyond explicit mounts. The CPython guest ships with the app.
 

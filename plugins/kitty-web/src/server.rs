@@ -25,21 +25,24 @@ use crate::{docfind, scrape, search};
 pub struct WebSearchRequest {
     /// The search query.
     pub query: String,
-    /// Number of results. <=5 uses Brave if configured, else Firecrawl with
-    /// Wikipedia; 6-10 queries Brave and Firecrawl together; >10
-    /// additionally returns a keyword index instead of full detail. Without
-    /// a Firecrawl key, Firecrawl returns at most 5.
+    /// How many results (default 5). 6-10 searches more widely; more than 10
+    /// returns an index of the results instead of their detail.
+    // Routing (`search.rs`): up to 5 uses Brave if configured, else Firecrawl
+    // with Wikipedia; 6-10 queries Brave and Firecrawl together. Without a
+    // Firecrawl key, Firecrawl returns at most 5.
     pub count: Option<u32>,
-    /// Two-letter language code for results, e.g. "en". Picks Brave's
-    /// language and Wikipedia's edition; Firecrawl follows the query's own
-    /// language. Unset searches in English.
+    /// Two-letter language code for the results, e.g. "de". Unset means
+    /// English.
+    // Picks Brave's language and Wikipedia's edition; Firecrawl follows the
+    // query's own language.
     pub search_lang: Option<String>,
-    /// Recency filter "pd" (day), "pw" (week), "pm" (month), "py" (year) or
-    /// "YYYY-MM-DDtoYYYY-MM-DD". Applied by Brave and Firecrawl; Wikipedia is
-    /// skipped for a filtered search.
+    /// Only results from the past day "pd", week "pw", month "pm" or year
+    /// "py", or from a date range "YYYY-MM-DDtoYYYY-MM-DD".
+    // Applied by Brave and Firecrawl; Wikipedia is skipped for a filtered
+    // search.
     pub freshness: Option<String>,
-    /// Two-letter country code to localize results to, e.g. "US" or "DE".
-    /// Applied on every engine; unset searches without a region.
+    /// Two-letter country code to localize the results to, e.g. "US" or
+    /// "DE". Unset searches without a region.
     pub country: Option<String>,
 }
 
@@ -65,7 +68,9 @@ pub struct WebScrapeRequest {
     pub max_chars: Option<u32>,
     /// Keep [label](url) links in the output instead of flattening to label.
     pub include_links: Option<bool>,
-    /// Favor precision over recall in body extraction. Default favors recall.
+    /// Cut more of the page's surroundings (menus, sidebars), at the risk of
+    /// losing small parts of the content. Off by default, since reference
+    /// pages lose short definitions that way.
     pub favor_precision: Option<bool>,
 }
 
@@ -170,7 +175,7 @@ where
 impl KittyWebServer {
     #[tool(
         name = "lean_web_search",
-        description = "Searches the web. count<=5 (default): Brave if configured, otherwise Firecrawl with a relevant Wikipedia article. count 6-10: queries Brave AND Firecrawl for broader coverage, still returned inline. count>10: same broadened fetch, but the full result set is offloaded to disk and a compact keyword index is returned instead of full detail. Every call returns a search_id; a large inline reply may be auto-downgraded to the keyword index (see \"downgraded_to_index\" in the response metadata). Follow up with lean_web_search_read_chunk for full detail on any id."
+        description = "Searches the web and returns results with their titles, addresses, snippets and dates. Up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index of the results instead of their detail. Every reply has a search_id: lean_web_search_read_chunk returns the full detail of any result in it. Read a promising result with lean_web_scrape."
     )]
     pub async fn web_search(&self, Parameters(req): Parameters<WebSearchRequest>) -> String {
         guarded_async(search::web_search(
@@ -185,7 +190,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_search_read_chunk",
-        description = "Fetches full url/snippet/date detail for specific result ids from a prior lean_web_search call — every search returns a search_id, not just the keyword-index ones."
+        description = "Returns the full detail (address, snippet, date) of results from an earlier lean_web_search, by its search_id and the results' ids, at most 5 a call."
     )]
     pub fn web_search_read_chunk(
         &self,
@@ -196,7 +201,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Scrapes a URL into clean Markdown (or plain text) for an LLM to read. offset and the response's metadata.next_offset page through long pages by markdown block, without severing a table or heading mid-cut. A page whose content is loaded by JavaScript is read from the data it ships (framework state, JSON-LD, noscript; metadata.extracted_from says which), or from its AMP, WordPress API or feed version (metadata.source). A blocked, broken or vanished page may be answered from the Wayback Machine; the message then gives the snapshot date. Document files the page links or hides (e.g. a report behind an email form) are listed in document_candidates. A URL that returns a document or text file rather than a page (pdf, docx, xlsx, xls, csv, tsv, txt, md, json, xml, yaml, toml, log) is downloaded to the cache and its local path is returned as cached_path, along with a file_type and a hint naming the reader to call on it next (lean_pdf_read_text, lean_word_read_text, lean_excel_inspect, or lean_file_read). Types nothing can read (archives, executables, media) are still refused. favor_precision=True favors precision over recall; the default favors recall, since documentation/API-reference pages often lose sidebars and short definition blocks under the precision-favoring mode."
+        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
         guarded_async(scrape::web_scrape(
@@ -213,7 +218,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_find_document",
-        description = "Finds a named report, paper or dataset as a downloadable file, by searching for its title as a file (\"title\" filetype:pdf) and as a plain query. Use it when a page gates a document behind an email form or login, or the link you have is dead: the same file is often published elsewhere (the publisher's CDN, a repository, a press kit). Results are ranked direct file links first, by how much of the title they match; download one with lean_web_scrape. A copy found elsewhere can be a different edition, so check it."
+        description = "Finds a report, paper or dataset as a downloadable file by its title. Use it when a page hides the document behind a form or login, or its link is dead: copies are often published elsewhere. Returns file links, best match to the title first; download one with lean_web_scrape, and check it is the edition you want."
     )]
     pub async fn web_find_document(
         &self,

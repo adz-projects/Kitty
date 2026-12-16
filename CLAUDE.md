@@ -214,7 +214,7 @@ binaries still match their source (CI runs it). Full detail in
   `lean_web_find_document` searches for a gated report by title as a file.
   No headless browser: a page that only renders client-side from an API it
   calls at runtime still comes back `SCRAPE_EMPTY`.
-- **`kitty-wasm`** — same pattern. 4 tools running Python or any WASI module
+- **`kitty-wasm`** — same pattern. 3 tools running Python or any WASI module
   in a wasmtime sandbox with time/memory ceilings, no network, and no
   filesystem beyond explicit mounts. Its CPython guest is bundled on Windows;
   on Android it downloads once on first use.

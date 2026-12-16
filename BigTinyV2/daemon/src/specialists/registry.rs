@@ -376,7 +376,6 @@ pub fn analyst() -> Specialist {
             "lean_excel_inspect",
             "lean_excel_read_rows",
             "lean_file_read",
-            "wasm_python_run",
             "execute_math_python",
         ],
         answer_schema(props(vec![

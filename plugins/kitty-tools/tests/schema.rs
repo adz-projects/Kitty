@@ -312,3 +312,15 @@ fn max_depth_carries_no_misleading_format_annotation() {
         "max_depth regressed to a format-annotated integer type: {max_depth}"
     );
 }
+
+/// `max_depth`'s hand-written schema hid its `Option` from schemars, which
+/// listed it as required while its description said to omit it.
+#[test]
+fn max_depth_is_optional() {
+    let schema = schema_value::<AnalyzeWorkspaceRequest>();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(!required.contains(&"max_depth"), "{schema}");
+}

@@ -123,8 +123,8 @@ Nothing open.
   is an in-process MCP builtin on Android, but its 26 MB `python-3.12.0.wasm`
   guest is not bundled: `app.path().resource_dir()` there is an asset URI, not
   a filesystem path, so `bigtiny::mcp`'s `is_file()` probe fails, the
-  `KITTY_WASM_PYTHON` override is left unset, and `execute_math_python` /
-  `wasm_python_run` fall back to downloading the guest on first use. A stale
+  `KITTY_WASM_PYTHON` override is left unset, and `execute_math_python`
+  falls back to downloading the guest on first use. A stale
   copy *was* being packaged (11 MB compressed of the AAB) and was removed —
   packaging it as an asset achieves nothing without an
   extract-to-app-storage-on-first-run step, since wasmtime needs a real path.

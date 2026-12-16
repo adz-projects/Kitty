@@ -192,6 +192,11 @@ pub struct AnalyzeWorkspaceRequest {
     // so it was pure cost. `minimum`/`maximum` say the same thing in a form
     // that is both accurate and enforceable. Still clamped in the handler —
     // a schema is not a guarantee about what arrives.
+    //
+    // `serde(default)` is what tells schemars the field is optional: with a
+    // hand-written schema it cannot see the `Option`, and listed `max_depth`
+    // as required, so a model that fills every required field invented one.
+    #[serde(default)]
     #[schemars(schema_with = "max_depth_schema")]
     pub max_depth: Option<i64>,
 }
@@ -532,7 +537,7 @@ pub struct AccessibleChartRequest {
     /// (change over an ordered sequence like months), or "grouped_bar" (2-4
     /// series compared per category).
     pub chart_type: VizChartType,
-    /// Title shown above the chart.
+    /// Title shown above the chart: what it measures.
     pub title: String,
     /// One or two sentences stating the takeaway for screen-reader users,
     /// e.g. "Revenue grew each quarter, with the largest jump in Q3."
@@ -700,7 +705,7 @@ fn doc_load_error(document_id: &str, err: doc_store::LoadError) -> String {
 impl KittyToolsServer {
     #[tool(
         name = "lean_word_read_text",
-        description = "Reads body text from a Word .docx, reaching paragraphs inside tables and text boxes. Supports offset-based pagination and keyword query filtering."
+        description = "Reads a Word document's (.docx) text, 200 paragraphs at a time, or only the paragraphs containing `query`, including text in tables and text boxes. For a long document, read lean_word_read_outline first."
     )]
     pub async fn word_read_text(&self, Parameters(req): Parameters<WordReadTextRequest>) -> String {
         offload(move || {
@@ -832,7 +837,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_read_chunk",
-        description = "Reads a window of an already-extracted document by its document_id, with no re-parsing. Use the document_id returned by lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline to walk a long document instead of re-reading it by path."
+        description = "Continues reading a document that lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline already opened, from any position, by its document_id, without parsing the file again."
     )]
     pub async fn doc_read_chunk(&self, Parameters(req): Parameters<DocReadChunkRequest>) -> String {
         offload(move || {
@@ -890,7 +895,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_search",
-        description = "Keyword-searches the full text of an already-extracted document by its document_id, across the whole document rather than one page of it. Returns matching units with their positions."
+        description = "Finds `query` anywhere in a document one of the readers already opened, by its document_id, and returns the matching pages, paragraphs or lines with their positions."
     )]
     pub async fn doc_search(&self, Parameters(req): Parameters<DocSearchRequest>) -> String {
         offload(move || guarded(move || {
@@ -942,7 +947,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_read_outline",
-        description = "Returns the heading structure (levels 1-4) of a Word document, reaching headings inside tables and text boxes."
+        description = "Returns a Word document's headings (levels 1-4), including any inside tables and text boxes. Read it first to find your way around a long document."
     )]
     pub async fn word_read_outline(
         &self,
@@ -994,7 +999,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_write_doc",
-        description = "Writes a new Word document or appends to an existing one, from markdown-lite text (headings, lists, tables, bold/italic, and [label](url) hyperlinks), with WCAG accessibility structures."
+        description = "Creates a Word document (.docx), or appends to one, from Markdown-style text: headings, lists, tables, bold, italic and links. The document is built to be accessible (real headings, table headers, a language)."
     )]
     pub async fn word_write_doc(&self, Parameters(req): Parameters<WordWriteDocRequest>) -> String {
         offload(move || guarded(move || {
@@ -1080,7 +1085,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_inspect",
-        description = "Returns sheet names, dimensions, and the header row for an Excel spreadsheet (.xlsx/.xls/.ods)."
+        description = "Returns a spreadsheet's sheets with their sizes and header rows (.xlsx, .xls, .ods). Call it before lean_excel_read_rows."
     )]
     pub async fn excel_inspect(&self, Parameters(req): Parameters<ExcelInspectRequest>) -> String {
         offload(move || guarded(move || tools::excel::excel_inspect(&req.path))).await
@@ -1088,7 +1093,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_read_rows",
-        description = "Reads rows from an Excel spreadsheet (.xlsx/.xls/.ods) as structured JSON (or CSV). Supports sheet selection, a cell range, keyword query filtering, and offset pagination (default page size 500 rows)."
+        description = "Reads rows from a spreadsheet (.xlsx, .xls, .ods) as JSON objects or CSV, 500 at a time: one sheet, a cell range, or only the rows containing `query`."
     )]
     pub async fn excel_read_rows(
         &self,
@@ -1111,7 +1116,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_text",
-        description = "Reads text from a PDF page-by-page. Supports page ranges, keyword query filtering, and offset pagination."
+        description = "Reads a PDF's text page by page: a page range, or only the pages containing `query`. For a long PDF, read lean_pdf_read_outline first."
     )]
     pub async fn pdf_read_text(&self, Parameters(req): Parameters<PdfReadTextRequest>) -> String {
         offload(move || {
@@ -1130,7 +1135,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_outline",
-        description = "Returns the table-of-contents/bookmark outline of a PDF, if it has one."
+        description = "Returns a PDF's bookmarks (its table of contents), if it has any. Read it first to find the pages you need in a long PDF."
     )]
     pub async fn pdf_read_outline(
         &self,
@@ -1141,7 +1146,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_analyze_workspace",
-        description = "Lists files and folders under path (or returns metadata if path is a file)."
+        description = "Lists the files and folders under a folder, to see what is there before reading anything; for a file, returns its details."
     )]
     pub async fn analyze_workspace(
         &self,
@@ -1160,7 +1165,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_read",
-        description = "Reads lines from a text file with line numbers. Supports query filtering."
+        description = "Reads a text file (code, Markdown, CSV, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`. PDFs, Word files, spreadsheets and images have their own readers."
     )]
     pub async fn file_read(&self, Parameters(req): Parameters<FileReadRequest>) -> String {
         offload(move || {
@@ -1178,7 +1183,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_read_image",
-        description = "Reads a raster image (png, jpg, jpeg, gif, webp, bmp) and returns it to the model as an image the model can see. Use this — not lean_file_read — for images. Only useful with a vision-capable model."
+        description = "Shows you an image file (png, jpg, gif, webp, bmp) so you can see it. Use it, not lean_file_read, for images; it only helps a model that can see images."
     )]
     pub async fn read_image(
         &self,
@@ -1218,7 +1223,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_write",
-        description = "Overwrites (or creates) a text file with the given content."
+        description = "Creates a text file, or replaces one entirely, with the content given. To change part of a file, use lean_file_replace_str or lean_file_replace_lines."
     )]
     pub async fn file_write(&self, Parameters(req): Parameters<FileWriteRequest>) -> String {
         offload(move || {
@@ -1231,7 +1236,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_append",
-        description = "Appends content to the end of an existing text file."
+        description = "Adds text to the end of an existing text file, such as a running log."
     )]
     pub async fn file_append(&self, Parameters(req): Parameters<FileAppendRequest>) -> String {
         offload(move || {
@@ -1244,7 +1249,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_str",
-        description = "Replaces exact string occurrences in a file."
+        description = "Edits a file by replacing exact text: every occurrence of old_str becomes new_str. The usual way to change part of a file."
     )]
     pub async fn file_replace_str(
         &self,
@@ -1265,7 +1270,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_lines",
-        description = "Replaces a specific 1-indexed inclusive line range with new content."
+        description = "Edits a file by replacing a range of lines, numbered as lean_file_read shows them, with new text."
     )]
     pub async fn file_replace_lines(
         &self,
@@ -1372,7 +1377,7 @@ impl KittyToolsServer {
 impl KittyToolsServer {
     #[tool(
         name = "lean_shell",
-        description = "Runs a shell command and returns truncated stdout/stderr. Set dry_run=True to preview without executing."
+        description = "Runs a shell command (cmd on Windows) and returns its output, cut short if long. Use it to run programs or make changes no other tool covers; to look around, lean_shell_ro and the file tools are enough."
     )]
     pub async fn shell(&self, Parameters(req): Parameters<ShellRequest>) -> String {
         tools::shell::shell(&req.command, req.dry_run.unwrap_or(false)).await
@@ -1380,7 +1385,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_shell_ro",
-        description = "Runs ONE read-only shell command in a directory you name, and returns truncated stdout/stderr. Allowed: ls, dir, find, cat, type, head, tail, wc, grep, findstr, rg, stat, file, du, tree. Chaining, redirection and command substitution (; & | > < ` $()) are refused, as are find's -delete/-exec actions. Every path in the command must be RELATIVE and stay inside cwd: absolute paths, drive letters, ~ and .. are refused, so put the folder you want to search in cwd and name files relative to it. Use this to locate and inspect files; use lean_shell when you genuinely need to change something."
+        description = "Runs one read-only command in the folder `cwd` and returns its output, for finding and inspecting files: ls, dir, find, cat, type, head, tail, wc, grep, findstr, rg, stat, file, du or tree. Paths must be relative and stay inside cwd. Chaining, redirection, substitution and find's -delete and -exec are refused."
     )]
     pub async fn shell_ro(&self, Parameters(req): Parameters<ShellRoRequest>) -> String {
         tools::shell_ro::shell_ro(&req.command, &req.cwd).await

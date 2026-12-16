@@ -575,7 +575,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
     .await;
 
     // `kitty-wasm` hosts the sandboxed WebAssembly compute tools
-    // (`execute_math_python` / `wasm_python_run` / `wasm_run_module` /
+    // (`execute_math_python` / `wasm_run_module` /
     // `wasm_guest_status`) — the Rust replacement for the retired
     // `wasm-math-mcp` Python plugin (see `plugins/kitty-wasm/` and
     // `docs/PLUGINS.md`). The 26 MB CPython WASI guest is bundled as an app

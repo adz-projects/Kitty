@@ -1,11 +1,12 @@
 //! rmcp server exposing the sandbox.
 //!
-//! `execute_math_python` is kept as the primary tool name even though the
-//! implementation no longer resembles `wasm_math_mcp.py`'s: adaptive-pathway
-//! keys learned routing on the literal name string, and every existing
-//! session, recipe and prompt refers to it (see `docs/PLUGINS.md`). The
-//! clearer `wasm_python_run` is registered as an alias so new callers have a
-//! name that describes what actually happens.
+//! `execute_math_python` keeps its name even though the implementation no
+//! longer resembles `wasm_math_mcp.py`'s: adaptive-pathway keys learned
+//! routing on the literal name string, and existing sessions and prompts
+//! refer to it (see `docs/PLUGINS.md`). It used to have an alias,
+//! `wasm_python_run`, offered beside it with the same long description; two
+//! identical tools cost a model ~600 tokens a turn and a choice it did not
+//! need, so the alias is gone.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -28,20 +29,19 @@ pub struct ExecutePythonRequest {
     /// Python source to execute. Assign to a variable named `result` to
     /// return a structured value; anything printed is captured separately.
     pub code: String,
-    /// Optional variables injected as globals before the code runs.
-    ///
-    /// Typed as a free-form object rather than a schema with boolean
-    /// sub-schemas: llama.cpp's grammar compiler rejects `true`/`false` as a
-    /// sub-schema value, which is what a permissive `additionalProperties`
-    /// would emit. Same workaround as `wasm_math_mcp.py`'s
-    /// `_variables_json_schema`.
+    /// Values to make available to the code as global variables, by name:
+    /// the way to pass in data too large to write into the code.
+    // A free-form object rather than a schema with boolean sub-schemas:
+    // llama.cpp's grammar compiler rejects `true`/`false` as a sub-schema
+    // value, which is what a permissive `additionalProperties` would emit.
+    // (A `//` comment, so it stays out of the schema the model reads.)
     pub variables: Option<Map<String, Value>>,
     /// Wall-clock limit in seconds (default 60, max 300).
     pub timeout_s: Option<u64>,
-    /// Host directory to mount read-write at `/work`. Nothing outside it is
-    /// reachable from inside the sandbox.
+    /// A folder to open to the code at `/work`, read-write, for reading and
+    /// writing files. Nothing else on the computer is reachable.
     pub workspace: Option<String>,
-    /// Download the ~26 MB CPython guest if it isn't installed yet.
+    /// Download the Python interpreter (~26 MB) if it is not installed yet.
     pub install: Option<bool>,
 }
 
@@ -193,7 +193,7 @@ fn validate_module_path(module_path: &str) -> Result<std::path::PathBuf, String>
     Ok(path)
 }
 
-/// Shared by both Python tool names.
+/// `execute_math_python`'s body.
 async fn execute_python(req: ExecutePythonRequest) -> String {
     // Cheap input validation before the (potentially downloading) guest
     // resolution: a bad workspace must not trigger a ~26 MB install.
@@ -237,7 +237,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
 impl KittyWasmServer {
     #[tool(
         name = "execute_math_python",
-        description = "YOU HAVE A SANDBOXED PYTHON 3 RUNTIME — DO YOUR COMPUTING HERE, NOT IN PROSE. This is the only general-purpose compute tool: real arithmetic, counting, aggregation, statistics, parsing, and regex over raw data. Do NOT total, average, count, rank, transform, or do multi-step math in plain text — you WILL make arithmetic errors. Delegate it here and trust the exact, deterministic output.\n\nIt CANNOT open your files, scraped pages, or the internet alone (no network; only a `workspace` you mount read-write at /work). Get data in by inlining it in the script or injecting objects as globals via the `variables` argument — the clean way to hand it large payloads. The full standard library works (math, statistics, decimal, fractions, collections, itertools, json, re, datetime, and more).\n\nReturn the answer by assigning it to a variable named `result` (or `_last_result`) — it comes back as structured JSON. `print()` is for logs only; stdout is captured separately and is NOT the result.\n\nREACH FOR THIS TOOL AGGRESSIVELY: any arithmetic, counting, data summarization, or text extraction → choose this over computing mentally. Optional: `timeout_s` (default 60, max 300), `workspace`."
+        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The standard library is available. There is no network, and no file access unless you pass `workspace`, a folder opened at /work. Put data in the code itself or pass it as `variables`."
     )]
     pub async fn execute_math_python(
         &self,
@@ -247,19 +247,8 @@ impl KittyWasmServer {
     }
 
     #[tool(
-        name = "wasm_python_run",
-        description = "Alias of execute_math_python with a clearer name: YOU HAVE A SANDBOXED PYTHON 3 RUNTIME — DO YOUR COMPUTING HERE, NOT IN PROSE. The only general-purpose compute tool: real arithmetic, counting, aggregation, statistics, parsing, and regex over raw data. Do NOT total, average, count, rank, transform, or do multi-step math in plain text — you WILL make arithmetic errors; delegate here and trust the exact, deterministic output.\n\nIt CANNOT open your files, scraped pages, or the internet alone (no network; only a `workspace` you mount read-write at /work). Get data in by inlining it in the script or injecting objects as globals via the `variables` argument — the clean way to hand it large payloads. Full standard library available (math, statistics, decimal, fractions, collections, itertools, json, re, datetime).\n\nReturn the answer by assigning it to a variable named `result` (or `_last_result`) — it comes back as structured JSON. `print()` is for logs only; stdout is captured separately and is NOT the result.\n\nREACH FOR THIS TOOL AGGRESSIVELY: any arithmetic, counting, data summarization, or text extraction → choose this over computing mentally. Optional: `timeout_s` (default 60, max 300), `workspace`."
-    )]
-    pub async fn wasm_python_run(
-        &self,
-        Parameters(req): Parameters<ExecutePythonRequest>,
-    ) -> String {
-        execute_python(req).await
-    }
-
-    #[tool(
         name = "wasm_run_module",
-        description = "Runs an arbitrary WebAssembly module (a WASI command exporting _start) in the sandbox, capturing stdout/stderr and the exit code. No network access; the only reachable directory is the optional workspace, mounted at /work. Use this to run a purpose-built .wasm tool; use execute_math_python for ordinary scripting."
+        description = "Runs a WebAssembly program (a .wasm or .wat WASI command) in the sandbox and returns its output and exit code. Use it only to run a .wasm file you were given or built; for ordinary scripting use execute_math_python. No network; the only folder it can reach is `workspace`, opened at /work."
     )]
     pub async fn wasm_run_module(&self, Parameters(req): Parameters<RunModuleRequest>) -> String {
         // Blocking sandbox work off the reactor — see `execute_python` above
@@ -332,7 +321,7 @@ impl KittyWasmServer {
 
     #[tool(
         name = "wasm_guest_status",
-        description = "Reports whether the sandboxed Python interpreter is installed, where it resolves from, and how to install it. Pass install=true to download it (~26 MB, pinned and checksum-verified)."
+        description = "Says whether the sandbox's Python interpreter is installed, and installs it with install=true (a ~26 MB download, checksum-verified). Use it only when execute_math_python reports the interpreter missing."
     )]
     pub async fn wasm_guest_status(
         &self,
@@ -383,7 +372,6 @@ mod tests {
             vec![
                 "execute_math_python".to_string(),
                 "wasm_guest_status".to_string(),
-                "wasm_python_run".to_string(),
                 "wasm_run_module".to_string(),
             ]
         );

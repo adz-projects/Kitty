@@ -876,7 +876,7 @@ All under `Settings → Local models`, shared component on both OS.
   toolchain (D22) is installed. Phase 1 starts from a working runway.
 - **Why `wasmtime` is on this list** (previously unstated): it backs
   `kitty-wasm`, the fourth in-process MCP builtin (§2.3), which hosts the
-  sandboxed code-execution tools (`wasm_python_run` et al.) via a pinned CPython
+  sandboxed code-execution tools (`execute_math_python` et al.) via a pinned CPython
   3.12 WASI guest. It is **not** a Python-hosting layer for the retired
   `kitty-docs-web` — those tools are native Rust now (§2.4).
 - **Also cross-compile `kitty-tools` and `kitty-web`** — they are `bigtiny_rust`
