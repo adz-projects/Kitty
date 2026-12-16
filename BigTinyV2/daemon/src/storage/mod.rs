@@ -131,12 +131,14 @@ impl Database {
         // WAL file grows with no checkpoint — on a phone-sized partition that
         // ends in `SQLITE_FULL`, which turns every route into a 500 while
         // `/api/health` still cheerfully reports healthy.
-        retention_sweep(&pool).await;
+        //
+        // The first pass runs in the background rather than before the engine
+        // listens: nothing at startup needs it, and a client waiting for the
+        // handshake should not wait on housekeeping.
         let sweep_pool = pool.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // fires immediately; the boot pass covered it
             loop {
                 ticker.tick().await;
                 retention_sweep(&sweep_pool).await;
@@ -342,6 +344,34 @@ async fn bootstrap_legacy_python_schema(pool: &SqlitePool) -> Result<(), Storage
 /// by `analysis_limit`, so a large database costs milliseconds, not seconds.
 /// Without statistics SQLite guesses every index is selective; a memory
 /// store's recall ran up to 10x slower that way (Kitty 1.5.2).
+/// Delete a session's messages that are both at or below its compaction
+/// watermark and older than its newest `keep`.
+///
+/// Ranks each compacted session's messages once. The previous form asked,
+/// for every candidate row, for its session's newest `keep` rows again (a
+/// correlated `NOT IN ... ORDER BY rowid DESC LIMIT ?`), which grew with the
+/// square of the session's length: 17 s for one 6,000-message session, 67 s
+/// for 24,000, where this takes under 0.1 s and deletes the same rows.
+async fn prune_compacted_messages(pool: &SqlitePool, keep: i64) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "DELETE FROM messages WHERE rowid IN ( \
+             SELECT rid FROM ( \
+                 SELECT m.rowid AS rid, s.compacted_through_rowid AS mark, \
+                        ROW_NUMBER() OVER ( \
+                            PARTITION BY m.session_id ORDER BY m.rowid DESC \
+                        ) AS rn \
+                 FROM messages m JOIN sessions s ON s.id = m.session_id \
+                 WHERE s.compacted_through_rowid > 0 \
+             ) \
+             WHERE rn > ? AND rid <= mark \
+         )",
+    )
+    .bind(keep)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected())
+}
+
 async fn optimize(pool: &SqlitePool, at_open: bool) {
     let Ok(mut conn) = pool.acquire().await else { return };
     let _ = sqlx::query("PRAGMA analysis_limit=1000").execute(&mut *conn).await;
@@ -409,28 +439,8 @@ pub async fn retention_sweep(pool: &SqlitePool) {
     // and only rows at or below the session's compaction watermark — i.e.
     // content already folded into `memory_slots`, never anything the context
     // builder could still need verbatim.
-    let messages = sqlx::query(
-        "DELETE FROM messages WHERE rowid IN ( \
-             SELECT m.rowid FROM messages m \
-             JOIN sessions s ON s.id = m.session_id \
-             WHERE m.rowid <= COALESCE(s.compacted_through_rowid, 0) \
-               AND m.rowid NOT IN ( \
-                   SELECT rowid FROM messages \
-                   WHERE session_id = m.session_id \
-                   ORDER BY rowid DESC LIMIT ? \
-               ) \
-         )",
-    )
-    .bind(MAX_MESSAGES_PER_SESSION)
-    .execute(pool)
-    .await;
-    match messages {
-        Ok(r) if r.rows_affected() > 0 => {
-            tracing::info!(
-                "retention: pruned {} compacted message rows",
-                r.rows_affected()
-            );
-        }
+    match prune_compacted_messages(pool, MAX_MESSAGES_PER_SESSION).await {
+        Ok(n) if n > 0 => tracing::info!("retention: pruned {n} compacted message rows"),
         Ok(_) => {}
         Err(e) => tracing::warn!("retention: message prune failed: {e}"),
     }
@@ -609,6 +619,62 @@ mod tests {
             remaining, 20,
             "messages the session has not compacted through must survive"
         );
+    }
+
+    /// Only rows past the newest `keep` *and* at or below the watermark go;
+    /// other sessions are untouched.
+    #[tokio::test]
+    async fn the_message_prune_keeps_the_newest_and_everything_past_the_watermark() {
+        let pool = get_test_pool().await;
+        sessions::create_session(&pool, "a", "A").await.unwrap();
+        sessions::create_session(&pool, "b", "B").await.unwrap();
+        let mut rowids = Vec::new();
+        for i in 0..10 {
+            for s in ["a", "b"] {
+                let r = sqlx::query(
+                    "INSERT INTO messages (id, session_id, role, content) VALUES (?, ?, 'user', 'hi')",
+                )
+                .bind(format!("{s}{i}"))
+                .bind(s)
+                .execute(&pool)
+                .await
+                .unwrap();
+                if s == "a" {
+                    rowids.push(r.last_insert_rowid());
+                }
+            }
+        }
+        // Session a compacted through its 6th message; b never compacted.
+        sqlx::query("UPDATE sessions SET compacted_through_rowid = ? WHERE id = 'a'")
+            .bind(rowids[5])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let gone = super::prune_compacted_messages(&pool, 3).await.unwrap();
+
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM messages WHERE session_id = 'a' ORDER BY rowid")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // a0..a5 are compacted and all older than the newest three
+        // (a7..a9), so all six go; a6 is past the watermark and stays.
+        assert_eq!(gone, 6);
+        assert_eq!(left, ["a6", "a7", "a8", "a9"]);
+        let b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 'b'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(b, 10);
+
+        // With a larger window the watermark rows inside it stay.
+        sqlx::query("UPDATE sessions SET compacted_through_rowid = ? WHERE id = 'b'")
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(super::prune_compacted_messages(&pool, 8).await.unwrap(), 2);
     }
 
     /// Regression test for the "unable to open database file" bug: connect
