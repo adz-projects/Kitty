@@ -351,6 +351,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
         kitty_wasm_enabled,
         brave_search_enabled,
         firecrawl_search_enabled,
+        web_contact,
         visualizations_enabled,
         kitty_tools_enabled,
         kitty_web_enabled,
@@ -371,6 +372,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             cfg.kitty_wasm_enabled,
             cfg.brave_mcp_search_enabled,
             cfg.firecrawl_search_enabled,
+            cfg.web_contact.trim().to_string(),
             cfg.visualizations_enabled,
             cfg.kitty_tools_enabled,
             cfg.kitty_web_enabled,
@@ -682,6 +684,10 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
     // The decision model's web checks run inside kitty-web, so it gets its
     // own copy of the settings (not a secret, so straight from config).
     let mut kitty_web_pairs = decider_web_env;
+    // The user's contact for Wikipedia's user agent (not a secret either).
+    if !web_contact.is_empty() {
+        kitty_web_pairs.push(("KITTY_WEB_CONTACT".to_string(), web_contact));
+    }
 
     // The API key is never read from config (see `brave_mcp_search_enabled`'s
     // doc comment) — only from the keyring, under a fixed id shared with

@@ -286,6 +286,13 @@ pub struct Config {
     /// (`commands::set_firecrawl_search_enabled`).
     #[serde(default)]
     pub firecrawl_search_enabled: bool,
+    /// The user's contact details (an email address or a web address) that
+    /// kitty-web puts in the user agent it sends Wikipedia, which allows a
+    /// client with contact details 200 requests a minute instead of 10.
+    /// Empty sends none. Not a secret: it is sent with every Wikipedia search
+    /// (`commands::set_web_contact`).
+    #[serde(default)]
+    pub web_contact: String,
     /// Whether `generate_accessible_table`/`generate_accessible_svg` are
     /// advertised by the combined `kitty-tools` server — no longer its own
     /// process (`visualizations` is retired). On by default — like
@@ -516,6 +523,7 @@ impl Default for Config {
             kitty_wasm_default_migrated: true,
             brave_mcp_search_enabled: false,
             firecrawl_search_enabled: false,
+            web_contact: String::new(),
             visualizations_enabled: default_true(),
             kitty_tools_enabled: default_true(),
             // A brand-new config needs no carry-forward, so it starts

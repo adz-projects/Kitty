@@ -26,12 +26,50 @@ pub const FETCH: usize = 3;
 /// Without contact details (a website or an email address) Wikimedia counts
 /// a client as unidentified and allows it 10 requests a minute per address;
 /// with them, 200. A fan-out of delegates can pass 10 in a minute, which is
-/// what the pause on a 429 below is for.
-const USER_AGENT: &str = concat!(
-    "kitty-web/",
-    env!("CARGO_PKG_VERSION"),
-    " (Kitty desktop assistant; web search tool)"
-);
+/// what the pause on a 429 below is for. The contact is the user's own,
+/// given in Kitty's Settings ([`crate::config::CONTACT_ENV`]); none is sent
+/// unless they give one.
+const CLIENT: &str = concat!("kitty-web/", env!("CARGO_PKG_VERSION"));
+const DESCRIPTION: &str = "Kitty desktop assistant; web search tool";
+
+/// The longest contact sent. An email address or a home page fits easily.
+const MAX_CONTACT_CHARS: usize = 200;
+
+/// `raw` as a contact for the user agent, or `None` when it is not an email
+/// address or an http(s) address. The user agent's comment is parenthesised
+/// and split on `;`, so neither may appear in it, nor anything but printable
+/// ASCII.
+pub fn contact_token(raw: &str) -> Option<&str> {
+    let c = raw.trim();
+    if c.is_empty()
+        || c.len() > MAX_CONTACT_CHARS
+        || !c
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b';' | b'"' | b'\\'))
+    {
+        return None;
+    }
+    let lower = c.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let url = url::Url::parse(c).ok()?;
+        return url.host_str().filter(|h| h.contains('.')).map(|_| c);
+    }
+    let (local, domain) = c.split_once('@')?;
+    let valid_domain = domain.contains('.')
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.');
+    (!local.is_empty() && valid_domain).then_some(c)
+}
+
+/// The user agent sent to Wikipedia, with the user's contact when they gave
+/// a usable one.
+pub fn user_agent(contact: &str) -> String {
+    match contact_token(contact) {
+        Some(c) => format!("{CLIENT} ({DESCRIPTION}; {c})"),
+        None => format!("{CLIENT} ({DESCRIPTION})"),
+    }
+}
 
 /// The breaker name Wikipedia is paused under after a 429.
 const BREAKER: &str = "wikipedia";
@@ -129,7 +167,7 @@ pub async fn search(
             ("formatversion", "2"),
             ("utf8", "1"),
         ])
-        .header("User-Agent", USER_AGENT)
+        .header("User-Agent", user_agent(&crate::config::current().contact))
         .header("Accept", "application/json")
         .send()
         .await
@@ -197,6 +235,32 @@ mod tests {
             "https://en.wikipedia.org/wiki/Artificial_Intelligence_Act_(EU)"
         );
         assert_eq!(items[1].engine, "wikipedia");
+    }
+
+    #[test]
+    fn a_contact_joins_the_user_agent_only_when_usable() {
+        let plain = user_agent("");
+        assert!(plain.ends_with("(Kitty desktop assistant; web search tool)"));
+        assert!(user_agent(" me@example.org ")
+            .ends_with("(Kitty desktop assistant; web search tool; me@example.org)"));
+        assert!(user_agent("https://example.org/me/").ends_with("; https://example.org/me/)"));
+        for bad in [
+            "me",
+            "me@localhost",
+            "@example.org",
+            "me@example.org; x",
+            "me (at) example.org",
+            "ftp://example.org",
+            "https://localhost/",
+            "me@exa\nmple.org",
+            "m\u{e9}@example.org",
+        ] {
+            assert_eq!(user_agent(bad), plain, "{bad:?}");
+        }
+        assert_eq!(
+            user_agent(&format!("{}@example.org", "a".repeat(200))),
+            plain
+        );
     }
 
     #[test]

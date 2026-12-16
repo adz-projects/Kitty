@@ -755,6 +755,11 @@ export const ipc = {
     invoke<void>('set_firecrawl_search_api_key', { apiKey }),
   setFirecrawlSearchEnabled: (enabled: boolean) =>
     invoke<void>('set_firecrawl_search_enabled', { enabled }),
+  // The user's contact (an email or a web address) that kitty-web sends
+  // Wikipedia, which then allows 200 searches a minute instead of 10. Not a
+  // secret. Setting it returns what was saved; empty clears it.
+  getWebContact: () => invoke<string>('get_web_contact'),
+  setWebContact: (contact: string) => invoke<string>('set_web_contact', { contact }),
   // Decision model (Settings → Helper Models). Saved through its own command
   // rather than patchConfig, because saving also re-syncs the engine's
   // per-app copy and kitty-web's row.

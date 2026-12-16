@@ -184,7 +184,10 @@ binaries still match their source (CI runs it). Full detail in
   **Wikipedia** article (`wikipedia.rs`). Firecrawl needs no key: key-free it
   returns at most 5 results a call and is capped per address per day (a 429
   pauses it until the reset), and a free Firecrawl key in Settings lifts
-  both. DuckDuckGo and Bing are scraped only as a last resort, when neither
+  both. Wikipedia allows 10 searches a minute, or 200 when the user agent
+  carries contact details; the user may give an email or web address in
+  Settings (`web_contact`, sent as `KITTY_WEB_CONTACT`), and none is sent
+  otherwise. DuckDuckGo and Bing are scraped only as a last resort, when neither
   Brave nor Firecrawl produced anything: from a throttled address DuckDuckGo
   challenges every request (an HTTP 202 that reads as an empty page unless
   detected) and Bing answers with pages that match one word of the query.

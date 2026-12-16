@@ -331,6 +331,76 @@ pub async fn set_firecrawl_search_enabled(
     apply(&app, "kitty-web", "Firecrawl search").await
 }
 
+/// The contact kitty-web sends Wikipedia (`config::Config::web_contact`);
+/// empty for none.
+#[tauri::command]
+pub fn get_web_contact(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    Ok(state.config.lock().unwrap().web_contact.clone())
+}
+
+/// Saves the contact kitty-web sends Wikipedia and pushes it to the server.
+/// Empty clears it. Returns what was saved.
+#[tauri::command]
+pub async fn set_web_contact(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    contact: String,
+) -> Result<String, String> {
+    let contact = normalize_web_contact(&contact)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.web_contact == contact {
+            return Ok(contact);
+        }
+        cfg.web_contact = contact.clone();
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    apply(&app, "kitty-web", "The contact").await?;
+    Ok(contact)
+}
+
+/// Checks a contact the way kitty-web does before using it
+/// (`plugins/kitty-web/src/wikipedia.rs`, `contact_token`), so that a value
+/// it would ignore is refused here, with a reason, instead of saved.
+fn normalize_web_contact(raw: &str) -> Result<String, String> {
+    let c = raw.trim();
+    if c.is_empty() {
+        return Ok(String::new());
+    }
+    if c.len() > 200 {
+        return Err("That is too long: 200 characters at most.".to_string());
+    }
+    if !c
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b';' | b'"' | b'\\'))
+    {
+        return Err(
+            "Use plain characters only: no spaces, accented letters, brackets, quotes or semicolons."
+                .to_string(),
+        );
+    }
+    let lower = c.to_ascii_lowercase();
+    let ok = if lower.starts_with("http://") || lower.starts_with("https://") {
+        reqwest::Url::parse(c)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.contains('.')))
+            .unwrap_or(false)
+    } else if let Some((local, domain)) = c.split_once('@') {
+        !local.is_empty()
+            && domain.contains('.')
+            && !domain.contains('@')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+    } else {
+        false
+    };
+    if ok {
+        Ok(c.to_string())
+    } else {
+        Err("Enter an email address or a web address starting with https://.".to_string())
+    }
+}
+
 /// Push a saved toggle to the engine and report whether `server` took it
 /// (#68): the toggle used to say "done" whatever happened.
 pub(crate) async fn apply(app: &tauri::AppHandle, server: &str, label: &str) -> Result<(), String> {
@@ -518,4 +588,32 @@ fn resolve_bacon_mcp_path(explicit: Option<&str>) -> Option<std::path::PathBuf> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_web_contact;
+
+    #[test]
+    fn a_contact_is_an_email_or_a_web_address() {
+        assert_eq!(normalize_web_contact("  ").unwrap(), "");
+        assert_eq!(
+            normalize_web_contact(" me@example.org ").unwrap(),
+            "me@example.org"
+        );
+        assert_eq!(
+            normalize_web_contact("https://example.org/me").unwrap(),
+            "https://example.org/me"
+        );
+        for bad in [
+            "me",
+            "me@localhost",
+            "me@example.org; x",
+            "my site",
+            "ftp://example.org",
+            "https://localhost",
+        ] {
+            assert!(normalize_web_contact(bad).is_err(), "{bad:?}");
+        }
+    }
 }

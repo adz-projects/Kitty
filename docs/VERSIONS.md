@@ -676,9 +676,13 @@ what was actually observed rather than what is documented anywhere.
 - **Rate limits are per minute and depend on the user agent** (Wikimedia
   APIs/Rate_limits, "new in 2026"): 10 a minute for a client identified only
   by its address, 200 with a compliant user agent, which must carry contact
-  details (a website or an email address). kitty-web's user agent has none
-  yet, and a 429 came back after about a dozen searches in a minute;
-  kitty-web pauses Wikipedia on a 429 for its `Retry-After` (5 s to 10 min).
+  details (a website or an email address). A 429 came back after about a
+  dozen searches in a minute from the bare user agent. The contact is the
+  user's to give: Settings → MCP servers → Contact for Wikipedia
+  (`Config::web_contact`, passed as `KITTY_WEB_CONTACT`) adds it as
+  `kitty-web/<ver> (Kitty desktop assistant; web search tool; <contact>)`,
+  and without it the comment carries no contact. kitty-web pauses Wikipedia
+  on a 429 for its `Retry-After` (5 s to 10 min).
 
 ### Engines evaluated and rejected
 

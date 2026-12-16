@@ -396,6 +396,8 @@ pub fn run() {
             commands::get_firecrawl_search_status,
             commands::set_firecrawl_search_api_key,
             commands::set_firecrawl_search_enabled,
+            commands::get_web_contact,
+            commands::set_web_contact,
             commands::get_decider_settings,
             commands::get_decider_key_set,
             commands::get_overnight,

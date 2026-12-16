@@ -359,6 +359,7 @@ export function McpServers() {
         />
         <BraveMcpSearchCard parentOn={webOn} />
         <FirecrawlSearchCard parentOn={webOn} />
+        <WikipediaContactCard parentOn={webOn} />
         {/* bacon-mcp is a desktop stdio executable. */}
         {!isAndroid() && <BaconMcpCard />}
       </div>
@@ -886,6 +887,85 @@ function FirecrawlSearchCard({ parentOn }: { parentOn: boolean }) {
       saveKey={ipc.setFirecrawlSearchApiKey}
       disable={() => ipc.setFirecrawlSearchEnabled(false)}
     />
+  );
+}
+
+/** The contact sent to Wikipedia with each search. Wikipedia allows a
+    program that gives no way to reach its user 10 searches a minute, and one
+    that does 200. Optional, and empty by default: it is the user's to give. */
+function WikipediaContactCard({ parentOn }: { parentOn: boolean }) {
+  const [saved, setSaved] = useState('');
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    void ipc
+      .getWebContact()
+      .then((c) => {
+        setSaved(c);
+        setDraft(c);
+      })
+      .catch((e) => setError(String(e)));
+  }, []);
+
+  const save = async (value: string) => {
+    setBusy(true);
+    setError('');
+    try {
+      const stored = await ipc.setWebContact(value);
+      setSaved(stored);
+      setDraft(stored);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changed = draft.trim() !== saved;
+
+  return (
+    <div className="ext-card">
+      <div className="ext-card-head">
+        <span className="ext-card-name">Contact for Wikipedia</span>
+      </div>
+      <span className="muted ext-card-desc">
+        Web search adds a Wikipedia article when one fits. Wikipedia allows a program 10 searches a
+        minute, or 200 when it says how to reach the person using it. Give an email address or a web
+        page of yours to have it sent to Wikipedia with each search; leave it empty to send none.
+      </span>
+      {!parentOn && <span className="muted ext-card-desc">Needs Search the Web to be on.</span>}
+      <div className="row" style={{ marginTop: 8 }}>
+        <input
+          type="text"
+          placeholder="you@example.org or https://…"
+          value={draft}
+          disabled={busy || !parentOn}
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && changed) {
+              e.preventDefault();
+              void save(draft);
+            }
+          }}
+        />
+        <button
+          className="primary"
+          disabled={busy || !parentOn || !changed}
+          onClick={() => void save(draft)}
+        >
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+        {saved && (
+          <button disabled={busy || !parentOn} onClick={() => void save('')}>
+            Remove
+          </button>
+        )}
+      </div>
+      {error && <div className="chat-error">{error}</div>}
+    </div>
   );
 }
 

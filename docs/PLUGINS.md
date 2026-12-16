@@ -177,7 +177,10 @@ Bing are asked only when neither Brave nor Firecrawl produced anything, and
 their results (and Wikipedia's) pass `src/relevance.rs`: a result must
 contain at least half of the query's content words, both of two. The user can
 add a Firecrawl key (`FIRECRAWL_API_KEY` on the row's env, keyring account
-`firecrawl-search`), which lifts the 5-result limit and the daily cap.
+`firecrawl-search`), which lifts the 5-result limit and the daily cap, and
+an email or web address of their own for Wikipedia's user agent
+(`KITTY_WEB_CONTACT`, from `Config::web_contact`), which raises Wikipedia's
+limit from 10 searches a minute to 200. Neither is needed.
 `output_format="text"` is honored by rendering the extracted Markdown to plain
 text (`scrape::markdown_to_text`).
 
