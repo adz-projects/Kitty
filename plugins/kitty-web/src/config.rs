@@ -27,9 +27,12 @@ use std::sync::Arc;
 
 use crate::paths::PLUGIN_HOME_ENV;
 
-/// The variable holding a Brave Search API key. Unset or empty means the
-/// key-free DuckDuckGo/Bing pair only.
+/// The variable holding a Brave Search API key. Unset or empty means no
+/// Brave: the key-free engines only (`search.rs`).
 pub const BRAVE_API_KEY_ENV: &str = "BRAVE_API_KEY";
+/// The variable holding a Firecrawl API key. Unset or empty means Firecrawl's
+/// key-free search, capped per address per day (`firecrawl.rs`).
+pub const FIRECRAWL_API_KEY_ENV: &str = "FIRECRAWL_API_KEY";
 
 /// The decision model's endpoint; unset or empty means none (`decider.rs`).
 pub const DECIDER_URL_ENV: &str = "KITTY_DECIDER_URL";
@@ -52,6 +55,8 @@ pub struct InProcessConfig {
     pub plugin_home: Option<PathBuf>,
     /// A Brave Search API key; empty when Brave is not configured.
     pub brave_api_key: String,
+    /// A Firecrawl API key; empty for Firecrawl's key-free search.
+    pub firecrawl_api_key: String,
     /// The decision model's endpoint; empty when there is none.
     pub decider_url: String,
     pub decider_dialect: String,
@@ -76,6 +81,7 @@ impl InProcessConfig {
         Self {
             plugin_home,
             brave_api_key: non_empty(BRAVE_API_KEY_ENV).unwrap_or_default(),
+            firecrawl_api_key: non_empty(FIRECRAWL_API_KEY_ENV).unwrap_or_default(),
             decider_url: non_empty(DECIDER_URL_ENV).unwrap_or_default(),
             decider_dialect: non_empty(DECIDER_DIALECT_ENV).unwrap_or_default(),
             decider_features: non_empty(DECIDER_FEATURES_ENV)
@@ -161,6 +167,7 @@ mod tests {
         let map: HashMap<String, String> = [
             (PLUGIN_HOME_ENV.to_string(), "home".to_string()),
             (BRAVE_API_KEY_ENV.to_string(), "k".to_string()),
+            (FIRECRAWL_API_KEY_ENV.to_string(), "fc-k".to_string()),
             (DECIDER_URL_ENV.to_string(), "http://box:8080".to_string()),
             (DECIDER_DIALECT_ENV.to_string(), "systemone".to_string()),
             (
@@ -178,6 +185,7 @@ mod tests {
             InProcessConfig {
                 plugin_home: Some(PathBuf::from("home")),
                 brave_api_key: "k".to_string(),
+                firecrawl_api_key: "fc-k".to_string(),
                 decider_url: "http://box:8080".to_string(),
                 decider_dialect: "systemone".to_string(),
                 decider_features: vec!["page_classify".to_string(), "search_rerank".to_string()],

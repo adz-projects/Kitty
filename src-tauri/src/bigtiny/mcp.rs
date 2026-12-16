@@ -350,6 +350,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
     let (
         kitty_wasm_enabled,
         brave_search_enabled,
+        firecrawl_search_enabled,
         visualizations_enabled,
         kitty_tools_enabled,
         kitty_web_enabled,
@@ -369,6 +370,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
         (
             cfg.kitty_wasm_enabled,
             cfg.brave_mcp_search_enabled,
+            cfg.firecrawl_search_enabled,
             cfg.visualizations_enabled,
             cfg.kitty_tools_enabled,
             cfg.kitty_web_enabled,
@@ -671,10 +673,11 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
     // `lean_web_search`/`lean_web_search_read_chunk` and `lean_web_scrape` —
     // the Rust replacement for the web half of the retired `kitty-docs-web`
     // (see `plugins/kitty-web/` and `docs/PLUGINS.md`). Brave preferred (with
-    // automatic DuckDuckGo fallback) for small requests, both engines queried
-    // together for broader ones, and an offloaded/indexed mode for large
-    // ones. `BRAVE_API_KEY` attaches to *this* server's env map so
-    // `lean_web_search` can prefer Brave when configured.
+    // automatic fallback to Firecrawl's search) for small requests, both
+    // queried together for broader ones, and an offloaded/indexed mode for
+    // large ones. `BRAVE_API_KEY` and `FIRECRAWL_API_KEY` attach to *this*
+    // server's env map: Brave is used only with a key, Firecrawl key-free
+    // without one.
     let (kitty_web_transport, kitty_web_cmd) = bundled_transport("kitty-web", "kitty-web.exe");
     // The decision model's web checks run inside kitty-web, so it gets its
     // own copy of the settings (not a secret, so straight from config).
@@ -694,11 +697,23 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
     // rather than upserting a spec with the key silently dropped, which would
     // PATCH `env` and disable Brave preference for everyone on nothing more
     // than momentary keyring contention.
-    match crate::config::providers::get_secret_checked("brave-mcp-search").await {
-        Ok(brave_api_key) => {
+    //
+    // The Firecrawl key follows the same rule, for the same reason: dropping
+    // it on a transient error would quietly put every search back on the
+    // key-free allowance.
+    let keys = (
+        crate::config::providers::get_secret_checked("brave-mcp-search").await,
+        crate::config::providers::get_secret_checked(FIRECRAWL_KEY_ACCOUNT).await,
+    );
+    match keys {
+        (Ok(brave_api_key), Ok(firecrawl_api_key)) => {
             let brave_api_key = brave_api_key.unwrap_or_default();
             if brave_search_enabled && !brave_api_key.is_empty() {
                 kitty_web_pairs.push(("BRAVE_API_KEY".to_string(), brave_api_key));
+            }
+            let firecrawl_api_key = firecrawl_api_key.unwrap_or_default();
+            if firecrawl_search_enabled && !firecrawl_api_key.is_empty() {
+                kitty_web_pairs.push(("FIRECRAWL_API_KEY".to_string(), firecrawl_api_key));
             }
             let kitty_web_env: HashMap<String, String> = kitty_web_pairs.into_iter().collect();
             upsert_builtin(
@@ -720,9 +735,9 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             )
             .await;
         }
-        Err(e) => {
+        (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(
-                "brave-mcp-search keyring read failed ({e}); skipping kitty-web sync this pass to avoid disabling Brave preference on a transient error"
+                "search key keyring read failed ({e}); skipping kitty-web sync this pass to avoid dropping a search key on a transient error"
             );
             report.fail("kitty-web", format!("keyring read failed: {e}"));
         }
@@ -884,6 +899,31 @@ fn decide_sync_action(existing: &[McpServer], name: &str, desired: &McpServerSpe
         }
     } else {
         SyncAction::Noop
+    }
+}
+
+/// The keyring account holding the user's Firecrawl key.
+pub const FIRECRAWL_KEY_ACCOUNT: &str = "firecrawl-search";
+
+/// Confirms a freshly entered Firecrawl key before it is stored, through
+/// Firecrawl's credit-usage call, which costs no credits. Fails open on
+/// anything but a confirmed 401/403, like `validate_brave_api_key`.
+pub async fn validate_firecrawl_api_key(api_key: &str) -> Result<(), String> {
+    let resp = crate::util::http_client()
+        .get("https://api.firecrawl.dev/v2/team/credit-usage")
+        .bearer_auth(api_key)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await;
+    match resp {
+        Ok(r)
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED
+                || r.status() == reqwest::StatusCode::FORBIDDEN =>
+        {
+            Err("Firecrawl rejected this API key — check that it was copied correctly and is still active.".to_string())
+        }
+        _ => Ok(()),
     }
 }
 

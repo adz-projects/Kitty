@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+﻿import { useEffect, useState, type ReactNode } from 'react';
 import { isAndroid } from '@/lib/platform';
 import { ipc } from '@/lib/ipc';
 import type { McpServer } from '@/lib/types';
@@ -200,7 +200,7 @@ export function McpServers() {
     return () => window.clearInterval(t);
   }, []);
 
-  // Visualizations live inside the file tools and Brave inside web search, so
+  // Visualizations live inside the file tools and Brave and Firecrawl inside web search, so
   // each can only be on while its parent is (#68).
   const [toolsOn, setToolsOn] = useState(true);
   const [webOn, setWebOn] = useState(true);
@@ -358,6 +358,7 @@ export function McpServers() {
           }}
         />
         <BraveMcpSearchCard parentOn={webOn} />
+        <FirecrawlSearchCard parentOn={webOn} />
         {/* bacon-mcp is a desktop stdio executable. */}
         {!isAndroid() && <BaconMcpCard />}
       </div>
@@ -643,9 +644,9 @@ function KittyToolsCard({
 /** Dedicated card for the bundled `kitty-web` server (see
     `plugins/kitty-web/`) — web scraping and the merged
     `lean_web_search`/`lean_web_search_read_chunk` web search tools (Brave
-    preference controlled separately by `BraveMcpSearchCard` below; without a
-    key this falls back to DuckDuckGo and Bing queried together, so search
-    always works here with no credentials). The Rust replacement for the
+    and a Firecrawl key controlled separately by the cards below; without
+    either, search uses Firecrawl's key-free allowance with Wikipedia, so it
+    works here with no credentials). The Rust replacement for the
     retired `kitty-docs-web` server's web half; on by default, no
     credentials — same shape as `KittyWasmCard`. */
 function KittyWebCard({
@@ -698,7 +699,8 @@ function KittyWebCard({
         />
       </div>
       <span className="muted ext-card-desc">
-        Lets the agent search the web and read pages, via DuckDuckGo and Bing (no key needed).
+        Lets the agent search the web and read pages. Works without a key, through Firecrawl’s free
+        search and Wikipedia.
       </span>
       <BuiltinHealth health={health} onRetry={onRetry} />
       {error && <div className="chat-error">{error}</div>}
@@ -706,20 +708,32 @@ function KittyWebCard({
   );
 }
 
-/** Dedicated card for Brave search preference — this toggle does not spawn
-    its own process and does not gate whether `lean_web_search` exists at
-    all (it always does, via `kitty-web` — see `KittyWebCard` above — since
-    the DuckDuckGo/Bing pair needs no key). It only controls whether
-    `BRAVE_API_KEY` is present on that server's env, which makes
-    `lean_web_search` prefer Brave (falling back to the key-free pair on
-    failure) for small requests, and query every engine together for broader
-    ones. Off by default, requires a Brave Search API key. Unlike every other builtin card, "enabled" and
+/** A search service switched on by the user's own API key, inside the
+    `kitty-web` server (see `KittyWebCard` above): the toggle spawns nothing
+    and never decides whether `lean_web_search` exists, only whether the key
+    is on that server's env. Unlike every other builtin card, "enabled" and
     "configured" are tracked separately: disabling always wipes the stored
-    key server-side (`ipc.setBraveMcpSearchEnabled(false)`), so the checkbox
-    alone can never turn it back on — re-enabling always re-opens the API key
-    form. This is deliberate (see `brave_mcp_search_enabled`'s doc comment in
-    Rust `config/mod.rs`), not a rough edge to smooth over. */
-function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
+    key server-side, so the checkbox alone can never turn it back on —
+    re-enabling always re-opens the API key form. This is deliberate (see
+    `brave_mcp_search_enabled`'s doc comment in Rust `config/mod.rs`), not a
+    rough edge to smooth over. */
+function SearchKeyCard({
+  parentOn,
+  name,
+  description,
+  placeholder,
+  getStatus,
+  saveKey: saveKeyCall,
+  disable: disableCall,
+}: {
+  parentOn: boolean;
+  name: string;
+  description: ReactNode;
+  placeholder: string;
+  getStatus: () => Promise<{ enabled: boolean; configured: boolean }>;
+  saveKey: (apiKey: string) => Promise<void>;
+  disable: () => Promise<void>;
+}) {
   const [enabled, setEnabled] = useState(false);
   const [configured, setConfigured] = useState(false);
   const [apiKey, setApiKey] = useState('');
@@ -727,21 +741,21 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
   const [error, setError] = useState('');
 
   const load = () =>
-    ipc
-      .getBraveMcpSearchStatus()
+    getStatus()
       .then((s) => {
         setEnabled(s.enabled);
         setConfigured(s.configured);
       })
       .catch((e) => setError(String(e)));
 
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => void load(), []);
 
   const disable = async () => {
     setBusy(true);
     setError('');
     try {
-      await ipc.setBraveMcpSearchEnabled(false);
+      await disableCall();
       setApiKey('');
       await load();
     } catch (e) {
@@ -756,7 +770,7 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
     setBusy(true);
     setError('');
     try {
-      await ipc.setBraveMcpSearchApiKey(apiKey);
+      await saveKeyCall(apiKey);
       setApiKey('');
       await load();
     } catch (e) {
@@ -780,7 +794,7 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
   return (
     <div className="ext-card">
       <div className="ext-card-head">
-        <span className="ext-card-name">Search with Brave</span>
+        <span className="ext-card-name">{name}</span>
         <input
           type="checkbox"
           checked={isOn}
@@ -792,9 +806,7 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
           }}
         />
       </div>
-      <span className="muted ext-card-desc">
-        Prefers Brave over DuckDuckGo and Bing for web search, using your own Brave Search API key.
-      </span>
+      <span className="muted ext-card-desc">{description}</span>
       {!parentOn && <span className="muted ext-card-desc">Needs Search the Web to be on.</span>}
       {parentOn && !isOn && configured && (
         <span className="muted ext-card-desc">
@@ -806,7 +818,7 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
         <div className="row" style={{ marginTop: 8 }}>
           <input
             type="password"
-            placeholder="Brave Search API key"
+            placeholder={placeholder}
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             onKeyDown={(e) => {
@@ -827,6 +839,53 @@ function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
       )}
       {error && <div className="chat-error">{error}</div>}
     </div>
+  );
+}
+
+/** Brave, with the user's key: preferred over Firecrawl for small searches,
+    and queried with it for broader ones. Off by default. */
+function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
+  return (
+    <SearchKeyCard
+      parentOn={parentOn}
+      name="Search with Brave"
+      description="Prefers Brave over Firecrawl for web search, using your own Brave Search API key."
+      placeholder="Brave Search API key"
+      getStatus={ipc.getBraveMcpSearchStatus}
+      saveKey={ipc.setBraveMcpSearchApiKey}
+      disable={() => ipc.setBraveMcpSearchEnabled(false)}
+    />
+  );
+}
+
+/** Firecrawl with the user's key instead of its key-free allowance (5
+    results a call, capped per address per day). Off by default. */
+function FirecrawlSearchCard({ parentOn }: { parentOn: boolean }) {
+  return (
+    <SearchKeyCard
+      parentOn={parentOn}
+      name="Firecrawl key"
+      description={
+        <>
+          Without a key, web search uses Firecrawl’s free allowance: 5 results a search and a daily
+          limit per internet connection. A free Firecrawl key (1,000 credits a month, no card) lifts
+          both.{' '}
+          <button
+            className="link"
+            onClick={(e) => {
+              e.preventDefault();
+              void ipc.openUrl('https://www.firecrawl.dev/app/api-keys');
+            }}
+          >
+            Get a key
+          </button>
+        </>
+      }
+      placeholder="Firecrawl API key (fc-…)"
+      getStatus={ipc.getFirecrawlSearchStatus}
+      saveKey={ipc.setFirecrawlSearchApiKey}
+      disable={() => ipc.setFirecrawlSearchEnabled(false)}
+    />
   );
 }
 

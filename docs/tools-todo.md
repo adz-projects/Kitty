@@ -66,10 +66,9 @@ readable folders).
    - Quick and deep modes for reading long documents: see "Reading budgets" below.
 2. **Focused reading.** An optional `focus` (a question) on scrape and the readers returns the outline plus the
    passages that best match it, ranked by relevance rather than exact keywords.
-3. **Keyless search that notices when it fails.** Score each result by how much of the query it covers and drop
-   the off-topic ones; when too few remain, retry once with the distinctive terms quoted, else tell the model
-   plainly that the results were poor. Find out why DuckDuckGo blocks even a single query; consider a third
-   keyless engine or a user-supplied SearXNG server.
+3. **Keyless search that notices when it fails.** Done in kitty-web 1.6.0: Firecrawl's key-free search with
+   Wikipedia replaced DuckDuckGo and Bing, which are now a last resort whose off-topic results are dropped
+   (`relevance.rs`); a search with only junk says `NO_RELEVANT_RESULTS`.
 4. **Documents in one call.** When scrape downloads a PDF or Word file, return its outline and first (or
    focused) passages at once, with its `document_id`. kitty-web can link `kitty-doc`, as Bacon does. This
    removes the two-step chain behind the researcher's PDF gap.

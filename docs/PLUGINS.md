@@ -165,6 +165,19 @@ reported to the model as `NO_RESULTS` ("try a broader query"), which made the
 model reword and retry and drove the challenge rate higher still. A scraped
 engine's failure must be reported as `blocked`, and one scraped engine is not
 a dependable tier on its own.
+
+**Since kitty-web 1.6.0 the scraped engines are the last resort.** Measured
+on 2026-12-15 from a throttled address, DuckDuckGo challenged every request
+and Bing answered half of ten ordinary queries with pages matching one word
+of the query, with nothing on the page to say it was degraded. Key-free
+search is now **Firecrawl's `/v2/search`** (no key: at most 5 results a call,
+an unpublished daily cap per address; a 429 pauses it until the reset) with
+**Wikipedia's search API** beside it for reference questions. DuckDuckGo and
+Bing are asked only when neither Brave nor Firecrawl produced anything, and
+their results (and Wikipedia's) pass `src/relevance.rs`: a result must
+contain at least half of the query's content words, both of two. The user can
+add a Firecrawl key (`FIRECRAWL_API_KEY` on the row's env, keyring account
+`firecrawl-search`), which lifts the 5-result limit and the daily cap.
 `output_format="text"` is honored by rendering the extracted Markdown to plain
 text (`scrape::markdown_to_text`).
 

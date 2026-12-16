@@ -265,6 +265,72 @@ pub async fn set_brave_mcp_search_enabled(
     apply(&app, "kitty-web", "Brave search").await
 }
 
+/// Firecrawl key status for Settings, with the same meaning as
+/// `BraveMcpSearchStatus`. Without a key, search uses Firecrawl's key-free
+/// allowance.
+#[derive(serde::Serialize)]
+pub struct FirecrawlSearchStatus {
+    pub enabled: bool,
+    pub configured: bool,
+}
+
+#[tauri::command]
+pub async fn get_firecrawl_search_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<FirecrawlSearchStatus, String> {
+    let enabled = state.config.lock().unwrap().firecrawl_search_enabled;
+    let configured = config::providers::get_secret_async(mcp::FIRECRAWL_KEY_ACCOUNT)
+        .await
+        .is_some();
+    Ok(FirecrawlSearchStatus {
+        enabled,
+        configured,
+    })
+}
+
+/// Checks, stores and switches on a Firecrawl key in one step, like
+/// `set_brave_mcp_search_api_key`.
+#[tauri::command]
+pub async fn set_firecrawl_search_api_key(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    api_key: String,
+) -> Result<(), String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err("API key cannot be empty".to_string());
+    }
+    mcp::validate_firecrawl_api_key(trimmed).await?;
+    config::providers::set_secret_async(mcp::FIRECRAWL_KEY_ACCOUNT, trimmed).await?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.firecrawl_search_enabled = true;
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    apply(&app, "kitty-web", "Firecrawl search").await
+}
+
+/// Switches the Firecrawl key off and deletes it, like
+/// `set_brave_mcp_search_enabled`; search goes back to Firecrawl's key-free
+/// allowance.
+#[tauri::command]
+pub async fn set_firecrawl_search_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        return Err("A Firecrawl key is switched on by entering it".to_string());
+    }
+    config::providers::delete_secret(mcp::FIRECRAWL_KEY_ACCOUNT);
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.firecrawl_search_enabled = false;
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    apply(&app, "kitty-web", "Firecrawl search").await
+}
+
 /// Push a saved toggle to the engine and report whether `server` took it
 /// (#68): the toggle used to say "done" whatever happened.
 pub(crate) async fn apply(app: &tauri::AppHandle, server: &str, label: &str) -> Result<(), String> {

@@ -25,16 +25,18 @@ use crate::{docfind, scrape, search};
 pub struct WebSearchRequest {
     /// The search query.
     pub query: String,
-    /// Number of results. <=5 uses Brave-with-DuckDuckGo-fallback; 6-10
-    /// queries both engines; >10 additionally returns a keyword index
-    /// instead of full detail.
+    /// Number of results. <=5 uses Brave if configured, else Firecrawl with
+    /// Wikipedia; 6-10 queries Brave and Firecrawl together; >10
+    /// additionally returns a keyword index instead of full detail. Without
+    /// a Firecrawl key, Firecrawl returns at most 5.
     pub count: Option<u32>,
-    /// Two-letter language code for results, e.g. "en". Applied on every
-    /// engine; unset searches in English.
+    /// Two-letter language code for results, e.g. "en". Picks Brave's
+    /// language and Wikipedia's edition; Firecrawl follows the query's own
+    /// language. Unset searches in English.
     pub search_lang: Option<String>,
-    /// Brave only: recency filter "pd" (day), "pw" (week), "pm" (month) or
-    /// "py" (year). Ignored by DuckDuckGo and Bing, so a search that did not
-    /// use Brave is not date-filtered.
+    /// Recency filter "pd" (day), "pw" (week), "pm" (month), "py" (year) or
+    /// "YYYY-MM-DDtoYYYY-MM-DD". Applied by Brave and Firecrawl; Wikipedia is
+    /// skipped for a filtered search.
     pub freshness: Option<String>,
     /// Two-letter country code to localize results to, e.g. "US" or "DE".
     /// Applied on every engine; unset searches without a region.
@@ -168,7 +170,7 @@ where
 impl KittyWebServer {
     #[tool(
         name = "lean_web_search",
-        description = "Searches the web. count<=5 (default): Brave if configured, otherwise DuckDuckGo and Bing together. count 6-10: queries Brave AND both of DuckDuckGo and Bing for broader coverage, still returned inline. count>10: same broadened fetch, but the full result set is offloaded to disk and a compact keyword index is returned instead of full detail. Every call returns a search_id; a large inline reply may be auto-downgraded to the keyword index (see \"downgraded_to_index\" in the response metadata). Follow up with lean_web_search_read_chunk for full detail on any id."
+        description = "Searches the web. count<=5 (default): Brave if configured, otherwise Firecrawl with a relevant Wikipedia article. count 6-10: queries Brave AND Firecrawl for broader coverage, still returned inline. count>10: same broadened fetch, but the full result set is offloaded to disk and a compact keyword index is returned instead of full detail. Every call returns a search_id; a large inline reply may be auto-downgraded to the keyword index (see \"downgraded_to_index\" in the response metadata). Follow up with lean_web_search_read_chunk for full detail on any id."
     )]
     pub async fn web_search(&self, Parameters(req): Parameters<WebSearchRequest>) -> String {
         guarded_async(search::web_search(

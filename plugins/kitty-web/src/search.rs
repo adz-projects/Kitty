@@ -6,15 +6,28 @@
 //! string, and the model's prompt-visible contract is the JSON envelope, so
 //! both are load-bearing (see `docs/PLUGINS.md`).
 //!
+//! Engines:
+//! - **Brave**, with the user's key.
+//! - **Firecrawl** (`firecrawl.rs`), key-free by default (at most 5 results a
+//!   call, capped per address per day) or with the user's key.
+//! - **Wikipedia** (`wikipedia.rs`), beside Firecrawl for reference
+//!   questions; not asked for a date-filtered search.
+//! - **DuckDuckGo and Bing**, scraped, as the last resort: only when neither
+//!   Brave nor Firecrawl produced anything. Unkeyed scraping is what search
+//!   used to rest on, and from a throttled address it fails quietly:
+//!   DuckDuckGo challenges every request and Bing answers with pages that
+//!   match one word of the query. Their results, and Wikipedia's, pass
+//!   through `relevance.rs`, and an engine that keeps refusing is paused
+//!   (`ratelimit::is_paused`).
+//!
 //! Tiering:
 //! - `count <= NORMAL_MAX_COUNT` (5): Brave if configured; otherwise (or on
-//!   Brave failure) the key-free pair, DuckDuckGo and Bing, queried together.
-//!   Inline, full detail.
-//! - `count <= EXPANDED_MAX_COUNT` (10): Brave AND both key-free engines
+//!   Brave failure) Firecrawl with Wikipedia. Inline, full detail.
+//! - `count <= EXPANDED_MAX_COUNT` (10): Brave AND Firecrawl (with Wikipedia)
 //!   queried concurrently regardless of whether Brave succeeds — "expansion"
 //!   means broader source coverage, not lexical query variants. Still inline.
-//! - `count > EXPANDED_MAX_COUNT`: same dual-engine fetch, but the full set is
-//!   offloaded to disk and a compact keyword index is returned instead.
+//! - `count > EXPANDED_MAX_COUNT`: same fetch, but the full set is offloaded
+//!   to disk and a compact keyword index is returned instead.
 //!
 //! Every mode offloads and returns a `search_id`, so full detail is always one
 //! `lean_web_search_read_chunk` call away.
@@ -436,7 +449,7 @@ fn normalize_sources(raw: Option<&Value>) -> HashMap<String, Value> {
     HashMap::new()
 }
 
-fn domain_of(url: &str) -> String {
+pub fn domain_of(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
@@ -789,6 +802,11 @@ fn stopwords() -> &'static HashSet<&'static str> {
     SET.get_or_init(|| STOPWORDS.split_whitespace().collect())
 }
 
+/// Whether `word` (lowercase) is one of the keyword index's stopwords.
+pub fn is_stopword(word: &str) -> bool {
+    stopwords().contains(word)
+}
+
 /// Deterministic, frequency-based keyword extraction.
 ///
 /// Ordering must be reproducible: Python's `Counter` preserves
@@ -1003,9 +1021,52 @@ fn write_offload_to(
 fn new_diagnostics() -> HashMap<String, String> {
     HashMap::from([
         ("brave".to_string(), "not_configured".to_string()),
+        ("firecrawl".to_string(), "not_queried".to_string()),
+        ("wikipedia".to_string(), "not_queried".to_string()),
         ("duckduckgo".to_string(), "not_queried".to_string()),
         ("bing".to_string(), "not_queried".to_string()),
     ])
+}
+
+/// The status of an engine that answered but whose every result failed the
+/// relevance check: it was reached, so the search was performed, but it said
+/// nothing worth showing. Told apart from `"ok"` so the response can say so.
+pub const OFF_TOPIC: &str = "off_topic";
+
+/// What one search came to, across engines.
+#[derive(Debug, Default)]
+pub struct SearchOutcome {
+    pub results: Vec<SearchItem>,
+    /// Each engine's status: `"ok"`, `OFF_TOPIC`, `"not_queried"`, or why it
+    /// failed.
+    pub engines: HashMap<String, String>,
+    /// How many results each engine had dropped as off-topic.
+    pub off_topic: std::collections::BTreeMap<String, usize>,
+}
+
+impl SearchOutcome {
+    fn new() -> Self {
+        Self {
+            engines: new_diagnostics(),
+            ..Self::default()
+        }
+    }
+
+    /// Records a gated engine's answer: keeps its on-topic results.
+    fn gate(&mut self, engine: &str, query: &str, items: Vec<SearchItem>) -> Vec<SearchItem> {
+        let answered = !items.is_empty();
+        let (kept, dropped) = crate::relevance::filter(query, items);
+        if dropped > 0 {
+            self.off_topic.insert(engine.to_string(), dropped);
+        }
+        let status = if answered && kept.is_empty() {
+            OFF_TOPIC
+        } else {
+            "ok"
+        };
+        self.engines.insert(engine.to_string(), status.to_string());
+        kept
+    }
 }
 
 /// Jittered exponential backoff for retry `attempt` (0-based).
@@ -1248,7 +1309,7 @@ pub struct Locale<'a> {
 impl Locale<'_> {
     /// A two-letter code, lowercased; anything else is ignored rather than
     /// passed through to an engine.
-    fn code(value: Option<&str>) -> Option<String> {
+    pub fn code(value: Option<&str>) -> Option<String> {
         value
             .map(str::trim)
             .filter(|v| v.len() == 2 && v.chars().all(|c| c.is_ascii_alphabetic()))
@@ -1324,7 +1385,7 @@ async fn ddg_attempt(
 }
 
 /// DuckDuckGo search, paced and retried on a challenge.
-async fn ddg_query(
+pub async fn ddg_query(
     query: &str,
     count: usize,
     locale: Locale<'_>,
@@ -1366,7 +1427,7 @@ async fn bing_attempt(
 /// Bing search, paced and retried on a challenge. Co-equal with DuckDuckGo:
 /// the two are queried together whenever Brave isn't answering, so one
 /// engine's challenge rate stops being the whole tool's failure rate.
-async fn bing_query(
+pub async fn bing_query(
     query: &str,
     count: usize,
     locale: Locale<'_>,
@@ -1375,78 +1436,200 @@ async fn bing_query(
     with_blocked_retry(|| bing_attempt(query, capped, locale)).await
 }
 
-/// Runs both key-free engines concurrently and merges them, recording each
-/// engine's outcome in `diagnostics`.
-async fn coequal_search(
+/// Runs both scraped engines concurrently and merges their on-topic results,
+/// recording each engine's outcome. An engine the breaker has paused is not
+/// asked.
+async fn scraped_search(
     query: &str,
     count: usize,
     locale: Locale<'_>,
-    diagnostics: &mut HashMap<String, String>,
+    outcome: &mut SearchOutcome,
 ) -> Vec<SearchItem> {
+    let ask = |engine: &'static str| !crate::ratelimit::is_paused(engine);
+    let (ask_ddg, ask_bing) = (ask("duckduckgo"), ask("bing"));
     let (ddg_outcome, bing_outcome) = tokio::join!(
-        ddg_query(query, count, locale),
-        bing_query(query, count, locale)
+        async {
+            if ask_ddg {
+                Some(ddg_query(query, count, locale).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if ask_bing {
+                Some(bing_query(query, count, locale).await)
+            } else {
+                None
+            }
+        }
     );
 
     let mut lists = Vec::new();
-    for (engine, outcome) in [("duckduckgo", ddg_outcome), ("bing", bing_outcome)] {
-        match outcome {
-            Ok(results) => {
-                diagnostics.insert(engine.into(), "ok".into());
-                lists.push(results);
+    for (engine, result) in [("duckduckgo", ddg_outcome), ("bing", bing_outcome)] {
+        match result {
+            None => {
+                outcome.engines.insert(engine.into(), "paused".into());
             }
-            Err(e) => {
-                diagnostics.insert(engine.into(), e.kind().into());
+            Some(Ok(results)) => {
+                crate::ratelimit::record_outcome(engine, false);
+                lists.push(outcome.gate(engine, query, results));
+            }
+            Some(Err(e)) => {
+                crate::ratelimit::record_outcome(engine, matches!(e, ScrapeFailure::Blocked(_)));
+                outcome.engines.insert(engine.into(), e.kind().into());
             }
         }
     }
     merge_dedup(Vec::new(), lists)
 }
 
-/// `count <= NORMAL_MAX_COUNT`: Brave-first-if-configured; the key-free
-/// co-equal pair (DuckDuckGo + Bing) only as a failure fallback.
-/// `InvalidQuery` is a caller error and propagates directly rather than
-/// triggering a fallback.
+/// Records Firecrawl's status (and its key's, when a key was set and
+/// failed) and returns its results.
+fn record_firecrawl(
+    result: crate::firecrawl::FirecrawlOutcome,
+    outcome: &mut SearchOutcome,
+) -> Vec<SearchItem> {
+    if let Some(key_failure) = result.key_failure {
+        outcome
+            .engines
+            .insert("firecrawl_key".into(), key_failure.kind().into());
+    }
+    match result.results {
+        Ok(items) => {
+            outcome.engines.insert("firecrawl".into(), "ok".into());
+            items
+        }
+        Err(e) => {
+            outcome.engines.insert("firecrawl".into(), e.kind().into());
+            Vec::new()
+        }
+    }
+}
+
+/// Wikipedia's on-topic results, or none when the search is date-filtered.
+async fn wikipedia_search(
+    query: &str,
+    locale: Locale<'_>,
+    freshness: Option<&str>,
+) -> Option<Result<Vec<SearchItem>, &'static str>> {
+    if freshness.is_some() {
+        return None;
+    }
+    Some(crate::wikipedia::search(query, crate::wikipedia::FETCH, locale).await)
+}
+
+fn record_wikipedia(
+    query: &str,
+    result: Option<Result<Vec<SearchItem>, &'static str>>,
+    outcome: &mut SearchOutcome,
+) -> Vec<SearchItem> {
+    match result {
+        None => Vec::new(),
+        Some(Ok(items)) => outcome.gate("wikipedia", query, items),
+        Some(Err(kind)) => {
+            outcome.engines.insert("wikipedia".into(), kind.into());
+            Vec::new()
+        }
+    }
+}
+
+/// How many Wikipedia articles a search of `count` shows.
+fn wikipedia_slots(count: usize) -> usize {
+    if count <= NORMAL_MAX_COUNT {
+        1
+    } else {
+        2
+    }
+}
+
+/// Puts up to `wikipedia_slots(count)` articles just inside the shown
+/// `count`, after the main engine's best results and before the rest, so a
+/// reference article is seen without pushing a better result out.
+pub fn place_wikipedia(
+    primary: Vec<SearchItem>,
+    wikipedia: Vec<SearchItem>,
+    count: usize,
+) -> Vec<SearchItem> {
+    let mut seen: HashSet<String> = primary.iter().map(|r| normalize_url_key(&r.url)).collect();
+    let articles: Vec<SearchItem> = wikipedia
+        .into_iter()
+        .filter(|a| seen.insert(normalize_url_key(&a.url)))
+        .take(wikipedia_slots(count))
+        .collect();
+    let head = count.saturating_sub(articles.len()).min(primary.len());
+    let mut primary = primary;
+    let tail = primary.split_off(head);
+    primary.extend(articles);
+    primary.extend(tail);
+    primary
+}
+
+/// The key-free search: Firecrawl with Wikipedia, and the scraped engines
+/// only when Firecrawl produced nothing.
+async fn free_search(
+    query: &str,
+    count: usize,
+    locale: Locale<'_>,
+    freshness: Option<&str>,
+    outcome: &mut SearchOutcome,
+) -> Vec<SearchItem> {
+    let (firecrawl, wikipedia) = tokio::join!(
+        crate::firecrawl::search(query, count, locale, freshness),
+        wikipedia_search(query, locale, freshness)
+    );
+    let mut primary = record_firecrawl(firecrawl, outcome);
+    let articles = record_wikipedia(query, wikipedia, outcome);
+    if primary.is_empty() {
+        primary = scraped_search(query, count, locale, outcome).await;
+    }
+    place_wikipedia(primary, articles, count)
+}
+
+/// `count <= NORMAL_MAX_COUNT`: Brave if configured; the key-free search
+/// only when Brave is absent or fails. `InvalidQuery` is a caller error and
+/// propagates directly rather than triggering a fallback.
 pub(crate) async fn normal_search(
     query: &str,
     count: usize,
     locale: Locale<'_>,
     freshness: Option<&str>,
-) -> Result<(Vec<SearchItem>, HashMap<String, String>), BraveFailure> {
-    let mut diagnostics = new_diagnostics();
+) -> Result<SearchOutcome, BraveFailure> {
+    let mut outcome = SearchOutcome::new();
 
     if !brave_api_key().is_empty() {
         let (search_lang, country) = locale.brave();
         match brave_query(query, count, &search_lang, freshness, &country).await {
             Ok(results) => {
-                diagnostics.insert("brave".into(), "ok".into());
-                return Ok((results, diagnostics));
+                outcome.engines.insert("brave".into(), "ok".into());
+                outcome.results = results;
+                return Ok(outcome);
             }
             Err(e) => {
                 if matches!(e, BraveFailure::InvalidQuery(_)) {
                     return Err(e);
                 }
-                diagnostics.insert("brave".into(), e.kind().to_string());
+                outcome.engines.insert("brave".into(), e.kind().to_string());
             }
         }
     }
 
-    let results = coequal_search(query, count, locale, &mut diagnostics).await;
-    Ok((results, diagnostics))
+    outcome.results = free_search(query, count, locale, freshness, &mut outcome).await;
+    Ok(outcome)
 }
 
-/// `count > NORMAL_MAX_COUNT`: queries Brave AND both key-free engines
+/// `count > NORMAL_MAX_COUNT`: queries Brave AND Firecrawl (with Wikipedia)
 /// concurrently regardless of whether Brave succeeds — this is the
-/// "expansion": broader source coverage, not lexical query variants. Brave's
-/// `invalid_query` does not abort the others here; it's only recorded in
-/// diagnostics.
+/// "expansion": broader source coverage, not lexical query variants. Brave
+/// comes first. The scraped engines are asked only when neither Brave nor
+/// Firecrawl produced anything. Brave's `invalid_query` does not abort the
+/// others here; it's only recorded in diagnostics.
 async fn dual_engine_search(
     query: &str,
     count: usize,
     locale: Locale<'_>,
     freshness: Option<&str>,
-) -> (Vec<SearchItem>, HashMap<String, String>) {
-    let mut diagnostics = new_diagnostics();
+) -> SearchOutcome {
+    let mut outcome = SearchOutcome::new();
 
     let key_configured = !brave_api_key().is_empty();
     let (search_lang, country) = locale.brave();
@@ -1457,38 +1640,32 @@ async fn dual_engine_search(
             None
         }
     };
-    let (brave_outcome, ddg_outcome, bing_outcome) = tokio::join!(
+    let (brave_outcome, firecrawl, wikipedia) = tokio::join!(
         brave_fut,
-        ddg_query(query, count, locale),
-        bing_query(query, count, locale)
+        crate::firecrawl::search(query, count, locale, freshness),
+        wikipedia_search(query, locale, freshness)
     );
 
     let brave_results = match brave_outcome {
         Some(Ok(r)) => {
-            diagnostics.insert("brave".into(), "ok".into());
+            outcome.engines.insert("brave".into(), "ok".into());
             r
         }
         Some(Err(e)) => {
-            diagnostics.insert("brave".into(), e.kind().into());
+            outcome.engines.insert("brave".into(), e.kind().into());
             Vec::new()
         }
         None => Vec::new(),
     };
+    let firecrawl_results = record_firecrawl(firecrawl, &mut outcome);
+    let articles = record_wikipedia(query, wikipedia, &mut outcome);
 
-    let mut coequal = Vec::new();
-    for (engine, outcome) in [("duckduckgo", ddg_outcome), ("bing", bing_outcome)] {
-        match outcome {
-            Ok(results) => {
-                diagnostics.insert(engine.into(), "ok".into());
-                coequal.push(results);
-            }
-            Err(e) => {
-                diagnostics.insert(engine.into(), e.kind().into());
-            }
-        }
+    let mut primary = merge_dedup(brave_results, vec![firecrawl_results]);
+    if primary.is_empty() {
+        primary = scraped_search(query, count, locale, &mut outcome).await;
     }
-
-    (merge_dedup(brave_results, coequal), diagnostics)
+    outcome.results = place_wikipedia(primary, articles, count);
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,7 +1695,7 @@ pub async fn web_search(
     }
 
     let mode = mode_for_count(count);
-    let (mut results, mut diagnostics) = if mode == "normal" {
+    let outcome = if mode == "normal" {
         match normal_search(&guarded_q, count, locale, freshness).await {
             Ok(v) => v,
             Err(e) => {
@@ -1535,13 +1712,33 @@ pub async fn web_search(
     } else {
         dual_engine_search(&guarded_q, count, locale, freshness).await
     };
+    let SearchOutcome {
+        mut results,
+        engines: mut diagnostics,
+        off_topic,
+    } = outcome;
 
     if results.is_empty() {
-        // "Nothing matched" and "every engine was broken or unreachable" are
-        // different problems with different fixes; returning NO_RESULTS for
-        // both sends the model off rewording a query that was never the
-        // issue. `diagnostics` is the discriminator.
+        // "Nothing matched", "only junk came back" and "every engine was
+        // broken or unreachable" are different problems with different
+        // fixes; returning NO_RESULTS for all of them sends the model off
+        // rewording a query that was never the issue. `diagnostics` is the
+        // discriminator.
         let any_ok = diagnostics.values().any(|s| s == "ok");
+        let any_off_topic = diagnostics.values().any(|s| s == OFF_TOPIC);
+        if any_off_topic && !any_ok {
+            let detail = serde_json::to_string(&diagnostics).unwrap_or_default();
+            return error_response(
+                "NO_RELEVANT_RESULTS",
+                "The engines that answered returned only off-topic results, which usually \
+                 means they are throttling this computer.",
+                Some(&detail),
+                Some(
+                    "Rewording is unlikely to help. Search again later, or tell the user that \
+                     adding a Firecrawl or Brave key in Kitty's Settings makes search reliable.",
+                ),
+            );
+        }
         if !any_ok {
             let detail = serde_json::to_string(&diagnostics).unwrap_or_default();
             return error_response(
@@ -1601,6 +1798,9 @@ pub async fn web_search(
     let mut base_metadata = serde_json::Map::new();
     base_metadata.insert("mode".into(), json!(mode));
     base_metadata.insert("engines".into(), json!(diagnostics));
+    if !off_topic.is_empty() {
+        base_metadata.insert("off_topic_dropped".into(), json!(off_topic));
+    }
     base_metadata.insert("query".into(), json!(guarded_q));
     base_metadata.insert("count".into(), json!(count));
     match &offload {
@@ -2176,11 +2376,93 @@ mod tests {
         // looking for an "ok" here, so a missing engine must not read as one
         // that ran.
         let d = new_diagnostics();
-        assert_eq!(d.len(), 3);
-        for engine in ["brave", "duckduckgo", "bing"] {
+        assert_eq!(d.len(), 5);
+        for engine in ["brave", "firecrawl", "wikipedia", "duckduckgo", "bing"] {
             assert!(d.contains_key(engine), "{engine} missing from diagnostics");
         }
         assert!(!d.values().any(|v| v == "ok"));
+    }
+
+    fn titled(url: &str, title: &str, engine: &str) -> SearchItem {
+        SearchItem {
+            title: title.to_string(),
+            ..item(url, engine)
+        }
+    }
+
+    #[test]
+    fn a_wikipedia_article_goes_last_of_the_shown_results() {
+        let primary: Vec<SearchItem> = (1..=5)
+            .map(|i| item(&format!("https://example.com/{i}"), "firecrawl"))
+            .collect();
+        let wiki = vec![
+            item("https://en.wikipedia.org/wiki/A", "wikipedia"),
+            item("https://en.wikipedia.org/wiki/B", "wikipedia"),
+        ];
+        let placed = place_wikipedia(primary.clone(), wiki.clone(), 5);
+        let engines: Vec<&str> = placed.iter().map(|r| r.engine.as_str()).collect();
+        assert_eq!(
+            engines,
+            [
+                "firecrawl",
+                "firecrawl",
+                "firecrawl",
+                "firecrawl",
+                "wikipedia",
+                "firecrawl"
+            ]
+        );
+
+        // A wider search shows two.
+        let placed = place_wikipedia(primary, wiki.clone(), 10);
+        assert_eq!(placed.iter().filter(|r| r.engine == "wikipedia").count(), 2);
+
+        // With nothing else, the articles are the results.
+        let placed = place_wikipedia(Vec::new(), wiki, 5);
+        assert_eq!(placed.len(), 1);
+    }
+
+    #[test]
+    fn a_wikipedia_article_the_engine_already_found_is_not_repeated() {
+        let primary = vec![item("https://en.wikipedia.org/wiki/A", "firecrawl")];
+        let wiki = vec![
+            item("https://en.wikipedia.org/wiki/A", "wikipedia"),
+            item("https://en.wikipedia.org/wiki/B", "wikipedia"),
+        ];
+        let placed = place_wikipedia(primary, wiki, 5);
+        let urls: Vec<&str> = placed.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://en.wikipedia.org/wiki/A",
+                "https://en.wikipedia.org/wiki/B"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_engine_with_only_junk_is_off_topic_not_ok() {
+        let mut outcome = SearchOutcome::new();
+        let kept = outcome.gate(
+            "bing",
+            "Hearst TextTiling algorithm",
+            vec![
+                titled("https://www.hearst.com/", "Home - HEARST", "bing"),
+                titled(
+                    "https://en.wikipedia.org/wiki/William_Randolph_Hearst",
+                    "William Randolph Hearst",
+                    "bing",
+                ),
+            ],
+        );
+        assert!(kept.is_empty());
+        assert_eq!(outcome.engines["bing"], OFF_TOPIC);
+        assert_eq!(outcome.off_topic["bing"], 2);
+
+        // An engine that found nothing at all is still "ok": it answered.
+        let kept = outcome.gate("duckduckgo", "Hearst TextTiling algorithm", Vec::new());
+        assert!(kept.is_empty());
+        assert_eq!(outcome.engines["duckduckgo"], "ok");
     }
 
     /// A fan-out runs many delegates through this one process, each searching

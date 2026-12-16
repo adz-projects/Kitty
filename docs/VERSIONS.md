@@ -654,6 +654,32 @@ what was actually observed rather than what is documented anywhere.
   Search API, so this engine is scrape-only — verify before assuming an API
   route exists.
 
+### Firecrawl — `POST https://api.firecrawl.dev/v2/search` (verified 2026-12-15)
+
+- Body `{query, limit, country?, tbs?, timeout}`; results in `data.web[]` as
+  `{url, title, description, position}`, no date. No language parameter.
+  `tbs` takes `qdr:d|w|m|y` and `cdr:1,cd_min:MM/DD/YYYY,cd_max:MM/DD/YYYY`.
+- **No key needed.** Key-free calls are capped per address per day
+  (requests and credits; the numbers are not published) and answer 429 past
+  it; the counters reset at 00:00 UTC. kitty-web asks for at most 5 results
+  key-free (2 credits) and pauses Firecrawl on a 429.
+- With `Authorization: Bearer fc-…`: 401 bad key, 402 out of credits, 429 per
+  minute (10/min on the free plan). A key is checked with
+  `GET /v2/team/credit-usage`, which costs nothing (401 for a bad key).
+- Ten ordinary queries, 2026-12-15: all on topic, 0.8-1.8 s.
+
+### Wikipedia — `GET https://{lang}.wikipedia.org/w/api.php?action=query&list=search` (verified 2026-12-15)
+
+- `srsearch`, `srlimit`, `srprop=snippet`, `format=json`, `formatversion=2`;
+  results in `query.search[]` as `{title, snippet}` with `<span>`-marked
+  matches.
+- **Rate limits are per minute and depend on the user agent** (Wikimedia
+  APIs/Rate_limits, "new in 2026"): 10 a minute for a client identified only
+  by its address, 200 with a compliant user agent, which must carry contact
+  details (a website or an email address). kitty-web's user agent has none
+  yet, and a 429 came back after about a dozen searches in a minute;
+  kitty-web pauses Wikipedia on a 429 for its `Retry-After` (5 s to 10 min).
+
 ### Engines evaluated and rejected
 
 Mojeek (captcha), Ecosia (HTTP 403), `search.brave.com` HTML (connection
@@ -662,6 +688,18 @@ public SearXNG instances (JSON format disabled / 429 / 403 / bot-wall).
 Marginalia's key-free API (`api.marginalia.nu/public/search/{q}`) works and
 needs no key, but its index is small and long-tail-only and its results are
 **CC-BY-NC-SA 4.0** — a non-commercial licence not worth taking on.
+
+Re-tested 2026-12-15 from an address DuckDuckGo had stopped answering:
+Yandex (JavaScript verification page), Google (JavaScript-only page),
+Startpage (Anubis proof-of-work check), Qwant (403), Ecosia (403),
+`search.brave.com` (connection reset), Yahoo (500), Mojeek (captcha), and
+Marginalia's public key (timed out on 3 of 4 queries). In plain headless Edge,
+only Google answered; Yandex, Brave, Startpage and DuckDuckGo still refused
+it, and getting past them would mean disguising the browser. Paid APIs worth
+knowing: Tavily and Exa (free monthly allowances with an account), Serper
+(Google results, cheapest per search), Kagi ($12 per 1,000, no free tier).
+Google's Custom Search API closes to everyone on 2027-01-01 and Bing's
+Search API was retired in August 2025.
 
 ### Pacing
 

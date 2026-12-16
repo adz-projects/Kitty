@@ -139,9 +139,96 @@ pub async fn acquire(engine: &str) -> Result<(), QueueTimeout> {
     }
 }
 
+/// Consecutive blocked calls after which a scraped engine is left alone.
+const BLOCKS_BEFORE_PAUSE: u32 = 3;
+/// How long a repeatedly blocked engine is left alone.
+const BLOCKED_PAUSE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct Breaker {
+    consecutive_blocks: u32,
+    paused_until: Option<Instant>,
+}
+
+fn breakers() -> &'static std::sync::Mutex<HashMap<String, Breaker>> {
+    static BREAKERS: OnceLock<std::sync::Mutex<HashMap<String, Breaker>>> = OnceLock::new();
+    BREAKERS.get_or_init(Default::default)
+}
+
+/// Whether `engine` is being left alone for now.
+///
+/// An engine that refuses every request still costs each search its retries:
+/// DuckDuckGo's challenge, retried with backoff, added about 5 s to every
+/// search on a computer it had stopped answering. After
+/// `BLOCKS_BEFORE_PAUSE` refusals in a row it is skipped for a while
+/// instead, and the first search after the pause tries it again.
+pub fn is_paused(engine: &str) -> bool {
+    let breakers = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    breakers
+        .get(engine)
+        .and_then(|b| b.paused_until)
+        .is_some_and(|until| Instant::now() < until)
+}
+
+/// Records whether a call to `engine` was refused. A refusal that makes
+/// `BLOCKS_BEFORE_PAUSE` in a row pauses the engine; any answer resets it.
+pub fn record_outcome(engine: &str, blocked: bool) {
+    let mut breakers = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    let breaker = breakers.entry(engine.to_string()).or_default();
+    if !blocked {
+        *breaker = Breaker::default();
+        return;
+    }
+    breaker.consecutive_blocks += 1;
+    if breaker.consecutive_blocks >= BLOCKS_BEFORE_PAUSE {
+        breaker.consecutive_blocks = 0;
+        breaker.paused_until = Some(Instant::now() + BLOCKED_PAUSE);
+    }
+}
+
+/// Leaves `engine` alone for `pause`, as when an API says its quota is spent
+/// until tomorrow.
+pub fn pause(engine: &str, pause: Duration) {
+    let mut breakers = breakers().lock().unwrap_or_else(|e| e.into_inner());
+    let breaker = breakers.entry(engine.to_string()).or_default();
+    breaker.consecutive_blocks = 0;
+    breaker.paused_until = Some(Instant::now() + pause);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn three_refusals_in_a_row_pause_an_engine_for_a_while() {
+        let engine = "breaker-test-a";
+        record_outcome(engine, true);
+        record_outcome(engine, true);
+        assert!(!is_paused(engine), "two refusals are not yet a pattern");
+        record_outcome(engine, true);
+        assert!(is_paused(engine));
+        tokio::time::advance(BLOCKED_PAUSE + Duration::from_secs(1)).await;
+        assert!(!is_paused(engine), "the pause ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_resets_the_count() {
+        let engine = "breaker-test-b";
+        record_outcome(engine, true);
+        record_outcome(engine, true);
+        record_outcome(engine, false);
+        record_outcome(engine, true);
+        assert!(!is_paused(engine));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_pause_lasts_as_long_as_asked() {
+        let engine = "breaker-test-c";
+        pause(engine, Duration::from_secs(60));
+        assert!(is_paused(engine));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(!is_paused(engine));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn concurrent_callers_are_spaced_by_the_min_interval() {

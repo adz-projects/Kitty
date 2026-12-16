@@ -20,13 +20,16 @@ pub mod discover;
 pub mod docfind;
 pub mod embedded;
 pub mod envelope;
+pub mod firecrawl;
 pub mod paths;
 pub mod query_filter;
 pub mod ratelimit;
+pub mod relevance;
 pub mod scrape;
 pub mod search;
 pub mod server;
 pub mod ssrf;
+pub mod wikipedia;
 
 use rmcp::ServiceExt;
 use tokio::io::{AsyncRead, AsyncWrite};

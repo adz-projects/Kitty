@@ -278,6 +278,14 @@ pub struct Config {
     /// surprising for a tool that reaches an external paid API.
     #[serde(default)]
     pub brave_mcp_search_enabled: bool,
+    /// Whether kitty-web searches Firecrawl with the user's own key. Off
+    /// means Firecrawl's key-free search (at most 5 results a call, capped
+    /// per address per day). Same contract as `brave_mcp_search_enabled`:
+    /// the key lives in the keyring under `"firecrawl-search"`, this flag
+    /// tracks intent, and switching it off deletes the key
+    /// (`commands::set_firecrawl_search_enabled`).
+    #[serde(default)]
+    pub firecrawl_search_enabled: bool,
     /// Whether `generate_accessible_table`/`generate_accessible_svg` are
     /// advertised by the combined `kitty-tools` server — no longer its own
     /// process (`visualizations` is retired). On by default — like
@@ -507,6 +515,7 @@ impl Default for Config {
             // `replacement_mcp_default_migrated` above.
             kitty_wasm_default_migrated: true,
             brave_mcp_search_enabled: false,
+            firecrawl_search_enabled: false,
             visualizations_enabled: default_true(),
             kitty_tools_enabled: default_true(),
             // A brand-new config needs no carry-forward, so it starts

@@ -88,7 +88,8 @@ pub async fn find_document(
     let mut pool: Vec<SearchItem> = Vec::new();
     for outcome in [a, b] {
         match outcome {
-            Ok((items, diag)) => {
+            Ok(found) => {
+                let (items, diag) = (found.results, found.engines);
                 for (k, v) in diag {
                     // An engine that worked for either query worked.
                     let slot = engines.entry(k).or_insert_with(|| v.clone());

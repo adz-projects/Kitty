@@ -1,9 +1,9 @@
 [package]
 name = "kitty-web"
-version = "1.5.2"
+version = "1.6.0"
 edition = "2021"
 publish = false
-description = "Web search (Brave-preferred; DuckDuckGo + Bing co-equal when key-free) and page scraping — the Rust replacement for kitty-docs-web's three web tools. See docs/PLUGINS.md."
+description = "Web search (Brave with a key; Firecrawl and Wikipedia key-free, DuckDuckGo + Bing as a last resort) and page scraping — the Rust replacement for kitty-docs-web's three web tools. See docs/PLUGINS.md."
 
 # Standalone package, NOT a workspace member of src-tauri — same rationale as
 # `plugins/kitty-tools/Cargo.toml` (MSRV isolation for rmcp; `[profile.*]` is

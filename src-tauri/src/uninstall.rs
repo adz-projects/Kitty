@@ -81,6 +81,7 @@ fn secret_accounts(cfg: &crate::config::Config) -> Vec<String> {
             crate::lifecycle::bigtiny_app_key::KEY_CREDENTIAL,
             crate::config::providers::V1_ENCRYPTION_KEY_ACCOUNT,
             "brave-mcp-search",
+            crate::bigtiny::mcp::FIRECRAWL_KEY_ACCOUNT,
         ]
         .map(String::from),
     );

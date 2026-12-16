@@ -732,12 +732,13 @@ export const ipc = {
   // replacement for the retired Python kitty-docs-web; on by default, no
   // credentials. Hosts the merged, count-tiered
   // lean_web_search/lean_web_search_read_chunk and lean_web_scrape
-  // (DuckDuckGo always works; Brave preference controlled separately below).
+  // (Firecrawl's key-free search always works; Brave and a Firecrawl key are
+  // controlled separately below).
   getKittyWebEnabled: () => invoke<boolean>('get_kitty_web_enabled'),
   setKittyWebEnabled: (enabled: boolean) => invoke<void>('set_kitty_web_enabled', { enabled }),
   // Brave search preference on the kitty-web server — off by default,
   // requires an API key. Does not gate whether lean_web_search exists (it
-  // always does); only whether it prefers Brave over DuckDuckGo. Disabling
+  // always does); only whether it prefers Brave over Firecrawl. Disabling
   // always wipes the stored key server-side, so re-enabling always goes
   // through setBraveMcpSearchApiKey, never a plain enabled toggle.
   getBraveMcpSearchStatus: () =>
@@ -746,6 +747,14 @@ export const ipc = {
     invoke<void>('set_brave_mcp_search_api_key', { apiKey }),
   setBraveMcpSearchEnabled: (enabled: boolean) =>
     invoke<void>('set_brave_mcp_search_enabled', { enabled }),
+  // The user's own Firecrawl key, same contract as Brave's: off means
+  // Firecrawl's key-free search (5 results a call, a daily cap per address).
+  getFirecrawlSearchStatus: () =>
+    invoke<{ enabled: boolean; configured: boolean }>('get_firecrawl_search_status'),
+  setFirecrawlSearchApiKey: (apiKey: string) =>
+    invoke<void>('set_firecrawl_search_api_key', { apiKey }),
+  setFirecrawlSearchEnabled: (enabled: boolean) =>
+    invoke<void>('set_firecrawl_search_enabled', { enabled }),
   // Decision model (Settings → Helper Models). Saved through its own command
   // rather than patchConfig, because saving also re-syncs the engine's
   // per-app copy and kitty-web's row.

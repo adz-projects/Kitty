@@ -179,12 +179,21 @@ binaries still match their source (CI runs it). Full detail in
   **downloads** a URL that returns a document — pdf, docx, xlsx, csv, txt, md,
   json, xml, yaml — to the shared cache and hands back `cached_path`), and
   `lean_web_search` / `lean_web_search_read_chunk`: Brave per query when a
-  Brave key is configured (off by default; needs the web server on), otherwise
-  DuckDuckGo **and Bing** together, with language and country honoured on
-  both. Bing is co-equal rather than a fallback because DuckDuckGo serves a
-  **bot challenge** under concurrent load with an HTTP 202, which reads as an
-  empty page unless detected. `plugins/kitty-web/src/ratelimit.rs` paces the
-  scraped engines process-wide.
+  Brave key is configured (off by default; needs the web server on),
+  otherwise **Firecrawl's search** (`firecrawl.rs`) with a relevant
+  **Wikipedia** article (`wikipedia.rs`). Firecrawl needs no key: key-free it
+  returns at most 5 results a call and is capped per address per day (a 429
+  pauses it until the reset), and a free Firecrawl key in Settings lifts
+  both. DuckDuckGo and Bing are scraped only as a last resort, when neither
+  Brave nor Firecrawl produced anything: from a throttled address DuckDuckGo
+  challenges every request (an HTTP 202 that reads as an empty page unless
+  detected) and Bing answers with pages that match one word of the query.
+  Their results and Wikipedia's pass a lexical relevance check
+  (`relevance.rs`); an engine whose every result fails reports `off_topic`,
+  and a search with nothing else says `NO_RELEVANT_RESULTS`. An engine
+  refused three times in a row is left alone for 10 minutes, and
+  `plugins/kitty-web/src/ratelimit.rs` paces the scraped engines
+  process-wide.
 
   The scraper climbs a ladder when a page gives little: the page's own
   embedded data (framework state, JSON-LD, `<noscript>`; `embedded.rs`), then

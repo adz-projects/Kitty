@@ -203,8 +203,8 @@ export function CartridgeRunCard({ sessionId }: { sessionId: string | null }) {
       )}
       {braveNotice && (
         <div className="run-notice">
-          This searches the web without a Brave key, so it uses DuckDuckGo and Bing. Kitty’s tested
-          runs used Brave.{' '}
+          This searches the web without a Brave key, so it uses Firecrawl’s free search. Kitty’s
+          tested runs used Brave.{' '}
           <button className="link" onClick={() => void ipc.openSettings('mcp_servers')}>
             Add a Brave key
           </button>

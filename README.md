@@ -97,10 +97,11 @@ search the whole document from that cache without re-parsing it.
 **`kitty-web` — 4 tools.** Web scrape (which also downloads a linked PDF,
 Word, Excel or text file for the readers above), web search and its paged
 read-back, and a search for a gated report by its title as a file.
-DuckDuckGo and Bing are queried together, honouring the requested language and
-country, and DuckDuckGo's bot challenge is detected rather than read as an
-empty page. Brave is preferred per query when an API key is configured (a
-separate, off-by-default toggle). Large result sets offload to disk with a
+Without a key it searches with Firecrawl's free search and adds a relevant
+Wikipedia article; a free Firecrawl key lifts the free search's 5-result and
+daily limits. Brave is preferred per query when an API key is configured (a
+separate, off-by-default toggle). DuckDuckGo and Bing are a last resort, and
+their off-topic results are dropped rather than passed on. Large result sets offload to disk with a
 keyword index instead of flooding the context.
 
 When a page gives little, the scraper falls back in steps: data embedded in

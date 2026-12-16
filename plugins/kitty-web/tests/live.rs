@@ -35,6 +35,11 @@ fn assert_no_parser_drift(v: &Value) -> HashSet<String> {
         .collect();
 
     for (engine, status) in engines {
+        // Wikipedia can answer "ok" and still show nothing: an article
+        // another engine already found, or no article at all.
+        if engine == "wikipedia" {
+            continue;
+        }
         match status.as_str().unwrap_or("") {
             "ok" => assert!(
                 contributed.contains(engine),
@@ -51,7 +56,7 @@ fn assert_no_parser_drift(v: &Value) -> HashSet<String> {
 #[ignore = "hits the live network"]
 async fn live_keyfree_search_returns_usable_results() {
     // No BRAVE_API_KEY in the default dev environment, so `normal` mode
-    // exercises the key-free co-equal pair (DuckDuckGo + Bing).
+    // exercises the key-free search (Firecrawl with Wikipedia).
     let out =
         kitty_web::search::web_search("rust programming language", 5, Some("en"), None, Some("US"))
             .await;
@@ -94,44 +99,37 @@ async fn live_keyfree_search_returns_usable_results() {
     assert!(!cv["data"].as_array().unwrap().is_empty());
 }
 
-/// Bing's job is to answer when DuckDuckGo is being challenged, so it gets its
-/// own drift check rather than hiding inside the merged result set.
+/// Bing is the last resort, asked only when Firecrawl produced nothing, so
+/// its parser gets a drift check of its own: called directly, since a
+/// working Firecrawl means the search never reaches it.
 #[tokio::test]
 #[ignore = "hits the live network"]
 async fn live_bing_search_returns_usable_results() {
-    // `count > 5` puts every key-free engine in play concurrently.
-    let out = kitty_web::search::web_search(
-        "rust programming language",
-        10,
-        Some("en"),
-        None,
-        Some("US"),
-    )
-    .await;
-    let v: Value = serde_json::from_str(&out).expect("valid JSON envelope");
-    eprintln!("{}", serde_json::to_string_pretty(&v).unwrap());
-
-    assert_eq!(v["status"], "success", "search failed: {v}");
-    let contributed = assert_no_parser_drift(&v);
+    let locale = kitty_web::search::Locale {
+        lang: Some("en"),
+        country: Some("US"),
+    };
+    let results = match kitty_web::search::bing_query("rust programming language", 10, locale).await
+    {
+        Ok(results) => results,
+        Err(kitty_web::search::ScrapeFailure::Blocked(why)) => {
+            eprintln!("note: Bing was challenged (environmental, not a bug): {why}");
+            return;
+        }
+        Err(e) => panic!("Bing failed: {e:?}"),
+    };
     assert!(
-        contributed.contains("bing"),
-        "Bing contributed nothing; engines: {}",
-        v["metadata"]["engines"]
+        !results.is_empty(),
+        "Bing answered but contributed nothing - its parser has drifted against the live markup"
     );
 
-    for r in v["data"].as_array().unwrap() {
-        if r["engine"] != "bing" {
-            continue;
-        }
-        let url = r["url"].as_str().unwrap_or("");
+    for r in &results {
+        let url = r.url.as_str();
         assert!(
             url.starts_with("http") && !url.contains("bing.com/ck/a"),
             "Bing redirect wrapper was not decoded: {url}"
         );
-        assert!(
-            !r["title"].as_str().unwrap_or("").is_empty(),
-            "empty title in {r}"
-        );
+        assert!(!r.title.is_empty(), "empty title in {r:?}");
     }
 }
 
