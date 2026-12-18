@@ -38,8 +38,9 @@ pub struct ExecutePythonRequest {
     pub variables: Option<Map<String, Value>>,
     /// Wall-clock limit in seconds (default 60, max 300).
     pub timeout_s: Option<u64>,
-    /// A folder to open to the code at `/work`, read-write, for reading and
-    /// writing files. Nothing else on the computer is reachable.
+    /// The folder to open to the code at `/work`, read-write. Leave it out
+    /// for the chat's own folder; nothing outside the chat's folders can be
+    /// opened.
     pub workspace: Option<String>,
     /// Download the Python interpreter (~26 MB) if it is not installed yet.
     pub install: Option<bool>,
@@ -208,6 +209,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
     };
 
     let variables = req.variables.unwrap_or_default();
+    let downloads = crate::paths::download_cache_dir().filter(|d| d.is_dir());
     let timeout = clamp_timeout(req.timeout_s);
     let code = req.code;
 
@@ -221,6 +223,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
             &variables,
             timeout,
             workspace.as_deref(),
+            downloads.as_deref(),
         )
     })
     .await;
@@ -237,7 +240,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
 impl KittyWasmServer {
     #[tool(
         name = "execute_math_python",
-        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The standard library is available. There is no network, and no file access unless you pass `workspace`, a folder opened at /work. Put data in the code itself or pass it as `variables`."
+        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The chat's folder is open to the code (at /work, which is also the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Files written to the folder's outputs/ subfolder appear in the chat's outputs. The standard library is available; there is no network. Small data can also go in the code itself or in `variables`."
     )]
     pub async fn execute_math_python(
         &self,

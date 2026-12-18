@@ -53,6 +53,13 @@ pub fn home_dir() -> Option<PathBuf> {
     crate::config::current().plugin_home.clone()
 }
 
+/// Where kitty-web and kitty-tools keep the files they download (a scrape's
+/// `cached_path`), opened read-only to Python at `/cache`. The same path as
+/// their `cache_dir()`; keep them in step.
+pub fn download_cache_dir() -> Option<PathBuf> {
+    home_dir().map(|home| home.join(".cache").join("lean-goose-mcp"))
+}
+
 /// The resolution order itself, taking its environment as a parameter so it
 /// is testable without mutating the process.
 #[cfg(test)]

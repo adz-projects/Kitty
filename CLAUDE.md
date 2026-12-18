@@ -216,7 +216,12 @@ binaries still match their source (CI runs it). Full detail in
   calls at runtime still comes back `SCRAPE_EMPTY`.
 - **`kitty-wasm`** — same pattern. 3 tools running Python or any WASI module
   in a wasmtime sandbox with time/memory ceilings, no network, and no
-  filesystem beyond explicit mounts. Its CPython guest is bundled on Windows;
+  filesystem beyond explicit mounts. Python gets the chat's folder at `/work`
+  (the engine fills in `workspace` with the session's working directory, and
+  refuses one outside the session's folders: `agent/sandbox.rs`,
+  `SANDBOX_TOOLS`) and, read-only, the web tools' download cache at `/cache`;
+  the harness maps those folders' host paths to their mounts, so a path read
+  from another tool works as written. Its CPython guest is bundled on Windows;
   on Android it downloads once on first use.
 
 On Android the three MCP servers are configured through an explicit

@@ -205,7 +205,20 @@ capability it isn't handed — no network, no filesystem beyond explicit mounts,
 and runtime-enforced ceilings on wall-clock time and memory. `import os;
 os.system(...)` is not dangerous there because there is no OS to reach.
 
-Three things about `kitty-wasm` are worth knowing before touching it:
+Four things about `kitty-wasm` are worth knowing before touching it:
+
+- **What Python can reach.** The chat's folder at `/work`, read-write and the
+  working folder, and the download cache (`~/.cache/lean-goose-mcp`, where a
+  scrape's `cached_path` points) at `/cache`, read-only. The engine fills in
+  a missing `workspace` with the session's working directory and refuses a
+  `workspace` outside the session's folders, as it refuses a write tool's
+  path there; a `module_path` outside them asks first
+  (`agent/sandbox.rs`, `SANDBOX_TOOLS`). Kitty's approvals check both too.
+  The harness maps the two folders' host paths, in either slash style (and
+  any case on Windows), to their mounts by wrapping `open` and the `os` file
+  functions, so `open(r"C:\Users\…\chat\data.csv")` reads `/work/data.csv`;
+  any other host path still reaches nothing. Each result lists the mounts as
+  `folders`, and a file error carries a `hint` saying where files are.
 
 - **The CPython guest is a pinned 26 MB download.** `guest.rs` pins the
   release tag, filename and SHA-256; a checksum mismatch is a hard failure,

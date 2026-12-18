@@ -132,12 +132,16 @@ search was called 2,308 times and file reads 264.
 
 ### Recommendation
 
-1. Fix the `workspace` check first (small, and the one real risk).
+1. Fix the `workspace` check first (small, and the one real risk). **Done 2026-12-18**, with items 4 and
+   more: the engine refuses a `workspace` outside the session's folders and fills in the chat's folder when
+   none is given; Kitty's approvals check `workspace` and `module_path`; the download cache is open
+   read-only at `/cache`; host paths of both folders work inside the code; a file error says where files
+   are.
 2. Take the four scratchpad and four cache tools out of the tool list, keep the code, and clear cached files
    older than a few days at start-up. Leave the scratchpad file on disk.
 3. Take `wasm_run_module` and `wasm_guest_status` out of the tool list too (about 400 tokens).
 4. When `execute_math_python` fails to find a file, say that files are reached by passing `workspace` and
-   opening them under `/work`.
+   opening them under `/work`. Done with item 1.
 5. Consider shipping openpyxl (pure Python, MIT) in the sandbox's `site-packages`, so a model can read a
    workbook in code.
 

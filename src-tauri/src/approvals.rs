@@ -36,12 +36,22 @@ pub enum Decision {
 
 /// Every path a tool call names, from the argument shapes tools use. All
 /// entries of a `paths` array count: checking only the first let a second
-/// path outside the chat's folders through.
+/// path outside the chat's folders through. `workspace` and `module_path`
+/// are the Python sandbox's (kitty-wasm): the folder it mounts read-write and
+/// the module it runs. Missing them let a call mount the whole home folder
+/// and be approved here without asking.
 fn target_paths(args: &Value) -> Vec<&str> {
-    let mut out: Vec<&str> = ["path", "file_path", "output_path", "destination"]
-        .iter()
-        .filter_map(|k| args.get(*k).and_then(|v| v.as_str()))
-        .collect();
+    let mut out: Vec<&str> = [
+        "path",
+        "file_path",
+        "output_path",
+        "destination",
+        "workspace",
+        "module_path",
+    ]
+    .iter()
+    .filter_map(|k| args.get(*k).and_then(|v| v.as_str()))
+    .collect();
     if let Some(a) = args.get("paths").and_then(|p| p.as_array()) {
         out.extend(a.iter().filter_map(|v| v.as_str()));
     }
@@ -294,6 +304,26 @@ mod tests {
             ),
             Decision::Allow,
             "case-insensitive"
+        );
+    }
+
+    #[test]
+    fn a_python_mount_outside_the_chats_folders_prompts() {
+        let d = dirs(&["C:/Users/me/Kitty/chats/c1"]);
+        assert!(matches!(
+            decide(&json!({"code": "1", "workspace": "C:/Users/me"}), Some(&d)),
+            Decision::Prompt { .. }
+        ));
+        assert!(matches!(
+            decide(&json!({"module_path": "C:/tools/x.wasm"}), Some(&d)),
+            Decision::Prompt { .. }
+        ));
+        assert_eq!(
+            decide(
+                &json!({"code": "1", "workspace": "C:/Users/me/Kitty/chats/c1"}),
+                Some(&d)
+            ),
+            Decision::Allow
         );
     }
 

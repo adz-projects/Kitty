@@ -93,6 +93,79 @@ except BaseException as _e:
     })
     sys.exit(0)
 
+# The folders mounted into the sandbox, and where they are on the host, so
+# the code can use either name: a model reads a file's host path from every
+# other tool and writes it into its code. Only those folders are mapped; any
+# other host path still reaches nothing, as before.
+try:
+    with open("/kitty/mounts.json", "r", encoding="utf-8") as _f:
+        _kitty_mount_cfg = json.load(_f)
+except BaseException:
+    _kitty_mount_cfg = {}
+
+import builtins, io, os
+
+_kitty_fold = bool(_kitty_mount_cfg.get("case_insensitive"))
+_kitty_prefixes = []
+for _host, _guest in _kitty_mount_cfg.get("mounts", []):
+    _h = _host.replace("\\", "/").rstrip("/")
+    _kitty_prefixes.append((_h.lower() if _kitty_fold else _h, len(_h), _guest))
+
+def _kitty_map(p):
+    if not _kitty_prefixes or isinstance(p, int):
+        return p
+    try:
+        s = os.fspath(p)
+    except TypeError:
+        return p
+    if not isinstance(s, str):
+        return p
+    t = s.replace("\\", "/")
+    key = t.lower() if _kitty_fold else t
+    for _h, _n, _g in _kitty_prefixes:
+        if key == _h or key.startswith(_h + "/"):
+            return _g + t[_n:]
+        # A drive-letter path made "absolute" by os.path.abspath or
+        # Path.resolve has the working folder in front of it ("/work/C:/...").
+        if _h[1:2] == ":":
+            i = key.find("/" + _h)
+            if i >= 0:
+                rest = key[i + 1 + len(_h):]
+                if rest == "" or rest.startswith("/"):
+                    return _g + t[i + 1 + _n:]
+    return p
+
+def _kitty_paths(fn, count):
+    def wrapper(*args, **kwargs):
+        if args:
+            args = tuple(_kitty_map(a) if i < count else a for i, a in enumerate(args))
+        for k in ("file", "path", "src", "dst", "name"):
+            if k in kwargs:
+                kwargs[k] = _kitty_map(kwargs[k])
+        return fn(*args, **kwargs)
+    wrapper.__name__ = getattr(fn, "__name__", "wrapper")
+    wrapper.__qualname__ = getattr(fn, "__qualname__", wrapper.__name__)
+    wrapper.__doc__ = getattr(fn, "__doc__", None)
+    wrapper.__wrapped__ = fn
+    return wrapper
+
+if _kitty_prefixes:
+    builtins.open = io.open = _kitty_paths(io.open, 1)
+    for _name in ("open", "stat", "lstat", "listdir", "scandir", "mkdir", "makedirs",
+                  "remove", "unlink", "rmdir", "removedirs", "chdir", "utime", "access",
+                  "truncate"):
+        if hasattr(os, _name):
+            setattr(os, _name, _kitty_paths(getattr(os, _name), 1))
+    for _name in ("rename", "replace"):
+        setattr(os, _name, _kitty_paths(getattr(os, _name), 2))
+
+# Relative paths mean the chat's folder.
+if any(_g == "/work" for _h, _n, _g in _kitty_prefixes):
+    try:
+        os.chdir("/work")
+    except BaseException:
+        pass
+
 _kitty_globals = {"__name__": "__main__"}
 _kitty_globals.update(_kitty_vars)
 
@@ -208,6 +281,7 @@ pub fn run_python(
     variables: &Map<String, Value>,
     timeout: Duration,
     workspace: Option<&std::path::Path>,
+    downloads: Option<&std::path::Path>,
 ) -> anyhow::Result<Value> {
     if code.len() > MAX_CODE_LENGTH_BYTES {
         return Ok(json!({
@@ -254,9 +328,29 @@ pub fn run_python(
 
     // The caller's working directory, writable, so scripts can actually read
     // and produce files. Everything outside it stays unreachable.
+    let mut folders: Vec<(String, &str)> = Vec::new();
     if let Some(workspace) = workspace {
         mounts.push(Mount::writable(workspace, "/work"));
+        folders.push((workspace.to_string_lossy().into_owned(), "/work"));
     }
+    // What the web tools downloaded (`lean_web_scrape`'s `cached_path`),
+    // read-only, so a fetched CSV or workbook is read where it is rather than
+    // pasted into the code.
+    if let Some(downloads) = downloads {
+        mounts.push(Mount::read_only(downloads, "/cache"));
+        folders.push((downloads.to_string_lossy().into_owned(), "/cache"));
+    }
+    // Longest host path first, so a folder inside another maps to its own
+    // mount.
+    let mut by_length = folders.clone();
+    by_length.sort_by_key(|(host, _)| std::cmp::Reverse(host.len()));
+    std::fs::write(
+        in_dir.join("mounts.json"),
+        serde_json::to_string(&json!({
+            "case_insensitive": cfg!(windows),
+            "mounts": by_length,
+        }))?,
+    )?;
 
     let request = RunRequest {
         args: vec!["python".into(), "-c".into(), HARNESS.into()],
@@ -368,8 +462,56 @@ pub fn run_python(
             json!(output.stdout.total_bytes()),
         );
     }
+    if !folders.is_empty() {
+        let map: Map<String, Value> = folders
+            .iter()
+            .map(|(host, guest)| (guest.to_string(), json!(host)))
+            .collect();
+        out.insert("folders".into(), Value::Object(map));
+    }
+    if let Some(Value::Object(error)) = out.get_mut("error") {
+        let kind = error
+            .get("error_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(hint) = file_error_hint(kind, &folders) {
+            error.insert("hint".into(), json!(hint));
+        }
+    }
 
     Ok(Value::Object(out))
+}
+
+/// What to tell the model when its code could not reach a file: which folders
+/// it can reach, and how. Four of five failed runs in Kitty's own chats were
+/// this: a Windows path opened with no folder mounted.
+fn file_error_hint(error_type: &str, folders: &[(String, &str)]) -> Option<String> {
+    match error_type {
+        "FileNotFoundError" | "NotADirectoryError" | "IsADirectoryError" | "PermissionError"
+        | "OSError" => {}
+        _ => return None,
+    }
+    let work = folders.iter().find(|(_, g)| *g == "/work");
+    let cache = folders.iter().find(|(_, g)| *g == "/cache");
+    let mut hint = match work {
+        Some((host, _)) => format!(
+            "This code can open files only in {host} (also reachable as /work, the working \
+             folder, so relative paths start there)"
+        ),
+        None => "No folder is open to this code. Pass `workspace` (a folder of this chat) \
+                 to open it at /work"
+            .to_string(),
+    };
+    if let Some((host, _)) = cache {
+        hint.push_str(&format!(
+            " and, read-only, in {host} (also /cache), where downloaded files are"
+        ));
+    }
+    hint.push_str(". Paths anywhere else do not exist here.");
+    if cache.is_some() {
+        hint.push_str(" Write output files to the working folder, not /cache.");
+    }
+    Some(hint)
 }
 
 /// `tempfile::tempdir` lives in dev-dependencies only; this is the one place
@@ -484,6 +626,7 @@ mod tests {
             &huge,
             &Map::new(),
             Duration::from_secs(5),
+            None,
             None,
         )
         .expect("size rejection is a value, not an Err");

@@ -16,7 +16,9 @@ use crate::agent::context::builder::ContextBuilder;
 use crate::agent::context::stats::SessionStats;
 use crate::agent::memory::{preflight_recall, PreflightCounters};
 use crate::agent::reasoning_models;
-use crate::agent::sandbox::{allowed_dirs_for_session, check_containment};
+use crate::agent::sandbox::{
+    allowed_dirs_for_session, check_containment, module_outside, workspace_outside,
+};
 use crate::agent::summarizer_chain::SummarizerChain;
 use crate::agent::tokens;
 use crate::agent::tool_gate;
@@ -6100,6 +6102,36 @@ impl AgentLoop {
             return err;
         }
 
+        // A sandbox tool mounting a folder read-write is a write to that
+        // folder, and held to the same rule (`sandbox::SANDBOX_TOOLS`).
+        if workspace_outside(&tool_name, &tool_args, allowed_dirs) {
+            let suggestions = allowed_dirs
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let err = format!(
+                "Tool {tool_name} denied: its workspace is outside this session's allowed \
+                 directories. Leave workspace out to use the chat's folder{}.",
+                if suggestions.is_empty() {
+                    String::new()
+                } else {
+                    format!(", or use {suggestions}")
+                }
+            );
+            let _ = event_tx.send(SSEEvent {
+                event_type: SSEEventType::ToolFinish,
+                tool_name: Some(tool_name),
+                tool_result: Some(err.clone()),
+                tool_call_id: Some(tool_call_id.clone()),
+                session_id: Some(session_id.to_string()),
+                is_error: Some(true),
+                ..Default::default()
+            });
+            return err;
+        }
+
         // Which app owns this session, resolved once for the rest of the call:
         // it scopes both the HITL rules consulted below and the tool registry
         // dispatched into. A primary-key lookup against a WAL database, next
@@ -6133,7 +6165,8 @@ impl AgentLoop {
 
         let mut escalated_by_containment = false;
         if (decision.action == "proceed" || decision.action == "always_allow")
-            && !check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
+            && (!check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
+                || module_outside(&tool_name, &tool_args, allowed_dirs))
         {
             escalated_by_containment = true;
             let mut hitl = self.hitl.lock().await;
@@ -6211,6 +6244,7 @@ impl AgentLoop {
             && !preauthorized_for_unattended_run
             && decision.from_default_policy
             && !escalated_by_containment
+            && !module_outside(&tool_name, &tool_args, allowed_dirs)
             && self.auto_approved(&caller_app, &tool_args, allowed_dirs).await;
         if auto_approved {
             if let Some(action_id) = decision.pending_action_id.as_deref() {

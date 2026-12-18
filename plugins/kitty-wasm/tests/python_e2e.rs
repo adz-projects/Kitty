@@ -42,7 +42,7 @@ fn run_with(
          or set KITTY_WASM_PYTHON.",
         path.display()
     );
-    kitty_wasm::python::run_python(&path, code, vars, timeout, workspace)
+    kitty_wasm::python::run_python(&path, code, vars, timeout, workspace, None)
         .expect("host-side setup should succeed")
 }
 
@@ -233,6 +233,154 @@ result = {"lines": lines, "escaped": escaped}
     // The write really landed on the host, in the workspace only.
     let written = std::fs::read_to_string(dir.path().join("output.txt")).unwrap();
     assert_eq!(written, "gamma,beta,alpha");
+}
+
+fn run_mounted(
+    code: &str,
+    workspace: Option<&std::path::Path>,
+    downloads: Option<&std::path::Path>,
+) -> Value {
+    let path = guest();
+    assert!(path.is_file(), "guest not found at {}", path.display());
+    kitty_wasm::python::run_python(
+        &path,
+        code,
+        &Map::new(),
+        Duration::from_secs(60),
+        workspace,
+        downloads,
+    )
+    .expect("host-side setup should succeed")
+}
+
+/// A model reads a file's host path from every other tool and writes it into
+/// its code; inside the sandbox that path now means the mounted folder.
+#[test]
+#[ignore = "requires the 26 MB CPython guest"]
+fn the_workspace_is_reachable_by_its_host_path_and_relative_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.csv"), "a,b\n1,2\n3,4\n").unwrap();
+    std::fs::create_dir(dir.path().join("outputs")).unwrap();
+    let host = dir.path().to_string_lossy().replace('\\', "/");
+    let back = dir.path().to_string_lossy().replace('/', "\\");
+    let code = format!(
+        r#"
+import csv, os, pathlib
+host = {host:?}
+back = {back:?}
+rows = list(csv.reader(open(host + "/data.csv")))
+same = open(back + "\\data.csv").read() == open("data.csv").read()
+listed = sorted(os.listdir(host))
+via_path = pathlib.Path(host, "data.csv").read_text().splitlines()[0]
+absolute = open(os.path.abspath(host + "/data.csv")).read().count("\n")
+upper = os.path.exists(host.upper() + "/DATA.CSV") if os.name == "posix" and host[1:2] == ":" else True
+with open(host + "/outputs/sum.txt", "w") as f:
+    f.write(str(sum(int(r[0]) for r in rows[1:])))
+result = {{"rows": rows, "same": same, "listed": listed, "via_path": via_path,
+          "absolute": absolute, "cwd": os.getcwd(), "upper": upper}}
+"#
+    );
+    let out = run_mounted(&code, Some(dir.path()), None);
+    assert_eq!(out["status"], "success", "{out}");
+    assert_eq!(
+        out["result"]["rows"],
+        serde_json::json!([["a", "b"], ["1", "2"], ["3", "4"]])
+    );
+    assert_eq!(out["result"]["same"], true, "{out}");
+    assert_eq!(
+        out["result"]["listed"],
+        serde_json::json!(["data.csv", "outputs"])
+    );
+    assert_eq!(out["result"]["via_path"], "a,b");
+    assert_eq!(out["result"]["absolute"], 3, "{out}");
+    assert_eq!(out["result"]["cwd"], "/work");
+    assert_eq!(out["result"]["upper"], true, "{out}");
+    assert_eq!(
+        out["folders"]["/work"],
+        dir.path().to_string_lossy().as_ref()
+    );
+    let written = std::fs::read_to_string(dir.path().join("outputs").join("sum.txt")).unwrap();
+    assert_eq!(written, "4");
+}
+
+/// Only the mounted folders are mapped: the folder above the workspace, by
+/// its host path, is still out of reach.
+#[test]
+#[ignore = "requires the 26 MB CPython guest"]
+fn host_paths_outside_the_mounts_still_reach_nothing() {
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::write(parent.path().join("secret.txt"), "no").unwrap();
+    let work = parent.path().join("chat");
+    std::fs::create_dir(&work).unwrap();
+    let host_parent = parent.path().to_string_lossy().replace('\\', "/");
+    let code = format!(
+        r#"
+import os
+reached = []
+for p in [{host_parent:?} + "/secret.txt", {host_parent:?} + "/chat/../secret.txt", "/work/../secret.txt"]:
+    try:
+        open(p).read()
+        reached.append(p)
+    except BaseException:
+        pass
+result = reached
+"#
+    );
+    let out = run_mounted(&code, Some(&work), None);
+    assert_eq!(out["status"], "success", "{out}");
+    assert_eq!(out["result"], serde_json::json!([]), "{out}");
+}
+
+/// What the web tools downloaded is readable at /cache and by its host path,
+/// and cannot be changed.
+#[test]
+#[ignore = "requires the 26 MB CPython guest"]
+fn downloads_are_readable_and_read_only() {
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(cache.path().join("report.json"), r#"{"total": 42}"#).unwrap();
+    let host = cache.path().to_string_lossy().replace('\\', "/");
+    let code = format!(
+        r#"
+import json
+a = json.load(open("/cache/report.json"))["total"]
+b = json.load(open({host:?} + "/report.json"))["total"]
+result = a + b
+"#
+    );
+    let out = run_mounted(&code, Some(work.path()), Some(cache.path()));
+    assert_eq!(out["status"], "success", "{out}");
+    assert_eq!(out["result"], 84);
+    assert_eq!(
+        out["folders"]["/cache"],
+        cache.path().to_string_lossy().as_ref()
+    );
+
+    let out = run_mounted(
+        "open('/cache/new.txt', 'w').write('x')",
+        Some(work.path()),
+        Some(cache.path()),
+    );
+    assert_eq!(out["status"], "error", "{out}");
+    assert!(!cache.path().join("new.txt").exists());
+    let hint = out["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("not /cache"), "{out}");
+}
+
+/// A file the code cannot find gets a hint saying where files are.
+#[test]
+#[ignore = "requires the 26 MB CPython guest"]
+fn a_missing_file_says_which_folders_are_open() {
+    let out = run_mounted("open('C:/Users/someone/data.csv')", None, None);
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(out["error"]["error_type"], "FileNotFoundError");
+    let hint = out["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("workspace"), "{out}");
+
+    let work = tempfile::tempdir().unwrap();
+    let out = run_mounted("open('missing.csv')", Some(work.path()), None);
+    let hint = out["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("/work"), "{out}");
 }
 
 // --- resource limits ------------------------------------------------------

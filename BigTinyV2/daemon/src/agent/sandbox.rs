@@ -434,7 +434,13 @@ const OPTIONAL_PATH_TOOLS: [&str; 1] = ["lean_analyze_workspace"];
 /// route). Absolute and home-relative (`~`) paths are left exactly as written
 /// — the model meant those literally.
 pub fn qualify_relative_path_args(tool_name: &str, args: &mut Value, cwd: &str) -> bool {
-    if !tool_name.starts_with("lean_") || cwd.is_empty() {
+    if cwd.is_empty() {
+        return false;
+    }
+    if SANDBOX_TOOLS.contains(&tool_name) {
+        return qualify_sandbox_args(tool_name, args, cwd);
+    }
+    if !tool_name.starts_with("lean_") {
         return false;
     }
     let Some(obj) = args.as_object_mut() else {
@@ -481,6 +487,104 @@ pub fn qualify_relative_path_args(tool_name: &str, args: &mut Value, cwd: &str) 
     if OPTIONAL_PATH_TOOLS.contains(&tool_name) && !obj.get("path").is_some_and(|v| v.is_string()) {
         obj.insert(
             "path".to_string(),
+            Value::String(cwd.replace('\\', "/").trim_end_matches('/').to_string()),
+        );
+        changed = true;
+    }
+    changed
+}
+
+/// The sandbox tools (kitty-wasm) and the folders they are handed.
+///
+/// `workspace` is mounted read-write into the guest at `/work`, so it is held
+/// to a write tool's rule: inside the session's allowed folders or refused
+/// ([`workspace_outside`]). Before, nothing here or in the apps' approval
+/// checks read it, and kitty-wasm itself only required it to be inside the
+/// home folder, so a call could mount the whole home folder read-write and
+/// run code that changed anything in it, approved without asking.
+/// `module_path` is read and compiled, so like any read outside the session's
+/// folders it asks first ([`module_outside`]).
+///
+/// Neither key joins `extract_candidate_paths`: other servers use
+/// "workspace" for things that are not folders (a team or an account).
+pub const SANDBOX_TOOLS: [&str; 2] = ["execute_math_python", "wasm_run_module"];
+
+/// A sandbox tool's non-empty string argument `key`.
+fn sandbox_arg<'a>(tool_name: &str, args: &'a Value, key: &str) -> Option<&'a str> {
+    if !SANDBOX_TOOLS.contains(&tool_name) {
+        return None;
+    }
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether a sandbox tool asks to mount a folder outside `allowed_dirs`.
+pub fn workspace_outside(tool_name: &str, args: &Value, allowed_dirs: &[String]) -> bool {
+    sandbox_arg(tool_name, args, "workspace").is_some_and(|w| !path_within_any(allowed_dirs, w))
+}
+
+/// Whether `wasm_run_module` asks to run a module outside `allowed_dirs`.
+pub fn module_outside(tool_name: &str, args: &Value, allowed_dirs: &[String]) -> bool {
+    sandbox_arg(tool_name, args, "module_path").is_some_and(|m| !path_within_any(allowed_dirs, m))
+}
+
+/// `raw` made absolute against `cwd`, or `None` when it already is (or is
+/// home-relative) and should be left as written.
+fn qualified_against(raw: &str, cwd: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('~') {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute() || p.has_root() {
+        return None;
+    }
+    let rel = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches(".\\")
+        .trim_end_matches('/')
+        .trim_end_matches('\\');
+    let base = cwd.replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    Some(if rel.is_empty() || rel == "." {
+        base.to_string()
+    } else {
+        format!("{base}/{}", rel.replace('\\', "/"))
+    })
+}
+
+/// [`qualify_relative_path_args`] for the sandbox tools: a relative
+/// `workspace` or `module_path` is made absolute against the session's
+/// working directory, and `execute_math_python` without a `workspace` gets
+/// that directory, so the chat's files are at `/work` without the model
+/// having to know it must ask. Only when the directory exists: kitty-wasm
+/// refuses a missing one, and a call that would have worked without a mount
+/// must not start failing because of the default.
+fn qualify_sandbox_args(tool_name: &str, args: &mut Value, cwd: &str) -> bool {
+    let Some(obj) = args.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["workspace", "module_path"] {
+        let Some(q) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|raw| qualified_against(raw, cwd))
+        else {
+            continue;
+        };
+        obj.insert(key.to_string(), Value::String(q));
+        changed = true;
+    }
+    let has_workspace = obj
+        .get("workspace")
+        .and_then(Value::as_str)
+        .is_some_and(|w| !w.trim().is_empty());
+    if tool_name == "execute_math_python" && !has_workspace && std::path::Path::new(cwd).is_dir() {
+        obj.insert(
+            "workspace".to_string(),
             Value::String(cwd.replace('\\', "/").trim_end_matches('/').to_string()),
         );
         changed = true;
@@ -1137,5 +1241,86 @@ mod tests {
             .filter(|d| d.contains("/home/user/chat"))
             .count();
         assert_eq!(chat_entries, 1, "expected one entry, got {dirs:?}");
+    }
+
+    /// The chat's folder is opened to Python without the model asking.
+    #[test]
+    fn python_gets_the_session_folder_as_its_workspace() {
+        let dir = std::env::temp_dir().join(format!("bt-sbx-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().replace('\\', "/");
+
+        let mut args = json!({"code": "result = 1"});
+        assert!(qualify_relative_path_args(
+            "execute_math_python",
+            &mut args,
+            &cwd
+        ));
+        assert_eq!(args["workspace"], cwd.as_str());
+
+        // A null or empty one counts as absent.
+        let mut args = json!({"code": "1", "workspace": null});
+        qualify_relative_path_args("execute_math_python", &mut args, &cwd);
+        assert_eq!(args["workspace"], cwd.as_str());
+
+        // A relative one is made absolute; an absolute one is left alone.
+        let mut args = json!({"code": "1", "workspace": "data"});
+        qualify_relative_path_args("execute_math_python", &mut args, &cwd);
+        assert_eq!(args["workspace"], format!("{cwd}/data"));
+        let mut args = json!({"code": "1", "workspace": "/elsewhere"});
+        assert!(!qualify_relative_path_args(
+            "execute_math_python",
+            &mut args,
+            &cwd
+        ));
+        assert_eq!(args["workspace"], "/elsewhere");
+
+        // wasm_run_module gets its paths qualified but no default mount.
+        let mut args = json!({"module_path": "tool.wasm"});
+        qualify_relative_path_args("wasm_run_module", &mut args, &cwd);
+        assert_eq!(args["module_path"], format!("{cwd}/tool.wasm"));
+        assert!(args.get("workspace").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that does not exist is not mounted by default: kitty-wasm
+    /// would refuse the call, which worked before without a mount.
+    #[test]
+    fn a_missing_session_folder_is_not_mounted() {
+        let mut args = json!({"code": "1"});
+        assert!(!qualify_relative_path_args(
+            "execute_math_python",
+            &mut args,
+            "/definitely/not/a/folder/here"
+        ));
+        assert!(args.get("workspace").is_none());
+    }
+
+    #[test]
+    fn a_workspace_outside_the_sessions_folders_is_caught() {
+        let allowed = vec!["/home/user/chat".to_string()];
+        let inside = json!({"code": "1", "workspace": "/home/user/chat/data"});
+        let outside = json!({"code": "1", "workspace": "/home/user"});
+        assert!(!workspace_outside("execute_math_python", &inside, &allowed));
+        assert!(workspace_outside("execute_math_python", &outside, &allowed));
+        assert!(workspace_outside("wasm_run_module", &outside, &allowed));
+        // No mount, nothing to check.
+        assert!(!workspace_outside(
+            "execute_math_python",
+            &json!({"code": "1"}),
+            &allowed
+        ));
+        // Another server's "workspace" is not a folder.
+        assert!(!workspace_outside(
+            "slack_post",
+            &json!({"workspace": "acme"}),
+            &allowed
+        ));
+
+        let module = json!({"module_path": "/opt/tools/x.wasm"});
+        assert!(module_outside("wasm_run_module", &module, &allowed));
+        let module = json!({"module_path": "/home/user/chat/x.wasm"});
+        assert!(!module_outside("wasm_run_module", &module, &allowed));
     }
 }
