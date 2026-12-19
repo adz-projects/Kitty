@@ -179,6 +179,72 @@ it. Everything else can stay as it is.
 valid UTF-8, decode it with the console's OEM code page rather than replacing
 characters. Nothing in the data needs it yet.
 
+## Revised plan: one shell tool (2026-12-19)
+
+**Built** (same day): `plugins/shell-policy`, the engine's
+`agent/shell_scope.rs`, kitty-tools' single `lean_shell`, and Kitty's
+`approvals::decide_shell` with Settings → Tool permissions → Shell reads.
+
+After the review, `lean_shell` and `lean_shell_ro` become one tool,
+`lean_shell(command, cwd?, timeout_secs?)`. This replaces recommendations 2, 3
+and 7, takes in 1 (for write commands) and 6, and leaves 4, 5, 9 and 10 for
+later.
+
+**Each call is judged, not each name.** The two tools existed because the
+engine classes a tool as writing by its name. A small library,
+`plugins/shell-policy`, now sorts each command:
+
+- **Read**: one command from the OS's read list, with no chaining,
+  redirection, substitution or variables, and none of the options that write
+  or run something else (`find -delete` / `-exec`, `rg --pre`, `tree -o`,
+  `file -C`) or that follow links out of a folder (`grep -R`, `rg -L`,
+  `find -L`, `du -L`, `tree -l`). Its paths are known exactly.
+- **Write**: anything else. Its paths are found in the text as well as they
+  can be (a `/` starts a path only at the start of a word, so `Mozilla/5.0`
+  is not one; `/a:-d` and `/a-d` are switches). A path that depends on a
+  variable (`%TEMP%\x`, `$HOME/x`) can't be judged, so it asks.
+
+The engine, and Kitty as the second check, both use the library.
+
+**Scopes.**
+
+| | Read | Write |
+|---|---|---|
+| The chat's folder, its working folder and every folder it has worked in | runs | runs |
+| Files attached to the chat | runs | asks |
+| The chat's own tool folder (downloads, saved searches) | runs | asks |
+| Anywhere else | the setting decides | asks |
+| Protected places | asks | asks |
+
+- A write outside the chat's folders asks. It is never refused outright.
+  The check sees only what the command line names: `python script.py` can
+  write anywhere, so this is a guardrail, not a sandbox.
+- Settings → Tool permissions → "Read commands can look in": **This chat's
+  folders** (the default: a read elsewhere asks) or **Anywhere I can**.
+  The setting is Kitty's, sent to the engine with its approval policy.
+- Protected, whatever the setting: the engine's data folder, every chat's
+  tool folders but this chat's own, Kitty's settings folder, and `~/.ssh`,
+  `~/.gnupg` and `~/.aws`.
+- A specialist allowed `lean_shell_ro` gets `lean_shell` for reads only: the
+  engine refuses its write commands. `lean_shell_ro` stays the spelling for
+  that grant, and a call by the old name runs as a read-only `lean_shell`
+  call.
+
+**The working folder.** `cwd` defaults to the chat's working folder, which
+the engine fills in.
+
+**Commands for each OS.** kitty-tools writes the description at start-up from
+what the system has: on Windows `cmd`'s `dir`, `type`, `tree`, `where`,
+`findstr`, `fc` and `find`, plus `rg` and Git's Unix tools when they're on
+the PATH; on Linux and macOS `ls`, `cat`, `head`, `tail`, `wc`, `grep`,
+`find`, `stat`, `file`, `du`, plus `tree` and `rg` when installed. `git`
+isn't on the list: a repository's own settings can make `git status` or
+`git diff` run programs.
+
+**Timeouts.** `timeout_secs` (default 30, at most 300) is passed to the
+engine for that call, so the plugin's own message, not the engine's, says
+the command ran out of time.
+
 ## Measurement limits
 
 - Timing: the stored message times are too coarse to measure a call's

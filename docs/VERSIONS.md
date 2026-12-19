@@ -1983,3 +1983,25 @@ Not covered: a page that renders only from an API it calls at runtime
 - **Page response cap.** The page gets 15 s to start answering (the body of a
   large download keeps the client's 30 s), and a timeout now tries the
   archive with what is left of the budget.
+
+## One shell tool (kitty-tools, engine, Kitty)
+
+- **`lean_shell_ro` is gone; `lean_shell` judges each call.** The shared
+  `plugins/shell-policy` library sorts a command into a read (one command
+  from the system's read list, nothing chained or redirected, no write or
+  link-following option) or a write, and finds the paths it reaches. The
+  engine (`agent/shell_scope.rs`) asks instead of refusing: a write outside
+  the chat's folders, a read outside them unless Settings → Tool permissions
+  → Shell reads says anywhere, and anything in a protected folder. Kitty
+  judges the same call again before it answers one itself. kitty-tools is
+  18 tools on desktop.
+- **The description fits the system.** It lists the read commands found at
+  start-up (cmd's own on Windows, plus `rg` and Git's Unix tools on the
+  PATH), so a model on Windows is no longer told to use `grep`.
+- **`cwd` and `timeout_secs`.** The engine fills `cwd` with the chat's
+  folder, so a command no longer runs in Kitty's launch folder;
+  `timeout_secs` (up to 300) replaces the fixed 30 s for a long build.
+- **The locator** (built-in version 3) searches with the shell's listed reads.
+  Its `lean_shell_ro` grant now means the shell for reads only.
+- **Adaptive Pathway:** `lean_shell_ro`'s learned routing is orphaned;
+  `lean_shell` keeps its own.

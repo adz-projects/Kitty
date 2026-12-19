@@ -239,8 +239,8 @@ they run in-process (`transport: "in_process"`), configured through an explicit
 builds them and the engine, and `--verify-manifest` checks the committed
 binaries match their source.
 
-- **`kitty-tools`**: 19 tools on desktop, 17 on Android (no `lean_shell` /
-  `lean_shell_ro`) — workspace, files, Word, Excel, PDF, the download list,
+- **`kitty-tools`**: 18 tools on desktop, 17 on Android (no `lean_shell`)
+  — workspace, files, Word, Excel, PDF, the download list, the shell,
   document handles, image reading — plus 4 visualization tools (table, SVG,
   chart, Mermaid) behind their own toggle. The scratchpad tools are off unless
   `KITTY_SCRATCHPAD_ENABLED` is set; the engine's `plan` tool
@@ -248,6 +248,11 @@ binaries match their source.
   and `_clear` are off the list: the engine clears a chat's downloads after
   24 idle hours. File edits hold a per-file lock (`kitty-doc/src/file_lock.rs`)
   and keep the file's encoding; see `docs/file-tools-review.md`.
+- **`shell-policy`**: a library, not a server. It sorts a `lean_shell`
+  command into a read (one command from the OS read list) or a write and
+  finds the paths it reaches; the engine (`agent/shell_scope.rs`) and Kitty
+  (`approvals::decide_shell`) both judge with it, and kitty-tools writes the
+  shell's description from its read list. See `docs/shell-tools-review.md`.
 - **`kitty-web`**: `lean_web_search`, `lean_web_search_read_chunk`,
   `lean_web_scrape`, `lean_web_find_document`. Firecrawl's search with
   Wikipedia by default (key-free, or with the user's Firecrawl key); Brave

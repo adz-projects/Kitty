@@ -155,8 +155,8 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **19 tools on desktop, 17 on
-  Android** (no `lean_shell` / `lean_shell_ro` there): workspace, 5 file, 3
+  `bigtiny::mcp::ensure_builtin_servers`). **18 tools on desktop, 17 on
+  Android** (no `lean_shell` there): workspace, 5 file, 3
   Word, 2 Excel, 2 PDF, image reading, the download list (`lean_cache_list`:
   each download's path and source URL), 2 document-handle, shell — on by
   default, since they are what makes small models usable as agents — plus
@@ -165,6 +165,28 @@ binaries still match their source (CI runs it). Full detail in
   stays, behind `KITTY_SCRATCHPAD_ENABLED`): the engine's task plan does
   their job. So are the other 3 cache tools (view, delete, clear): the
   readers open a download's path, and the engine does the clearing.
+
+  **One shell tool**, `lean_shell(command, cwd?, timeout_secs?)`, judged per
+  call by **`plugins/shell-policy/`**, a library the engine and Kitty both
+  link (review and plan: `docs/shell-tools-review.md`). A *read* is one
+  command from the system's read list, with nothing chained, redirected or
+  substituted and no write or link-following option (Windows: `dir type tree
+  where findstr fc find`, plus `rg` and Git's Unix tools on the PATH; Unix:
+  `ls cat head tail wc grep find stat file du`, plus `tree`/`rg`; never
+  `git`, whose config can run programs); anything else is a *write*, its
+  paths found in the text. The tool's description lists the reads this
+  system has, written at start-up. A write outside the chat's folders asks
+  (never refused outright); a read outside follows Settings → Tool
+  permissions → Shell reads (this chat's folders, default, or anywhere);
+  the protected folders always ask (the engine's data, other chats' tool
+  folders, Kitty's settings, `~/.ssh`, `~/.gnupg`, `~/.aws`), and the
+  chat's own tool folder and attached files read freely. The engine fills
+  `cwd` with the chat's folder (`agent/sandbox.rs`) and judges in
+  `agent/shell_scope.rs`; Kitty judges again in `approvals::decide_shell`
+  and offers no "Always allow" for a call that reached outside. A
+  specialist allowed `lean_shell_ro` gets the shell's reads only, and a
+  call by that old name runs as one. `timeout_secs` is 30 by default, 300
+  at most.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
@@ -268,7 +290,8 @@ engine-managed) and why mixing them is a bug.
 - **Approvals** (`approvals.rs`, `lifecycle/app_events.rs`,
   `stores/approvalStore.ts`, `ApprovalModal`) — the engine pauses on tool
   calls; Kitty answers the safe ones itself (file operations inside the chat's
-  granted folders, shell commands that are not security-sensitive) and puts the
+  granted folders, shell commands that stay within the chat's folders and are
+  not security-sensitive) and puts the
   rest in front of the user: inline in the chat if it is on screen, a blocking
   dialog in whichever window is, the overlay summoned if none is, plus a
   notification. "Always allow" is scoped (the command's first two words for a
