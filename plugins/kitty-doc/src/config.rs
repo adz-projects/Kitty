@@ -35,6 +35,10 @@ use crate::paths::{ALLOWED_DIRS_ENV, ALLOWED_DIRS_FILE_ENV, PLUGIN_HOME_ENV};
 
 /// The variable that turns on the three visualization tools.
 pub const VIZ_ENABLED_ENV: &str = "KITTY_VIZ_ENABLED";
+/// `1` advertises the four scratchpad tools. Off by default: the engine's
+/// task plan (`plan`) does their one useful job, and four tools cost every
+/// prompt ~400 tokens for a store models rarely used.
+pub const SCRATCHPAD_ENABLED_ENV: &str = "KITTY_SCRATCHPAD_ENABLED";
 
 /// Everything this server reads from its host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +57,8 @@ pub struct InProcessConfig {
     pub allowed_dirs_file: Option<PathBuf>,
     /// Whether the three visualization tools are advertised.
     pub viz_enabled: bool,
+    /// Whether the four scratchpad tools are advertised.
+    pub scratchpad_enabled: bool,
 }
 
 /// The hidden argument the engine names a call's chat with (the engine's
@@ -131,6 +137,7 @@ impl InProcessConfig {
             allowed_dirs,
             allowed_dirs_file: non_empty(ALLOWED_DIRS_FILE_ENV).map(PathBuf::from),
             viz_enabled: get(VIZ_ENABLED_ENV).as_deref() == Some("1"),
+            scratchpad_enabled: get(SCRATCHPAD_ENABLED_ENV).as_deref() == Some("1"),
         }
     }
 
@@ -255,6 +262,7 @@ mod tests {
             (ALLOWED_DIRS_ENV, dirs.to_str().unwrap()),
             (ALLOWED_DIRS_FILE_ENV, "grants.json"),
             (VIZ_ENABLED_ENV, "1"),
+            (SCRATCHPAD_ENABLED_ENV, "1"),
         ]));
         assert_eq!(
             config,
@@ -263,6 +271,7 @@ mod tests {
                 allowed_dirs: vec![a, b],
                 allowed_dirs_file: Some(PathBuf::from("grants.json")),
                 viz_enabled: true,
+                scratchpad_enabled: true,
                 chat: None,
             }
         );
@@ -275,6 +284,7 @@ mod tests {
         assert!(config.allowed_dirs.is_empty());
         assert!(config.allowed_dirs_file.is_none());
         assert!(!config.viz_enabled);
+        assert!(!config.scratchpad_enabled);
     }
 
     #[tokio::test]

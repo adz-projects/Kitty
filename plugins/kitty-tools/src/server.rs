@@ -585,12 +585,23 @@ impl Default for KittyToolsServer {
     }
 }
 
+/// The scratchpad's tools, advertised only when the configuration asks for
+/// them (`InProcessConfig::scratchpad_enabled`).
+pub const SCRATCHPAD_TOOLS: [&str; 4] = [
+    "lean_scratchpad_delete",
+    "lean_scratchpad_get",
+    "lean_scratchpad_list",
+    "lean_scratchpad_set",
+];
+
 impl KittyToolsServer {
-    /// Assembles the router from three pieces: the 24 always-on `lean_*`
-    /// local-machine tools; `lean_shell` and `lean_shell_ro`, included on
-    /// every platform except Android (see `shell_tool_router`'s doc comment);
-    /// and the 4 visualization tools, included only when the configuration
-    /// enables them. Web search lives in `kitty-web`.
+    /// Assembles the router from three pieces: the 20 always-on `lean_*`
+    /// local-machine tools (24 with the scratchpad's 4, which only a
+    /// configuration that asks for them keeps); `lean_shell` and
+    /// `lean_shell_ro`, included on every platform except Android (see
+    /// `shell_tool_router`'s doc comment); and the 4 visualization tools,
+    /// included only when the configuration enables them. Web search lives in
+    /// `kitty-web`.
     /// Per the base plan: "remove tools from the router at startup rather
     /// than registering them and failing at call time" — env/platform is
     /// fixed for the process lifetime and BigTiny restarts this server
@@ -612,6 +623,11 @@ impl KittyToolsServer {
         }
         if config.viz_enabled {
             router += Self::viz_tool_router();
+        }
+        if !config.scratchpad_enabled {
+            for name in SCRATCHPAD_TOOLS {
+                router.remove_route(name);
+            }
         }
         Self {
             tool_router: router,
@@ -1554,6 +1570,22 @@ mod tests {
             ..Default::default()
         });
         let without = super::KittyToolsServer::with_config(InProcessConfig::default());
+        assert!(!without
+            .tool_names()
+            .iter()
+            .any(|n| n.starts_with("lean_scratchpad")));
+        let scratch = super::KittyToolsServer::with_config(InProcessConfig {
+            scratchpad_enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            scratch
+                .tool_names()
+                .iter()
+                .filter(|n| n.starts_with("lean_scratchpad"))
+                .count(),
+            4
+        );
         assert!(with
             .tool_names()
             .iter()

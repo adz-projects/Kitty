@@ -54,10 +54,6 @@ const ALWAYS_ON_TOOLS: &[&str] = &[
     "lean_pdf_read_outline",
     "lean_pdf_read_text",
     "lean_read_image",
-    "lean_scratchpad_delete",
-    "lean_scratchpad_get",
-    "lean_scratchpad_list",
-    "lean_scratchpad_set",
     // Compiled out on Android — `server.rs` gates the registration with the
     // same `cfg`, because an app-sandbox shell backed by toybox isn't a
     // useful `lean_shell` for a model to drive. The gate has to be repeated
