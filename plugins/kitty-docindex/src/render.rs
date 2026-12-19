@@ -548,6 +548,15 @@ pub fn parse_target(doc: &Document, target: &str) -> Result<Target, String> {
     if t.eq_ignore_ascii_case("next") {
         return Ok(Target::Next);
     }
+    // Normalize spaces around hyphens/en-dashes so `"p12 - p15"` and
+    // `"s2 - s5"` parse cleanly instead of splitting into invalid token `"-"`.
+    let t = t
+        .replace(" - ", "-")
+        .replace(" – ", "-")
+        .replace(" -", "-")
+        .replace("- ", "-")
+        .replace(" –", "-")
+        .replace("– ", "-");
     let mut items = Vec::new();
     for part in t.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
         let lower = part.to_lowercase();

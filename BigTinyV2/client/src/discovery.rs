@@ -33,7 +33,10 @@ use crate::paths;
 /// How long to wait for a spawned daemon to publish a handshake once it has
 /// exited, or would have to: another engine may hold the data folder and be
 /// about to publish (the daemon refuses to start beside it).
-const READINESS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Exceeds the daemon's 30 s `handshake_keeper` interval so a transient 3 s
+/// health probe timeout never ends in `ReadinessTimeout` while a live engine
+/// is running.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long to wait while the daemon we spawned is still running. A cold
 /// start can be slow: one start spent 48 s in its retention pass, the client
 /// gave up at 15 s, released the spawn lock, and the next attach started a
@@ -136,9 +139,13 @@ pub fn pid_is_live_daemon(pid: u32) -> bool {
     );
     sys.process(Pid::from_u32(pid))
         .map(|p| {
-            p.name()
-                .to_string_lossy()
-                .contains(paths::DAEMON_PROCESS_NAME_FRAGMENT)
+            let name = p.name().to_string_lossy();
+            if cfg!(windows) {
+                name.to_ascii_lowercase()
+                    .contains(&paths::DAEMON_PROCESS_NAME_FRAGMENT.to_ascii_lowercase())
+            } else {
+                name.contains(paths::DAEMON_PROCESS_NAME_FRAGMENT)
+            }
         })
         .unwrap_or(false)
 }
@@ -170,7 +177,14 @@ async fn validate(client: &reqwest::Client, handshake: &Handshake) -> Option<Str
     if !pid_is_live_daemon(handshake.pid) {
         return None;
     }
-    let base_url = format!("http://{}:{}", handshake.host, handshake.port);
+    let host = if handshake.host == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else if handshake.host.contains(':') && !handshake.host.starts_with('[') {
+        format!("[{}]", handshake.host)
+    } else {
+        handshake.host.clone()
+    };
+    let base_url = format!("http://{host}:{}", handshake.port);
     let health = probe_health(client, &base_url).await?;
     match health.instance_id.as_deref() {
         Some(id) if id == handshake.instance_id => Some(base_url),

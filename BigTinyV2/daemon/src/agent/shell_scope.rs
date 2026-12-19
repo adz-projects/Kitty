@@ -36,8 +36,16 @@ pub const SHELL_READ_GRANT: &str = "lean_shell_ro";
 
 /// The longest `timeout_secs` the tool takes (kitty-tools clamps the same).
 const MAX_TIMEOUT_SECS: u64 = 300;
+/// Default `timeout_secs` when omitted by the caller.
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Added to a call's own timeout so the tool, not the engine, reports it.
 const TIMEOUT_MARGIN: Duration = Duration::from_secs(10);
+
+/// Pre-joined list of read commands available on this host's PATH.
+static READ_LIST: Lazy<String> = Lazy::new(|| {
+    shell_policy::available_read_programs(Os::current(), std::env::var("PATH").ok().as_deref())
+        .join(", ")
+});
 
 /// On Windows, whether Git's `find` is ahead of Windows' on the PATH.
 static UNIX_FIND: Lazy<bool> = Lazy::new(|| {
@@ -131,10 +139,28 @@ pub fn session_scope(
 }
 
 /// Judge one `lean_shell` call: its `command`, run in its `cwd`.
+///
+/// On Windows, when the command starts with `find`, judge it under both
+/// Windows `find` and Git's Unix `find` and keep the stricter result, because
+/// the engine and the MCP child can have different `PATH` ordering.
 pub fn judge(args: &Value, scope: &Scope) -> Judgement {
     let command = args.get("command").and_then(Value::as_str).unwrap_or("");
     let cwd = args.get("cwd").and_then(Value::as_str);
-    shell_policy::judge(command, cwd, scope, Os::current(), *UNIX_FIND)
+    let os = Os::current();
+    let primary = shell_policy::judge(command, cwd, scope, os, *UNIX_FIND);
+    if os == Os::Windows {
+        let first = command.split_whitespace().next().unwrap_or("");
+        if first.eq_ignore_ascii_case("find") || first.eq_ignore_ascii_case("find.exe") {
+            let alt = shell_policy::judge(command, cwd, scope, os, !*UNIX_FIND);
+            if alt.concerns.len() > primary.concerns.len()
+                || (alt.needs_person() && !primary.needs_person())
+                || (alt.kind == Kind::Write && primary.kind == Kind::Read)
+            {
+                return alt;
+            }
+        }
+    }
+    primary
 }
 
 /// The result for a write command in a run allowed only the shell's reads.
@@ -145,9 +171,9 @@ pub fn reads_only_refusal(j: &Judgement) -> String {
         .unwrap_or("it is not one of the read commands");
     format!(
         "Tool {SHELL_TOOL} refused: this run may use the shell only to read, and this command \
-         does not pass as a read ({why}). Use one read command on its own: {}.",
-        shell_policy::available_read_programs(Os::current(), std::env::var("PATH").ok().as_deref())
-            .join(", ")
+         does not pass as a read ({why}). Use one read command on its own: {}. \
+         To read a file directly, prefer `lean_file_read`.",
+        *READ_LIST
     )
 }
 
@@ -156,13 +182,36 @@ pub fn is_write(j: &Judgement) -> bool {
     j.kind == Kind::Write
 }
 
-/// The engine-side timeout for a call that asked for `timeout_secs`: the
-/// tool's own limit plus a margin, so the tool reports the timeout itself.
+/// The engine-side timeout for a call: the requested `timeout_secs` (or the
+/// tool's 30 s default when omitted) plus a margin, so the tool reports the
+/// timeout itself with its own hint.
 pub fn call_timeout(args: &Value) -> Option<Duration> {
-    let secs = match args.get("timeout_secs")? {
-        Value::Number(n) => n.as_u64()?,
-        Value::String(s) => s.trim().parse().ok()?,
-        _ => return None,
+    let secs = match args.get("timeout_secs") {
+        None | Some(Value::Null) => DEFAULT_TIMEOUT_SECS,
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                u
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+                f.ceil() as u64
+            } else {
+                DEFAULT_TIMEOUT_SECS
+            }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| f.ceil() as u64)
+                })
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        }
+        _ => DEFAULT_TIMEOUT_SECS,
     };
     Some(Duration::from_secs(secs.clamp(1, MAX_TIMEOUT_SECS)) + TIMEOUT_MARGIN)
 }
@@ -222,6 +271,13 @@ mod tests {
             call_timeout(&json!({"timeout_secs": 9999})),
             Some(Duration::from_secs(310))
         );
-        assert_eq!(call_timeout(&json!({})), None);
+        assert_eq!(
+            call_timeout(&json!({"timeout_secs": 45.2})),
+            Some(Duration::from_secs(56))
+        );
+        assert_eq!(
+            call_timeout(&json!({})),
+            Some(Duration::from_secs(40))
+        );
     }
 }

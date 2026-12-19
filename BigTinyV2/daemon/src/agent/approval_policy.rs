@@ -78,11 +78,16 @@ impl ApprovalPolicy {
     }
 
     /// The shell command a call carries, if any.
-    fn command(args: &Value) -> Option<&str> {
+    pub fn command(args: &Value) -> Option<&str> {
         ["command", "cmd", "script"]
             .iter()
             .find_map(|k| args.get(*k).and_then(Value::as_str))
             .filter(|c| !c.trim().is_empty())
+    }
+
+    /// Whether a call carries a shell command matching `shell_sensitive_pattern`.
+    pub fn is_sensitive_shell(&self, args: &Value) -> bool {
+        Self::command(args).is_some_and(|cmd| self.sensitive.as_ref().is_some_and(|re| re.is_match(cmd)))
     }
 
     /// Whether the rule allows this call without the decision model's view:
@@ -151,6 +156,11 @@ impl ApprovalPolicies {
             .map(Arc::new);
         self.cache.insert(app_id.to_string(), loaded.clone());
         loaded
+    }
+
+    /// Evict an app's cached policy (e.g. on purge).
+    pub fn evict(&self, app_id: &str) {
+        self.cache.remove(app_id);
     }
 
     /// Replace (or with `None`, remove) an app's policy.

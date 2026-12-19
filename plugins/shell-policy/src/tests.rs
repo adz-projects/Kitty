@@ -467,3 +467,117 @@ fn on_path_finds_a_program_in_a_folder() {
     assert!(!on_path("grep", U, Some(&p)));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --- bigtinyv3 security & regression tests ---------------------------------
+
+#[test]
+fn windows_rooted_backslash_drive_change_ps_vars_and_tilde_ask() {
+    let s = win_scope();
+    for cmd in [
+        r"del /s /q \Users\x\Documents\*",
+        r"del \Users\x\a.txt",
+        r#"powershell -NoProfile -Command "Remove-Item -Recurse $env:USERPROFILE\Documents""#,
+        r#"powershell -NoProfile -Command "Remove-Item -Recurse ~\Documents""#,
+        r"cd /d D: & del /q *",
+        r"D: & del /q *",
+        r"cd %USERPROFILE% & del *",
+        r"cd & del *",
+        r"robocopy . . /log:C:\Users\me\Desktop\out.txt",
+        r"del a.txt=C:\Users\me\secret.txt",
+        r"copy a.txt+C:\Users\me\.ssh\id_rsa out.txt",
+        r#"cmd /c "C:\chats\c1\a.txt & type C:\Users\me\.ssh\id_rsa""#,
+        r"del C:\chats\c1\a.txt,C:\Users\me\file.txt",
+        r"del .^.\.^.\secret.txt",
+        r"curl file:///C:/Users/me/.ssh/id_rsa",
+    ] {
+        let j = judge(cmd, WCWD, &s, W, false);
+        assert!(j.needs_person(), "{cmd:?} should ask, got {j:?}");
+    }
+    // Python slices/colons inside a quoted script must not false-positive as drives.
+    assert!(!judge(r#"python -c "if x: print(s[1:2])""#, WCWD, &s, W, false).needs_person());
+}
+
+#[test]
+fn cmd_delimiters_findstr_switches_and_where_vars_are_caught() {
+    let s = win_scope();
+    let mut anywhere = win_scope();
+    anywhere.read_anywhere = true;
+    for cmd in [
+        r"type a.txt,C:\Users\me\.ssh\id_rsa",
+        r"dir /b a.txt;C:\Users\me\.ssh\id_rsa",
+        r"findstr /f:list.txt foo",
+        r#"findstr "/f:list.txt" foo"#,
+        r"findstr -f:list.txt foo",
+        r#"findstr /d:"C:\Users\me\.ssh" foo *"#,
+        r"findstr -d:C:\Users\me\.ssh foo *",
+        r#"where "/r" C:\Users\me\.ssh *"#,
+        r"where $USERPROFILE:*",
+    ] {
+        let j = judge(cmd, WCWD, &anywhere, W, false);
+        assert!(j.needs_person(), "{cmd:?} should ask, got {j:?}");
+    }
+    // Quoted multi-word findstr pattern with comma/equals stays a read.
+    assert_eq!(as_read(r#"findstr "a=1, b" notes.txt"#, W, false).unwrap().paths, vec!["notes.txt"]);
+    // Second /c:"..." stays a pattern, not a ReadOutside path.
+    assert_eq!(
+        as_read(r#"findstr /c:"a b" /c:"c d" notes.txt"#, W, false).unwrap().paths,
+        vec!["notes.txt"]
+    );
+    // Single-quoted Windows Git reader path is parsed properly.
+    assert!(judge(r"cat 'a b' 'C:/Users/me/.ssh/id_rsa'", WCWD, &anywhere, W, false).needs_person());
+    // MSYS2 POSIX drive path & trailing dot & ADS.
+    assert!(judge("cat /c/Users/me/.ssh/id_rsa", WCWD, &anywhere, W, false).needs_person());
+    assert!(judge(r"type C:\Users\me\.ssh.\id_rsa", WCWD, &anywhere, W, false).needs_person());
+    assert!(judge(r"type C:\Users\me\.ssh\id_rsa::$DATA", WCWD, &anywhere, W, false).needs_person());
+    // `[s]sh` glob on Windows.
+    assert!(judge("cat C:/Users/me/.[s]sh/id_rsa", WCWD, &anywhere, W, false).needs_person());
+    // Recursive read over user home reaches protected `.ssh`.
+    assert!(judge(r"dir /s C:\Users\me", WCWD, &anywhere, W, false).needs_person());
+    // Normal read inside chat still works.
+    assert!(!judge("type notes.txt", WCWD, &s, W, false).needs_person());
+}
+
+#[test]
+fn unix_brace_wildcard_cd_options_and_single_quoted_regexes() {
+    let mut u = unix_scope();
+    u.read_anywhere = true;
+    for cmd in [
+        "cat /home/me/chats/c1/*/../../etc/passwd",
+        "cat /home/me/*/.ssh/id_rsa",
+        "cat /home/me/chats/c1/{a,../../etc/passwd}",
+        "cd; rm -rf Documents",
+        "cd -; rm -rf *",
+        "cd $HOME; rm -rf *",
+        "rm '.'./secret",
+        "grep -iefoo /home/me/.ssh/id_rsa",
+        "grep -if /home/me/.ssh/id_rsa a.txt",
+        "grep --color foo /home/me/.ssh/id_rsa",
+        "rg --files /home/me/.ssh",
+        "find -P /home/me/.ssh",
+        "ls -R /home/me",
+        "curl file:///home/me/.ssh/id_rsa",
+    ] {
+        let j = judge(cmd, UCWD, &u, U, false);
+        assert!(j.needs_person(), "{cmd:?} should ask, got {j:?}");
+    }
+    for cmd in [
+        "tree -ao out.txt",
+        "tree -oout.txt",
+        "file -bC",
+        "file -bf list.txt",
+        "file -L link",
+        "stat -L link",
+        "du -H link",
+        "ls -H link",
+    ] {
+        assert!(as_read(cmd, U, false).is_err(), "{cmd:?} should not pass as read");
+    }
+    // Single-quoted regex metacharacters on Unix pass as reads.
+    assert_eq!(read("rg 'foo|bar' src", U).paths, vec!["src"]);
+    assert_eq!(read("grep -E '^(a|b)$' a.txt", U).paths, vec!["a.txt"]);
+    assert_eq!(read("rg 'a{2,4}' src", U).paths, vec!["src"]);
+    // `--after-context` and `--before-context` on `rg`.
+    assert_eq!(read("rg --after-context 3 /api/v1 src", U).paths, vec!["src"]);
+    // `within("/", ...)` works on Unix.
+    assert!(within("/", "/etc/passwd", U));
+}

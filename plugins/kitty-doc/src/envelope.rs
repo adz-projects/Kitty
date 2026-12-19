@@ -165,6 +165,9 @@ pub fn similar_names_hint(path: &std::path::Path) -> Option<String> {
         wanted = dir.file_name()?.to_string_lossy().into_owned();
         dir = dir.parent()?;
     }
+    if !crate::paths::path_within_allowed(dir) {
+        return None;
+    }
     let entries = std::fs::read_dir(dir).ok()?;
     let want = wanted.to_lowercase();
     let mut scored: Vec<(f64, String)> = entries

@@ -33,11 +33,19 @@ impl Drop for FileGuard {
     }
 }
 
-/// The key two spellings of one file share: separators unified, and on
-/// Windows, whose file names ignore case, case-folded.
+/// The key two spellings of one file share: normalized (`.`/`..` folded),
+/// canonicalized when the file/parent exists (handles symlinks/junctions/8.3),
+/// verbatim `\\?\` stripped, separators unified, and case-folded on Windows.
 fn key(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy().replace('\\', "/");
+    let resolved = crate::paths::resolve(&path.to_string_lossy());
+    let real = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let mut s = real.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
+        if let Some(rest) = s.strip_prefix("//?/UNC/") {
+            s = format!("//{rest}");
+        } else if let Some(rest) = s.strip_prefix("//?/") {
+            s = rest.to_string();
+        }
         PathBuf::from(s.to_lowercase())
     } else {
         PathBuf::from(s)

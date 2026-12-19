@@ -44,8 +44,25 @@ fn target_paths(args: &Value) -> Vec<&str> {
     let mut out: Vec<&str> = [
         "path",
         "file_path",
-        "output_path",
+        "directory",
+        "dir",
+        "folder",
+        "src",
+        "source",
+        "source_path",
+        "target",
+        "target_path",
+        "dest",
+        "dest_path",
         "destination",
+        "from",
+        "to",
+        "output_path",
+        "input_path",
+        "filename",
+        "filepath",
+        "cwd",
+        "working_dir",
         "workspace",
         "module_path",
     ]
@@ -59,6 +76,13 @@ fn target_paths(args: &Value) -> Vec<&str> {
     out
 }
 
+fn command_arg(args: &Value) -> Option<&str> {
+    ["command", "cmd", "script"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .filter(|c| !c.trim().is_empty())
+}
+
 /// Commands whose blast radius (remote access, destructive filesystem or
 /// network changes, privilege escalation) is too high to run unattended just
 /// because shell is not sandboxed anyway. Matched against the whole command,
@@ -68,22 +92,25 @@ pub(crate) const SECURITY_SENSITIVE_PATTERN: &str = concat!(
     r"(?i)",
     // Remote access, privilege, permissions, network, power.
     r"\b(ssh|scp|sftp|sudo|su|runas|chmod|chown|icacls|takeown|cacls|netsh|iptables|",
-    r"shutdown|format|diskpart|nc|ncat|telnet|taskkill|schtasks|bcdedit|vssadmin|cipher|",
+    r"shutdown|diskpart|nc|ncat|telnet|taskkill|schtasks|bcdedit|vssadmin|cipher|",
     r"Stop-Computer|Restart-Computer|Set-ExecutionPolicy)\b",
+    // Disk formatting (not `--format=...` or `.format()`).
+    r"|\bformat(?:\.com)?\s+[a-zA-Z]:",
     // Unix recursive or forced removal, in any flag order or spelling.
     r"|\brm\s+(?:-\S*\s+)*-\S*[rRf]",
     r"|\brm\s+--(?:recursive|force)\b",
-    // Windows deletion: del/erase with any switch, rd/rmdir /s,
-    // PowerShell Remove-Item (and its aliases) recursive or forced.
-    r"|\b(del|erase)\s+(?:\S+\s+)*?/[sqfSQF]\b",
-    r"|\b(rd|rmdir)\s+(?:\S+\s+)*?/[sS]\b",
+    // Windows deletion: del/erase with any switch (spaced or attached),
+    // rd/rmdir /s, PowerShell Remove-Item (and its aliases) recursive or forced.
+    r"|\b(del|erase)(?:\s+(?:\S+\s+)*?|\S*)/[sqfSQF]\b",
+    r"|\b(del|erase)\s+[^|;&]*-(Recurse|Force)\b",
+    r"|\b(rd|rmdir)(?:\s+(?:\S+\s+)*?|\S*)/[sS]\b",
     r"|\b(Remove-Item|ri)\b[^|;&]*-(Recurse|Force)\b",
     r"|\b(reg)\s+(delete|add|import)\b",
     // Downloads to disk.
-    r"|\bcurl\b[^|;&]*\s-[a-zA-Z]*[oO]\b|\bwget\b[^|;&]*\s-O\b",
+    r"|\bcurl\b[^|;&]*\s(?:-[a-zA-Z]*[oO]\S*|--output(?:=|\s))|\bwget\b[^|;&]*\s(?:-O\S*|--output-document)",
     r"|\b(Invoke-WebRequest|iwr|Start-BitsTransfer|certutil)\b[^|;&]*(-OutFile|-urlcache|Destination)",
     // Encoded or hidden PowerShell.
-    r"|\b(powershell|pwsh)(\.exe)?\b[^|;&]*\s-(e|ec|enc|encodedcommand)\b",
+    r"|\b(powershell|pwsh)(\.exe)?\b[^|;&]*\s-(e|en|ec|enc|encodedcommand)\b",
 );
 
 fn security_sensitive(command: &str) -> bool {
@@ -95,8 +122,7 @@ fn security_sensitive(command: &str) -> bool {
 /// A tool's own cache (`.../Block/goose/cache/...`, a legacy path some
 /// scrapers still use): its working storage, not a file saved for the user.
 fn is_internal_tool_cache_path(target: &str) -> bool {
-    target
-        .replace('\\', "/")
+    lexical_normalize(Path::new(&target.replace('\\', "/")))
         .to_ascii_lowercase()
         .split('/')
         .collect::<Vec<_>>()
@@ -190,7 +216,7 @@ pub fn decide(args: &Value, dirs: Option<&[String]>) -> Decision {
             };
         };
         let bases: Vec<&String> = dirs.iter().filter(|d| !d.is_empty()).collect();
-        if !bases.is_empty() && !bases.iter().any(|base| path_within_dir(base, path)) {
+        if bases.is_empty() || !bases.iter().any(|base| path_within_dir(base, path)) {
             return Decision::Prompt {
                 warning: format!(
                     "A file operation wants to reach outside this chat's folders ({path})."
@@ -198,7 +224,7 @@ pub fn decide(args: &Value, dirs: Option<&[String]>) -> Decision {
             };
         }
     }
-    if let Some(command) = args.get("command").and_then(|c| c.as_str()) {
+    if let Some(command) = command_arg(args) {
         if security_sensitive(command) {
             return Decision::Prompt {
                 warning: format!(
@@ -218,11 +244,24 @@ pub(crate) const SHELL_TOOLS: [&str; 2] = ["lean_shell", "lean_shell_ro"];
 /// folders, `~/.ssh` and the like): Kitty's own settings folder. Sent to the
 /// engine with the approval policy, and used by [`judge_shell`].
 pub(crate) fn kitty_protected_paths() -> Vec<String> {
-    crate::config::config_dir()
-        .ok()
-        .map(|d| d.to_string_lossy().replace('\\', "/"))
-        .into_iter()
-        .collect()
+    static PATHS: OnceLock<Vec<String>> = OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            crate::config::config_dir()
+                .ok()
+                .map(|d| d.to_string_lossy().replace('\\', "/"))
+                .into_iter()
+                .collect()
+        })
+        .clone()
+}
+
+fn unix_find_cached() -> bool {
+    static FIND: OnceLock<bool> = OnceLock::new();
+    *FIND.get_or_init(|| {
+        shell_policy::Os::current() == shell_policy::Os::Windows
+            && shell_policy::unix_find_first(std::env::var("PATH").ok().as_deref())
+    })
 }
 
 /// A shell call judged against the chat's folders as the engine judges it
@@ -285,47 +324,120 @@ pub(crate) fn judge_shell(
         home,
     };
     let os = shell_policy::Os::current();
-    let unix_find = os == shell_policy::Os::Windows
-        && shell_policy::unix_find_first(std::env::var("PATH").ok().as_deref());
-    shell_policy::judge(
-        args.get("command").and_then(Value::as_str).unwrap_or(""),
-        args.get("cwd").and_then(Value::as_str),
-        &scope,
-        os,
-        unix_find,
-    )
+    let unix_find = unix_find_cached();
+    let command = command_arg(args).unwrap_or("");
+    let cwd = args.get("cwd").and_then(Value::as_str);
+    let primary = shell_policy::judge(command, cwd, &scope, os, unix_find);
+    if os == shell_policy::Os::Windows {
+        let first = command.split_whitespace().next().unwrap_or("");
+        if first.eq_ignore_ascii_case("find") || first.eq_ignore_ascii_case("find.exe") {
+            let alt = shell_policy::judge(command, cwd, &scope, os, !unix_find);
+            if alt.concerns.len() > primary.concerns.len()
+                || (alt.needs_person() && !primary.needs_person())
+                || (alt.kind == shell_policy::Kind::Write
+                    && primary.kind == shell_policy::Kind::Read)
+            {
+                return alt;
+            }
+        }
+    }
+    primary
 }
 
 /// [`decide`] for a shell call: where the command reaches, then whether it
 /// is security-sensitive. `grants` is `None` when the chat's folders could
-/// not be read.
+/// not be read. Returns `(decision, judgement_needs_person)`.
 pub fn decide_shell(
     args: &Value,
     grants: Option<&Value>,
     read_anywhere: bool,
     protected_extra: &[String],
-) -> Decision {
-    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+) -> (Decision, bool) {
+    let command = command_arg(args).unwrap_or("");
     let Some(grants) = grants else {
-        return Decision::Prompt {
-            warning: "Kitty could not read this chat's folders, so it cannot tell where this \
-                      command reaches."
-                .to_string(),
-        };
+        return (
+            Decision::Prompt {
+                warning: "Kitty could not read this chat's folders, so it cannot tell where this \
+                          command reaches."
+                    .to_string(),
+            },
+            true,
+        );
     };
-    if let Some(reason) = judge_shell(args, grants, read_anywhere, protected_extra).reason() {
-        return Decision::Prompt {
-            warning: format!("\"{command}\" needs your say-so: {reason}."),
-        };
+    let judgement = judge_shell(args, grants, read_anywhere, protected_extra);
+    if let Some(reason) = judgement.reason() {
+        return (
+            Decision::Prompt {
+                warning: format!("\"{command}\" needs your say-so: {reason}."),
+            },
+            true,
+        );
     }
     if security_sensitive(command) {
-        return Decision::Prompt {
-            warning: format!(
-                "\"{command}\" looks security-sensitive and needs your say-so before it runs."
-            ),
-        };
+        return (
+            Decision::Prompt {
+                warning: format!(
+                    "\"{command}\" looks security-sensitive and needs your say-so before it runs."
+                ),
+            },
+            false,
+        );
     }
-    Decision::Allow
+    (Decision::Allow, false)
+}
+
+/// Whether "Always allow" is safe to offer for this tool call (never for
+/// interpreters/wrappers, chained commands, or security-sensitive shell calls).
+pub fn can_always_allow_call(tool_name: &str, args: &Value) -> bool {
+    if is_always_ask(tool_name) {
+        return false;
+    }
+    if !SHELL_TOOLS.contains(&tool_name) {
+        return true;
+    }
+    let Some(command) = command_arg(args) else {
+        return false;
+    };
+    if security_sensitive(command)
+        || command
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '\n' | '\r'))
+        || command.contains("$(")
+    {
+        return false;
+    }
+    let first = command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let base = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&first)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".com")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat");
+    !matches!(
+        base,
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "python"
+            | "python3"
+            | "node"
+            | "deno"
+            | "bun"
+            | "perl"
+            | "ruby"
+            | "wscript"
+            | "cscript"
+    )
 }
 
 /// What "Always allow" would cover for this call (decision #8): the tool,
@@ -364,8 +476,10 @@ pub fn always_scope(tool_name: &str, args: &Value) -> AlwaysScope {
     let json_prefix = serde_json::to_string(&prefix).unwrap_or_default();
     let json_prefix = json_prefix.strip_suffix('"').unwrap_or(&json_prefix);
     AlwaysScope {
+        // Restrict trailing arguments so `git status` never matches
+        // `git status && ssh box` or `git status; rm -rf /`.
         args_pattern: Some(format!(
-            r#""command":{}(?:"|\s|\\[nt])"#,
+            r#""command":{}(?:"|(?:\s|\\[nt])[^"&|;<>`\n\r]*(?:"$|"[^a-zA-Z]|$))"#,
             regex::escape(json_prefix)
         )),
         label: format!("{prefix} …"),
@@ -418,16 +532,16 @@ mod tests {
     fn a_shell_read_in_the_chat_runs_and_one_outside_follows_the_setting() {
         let inside = shell("dir /b", "C:/Chats/one");
         assert_eq!(
-            decide_shell(&inside, Some(&grants()), false, &[]),
+            decide_shell(&inside, Some(&grants()), false, &[]).0,
             Decision::Allow
         );
         let outside = shell("dir /b", "C:/Windows");
         assert!(matches!(
-            decide_shell(&outside, Some(&grants()), false, &[]),
+            decide_shell(&outside, Some(&grants()), false, &[]).0,
             Decision::Prompt { warning } if warning.contains("reads outside")
         ));
         assert_eq!(
-            decide_shell(&outside, Some(&grants()), true, &[]),
+            decide_shell(&outside, Some(&grants()), true, &[]).0,
             Decision::Allow
         );
         // The chat's own tool folder and attached files are readable.
@@ -436,12 +550,12 @@ mod tests {
             "C:/Chats/one",
         );
         assert_eq!(
-            decide_shell(&store, Some(&grants()), false, &[]),
+            decide_shell(&store, Some(&grants()), false, &[]).0,
             Decision::Allow
         );
         let attached = shell("type D:/Docs/report.pdf", "C:/Chats/one");
         assert_eq!(
-            decide_shell(&attached, Some(&grants()), false, &[]),
+            decide_shell(&attached, Some(&grants()), false, &[]).0,
             Decision::Allow
         );
     }
@@ -451,7 +565,7 @@ mod tests {
     fn a_shell_write_outside_and_a_protected_read_ask_even_reading_anywhere() {
         let write = shell("copy notes.txt D:/Docs/notes.txt", "C:/Chats/one");
         assert!(matches!(
-            decide_shell(&write, Some(&grants()), true, &[]),
+            decide_shell(&write, Some(&grants()), true, &[]).0,
             Decision::Prompt { warning } if warning.contains("may change files")
         ));
         let other_chat = shell(
@@ -459,18 +573,18 @@ mod tests {
             "C:/Chats/one",
         );
         assert!(matches!(
-            decide_shell(&other_chat, Some(&grants()), true, &[]),
+            decide_shell(&other_chat, Some(&grants()), true, &[]).0,
             Decision::Prompt { warning } if warning.contains("protected")
         ));
         let settings = shell("type C:/Kitty/config.json", "C:/Chats/one");
         assert!(matches!(
-            decide_shell(&settings, Some(&grants()), true, &["C:/Kitty".into()]),
+            decide_shell(&settings, Some(&grants()), true, &["C:/Kitty".into()]).0,
             Decision::Prompt { .. }
         ));
         // A write inside the chat's folder runs.
         let local = shell("copy a.txt b.txt", "C:/Chats/one");
         assert_eq!(
-            decide_shell(&local, Some(&grants()), false, &[]),
+            decide_shell(&local, Some(&grants()), false, &[]).0,
             Decision::Allow
         );
     }
@@ -478,7 +592,7 @@ mod tests {
     #[test]
     fn a_shell_call_without_the_chat_s_folders_asks() {
         assert!(matches!(
-            decide_shell(&shell("dir", "C:/Chats/one"), None, true, &[]),
+            decide_shell(&shell("dir", "C:/Chats/one"), None, true, &[]).0,
             Decision::Prompt { .. }
         ));
     }
@@ -595,11 +709,11 @@ mod tests {
     }
 
     #[test]
-    fn with_no_folders_granted_a_path_is_not_judged() {
-        assert_eq!(
+    fn with_no_folders_granted_a_path_asks() {
+        assert!(matches!(
             decide(&json!({"path": "C:/anything"}), Some(&[])),
-            Decision::Allow
-        );
+            Decision::Prompt { .. }
+        ));
     }
 
     #[test]

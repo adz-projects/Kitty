@@ -117,16 +117,52 @@ pub fn chat_store_dirs<'a>(
     out
 }
 
+fn canonicalize_nearest(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = real;
+            for seg in missing.into_iter().rev() {
+                out.push(seg);
+            }
+            let s = out.to_string_lossy().replace('\\', "/");
+            let s = if cfg!(windows) {
+                if let Some(rest) = s.strip_prefix("//?/UNC/") {
+                    format!("//{rest}")
+                } else {
+                    s.strip_prefix("//?/").unwrap_or(&s).to_string()
+                }
+            } else {
+                s
+            };
+            return norm(&s);
+        }
+        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+            return path.to_string();
+        };
+        missing.push(name);
+        if !cur.pop() {
+            return path.to_string();
+        }
+    }
+}
+
 fn norm(path: &str) -> String {
     let mut p = path.replace('\\', "/");
+    if cfg!(windows) {
+        if let Some(rest) = p.strip_prefix("//?/UNC/") {
+            p = format!("//{rest}");
+        } else if let Some(rest) = p.strip_prefix("//?/") {
+            p = rest.to_string();
+        } else if let Some(rest) = p.strip_prefix("//./") {
+            p = rest.to_string();
+        }
+    }
     while p.ends_with('/') && p.len() > 1 {
         p.pop();
     }
-    // Case-fold only where the filesystem itself is case-insensitive.
-    // Lowercasing unconditionally was fail-OPEN on case-sensitive hosts
-    // (Android/Linux): `/home/User/x` and `/home/user/x` are different
-    // directories there, but compared equal after folding — a path outside
-    // the allowed set could pass containment by differing only in case.
     if cfg!(windows) {
         p.to_lowercase()
     } else {
@@ -134,23 +170,89 @@ fn norm(path: &str) -> String {
     }
 }
 
-/// True if `target` lexically resolves inside at least one of `bases`.
+/// True if `target` resolves inside at least one of `bases` (canonicalizing
+/// nearest existing ancestors so junctions and Windows 8.3 short names cannot
+/// escape).
 pub fn path_within_any(bases: &[String], target: &str) -> bool {
     bases.iter().filter(|b| !b.is_empty()).any(|base| {
         let b = norm(base);
+        let b_real = canonicalize_nearest(&b);
         let resolved = lexical_resolve(&b, target);
-        resolved == b || resolved.starts_with(&format!("{b}/"))
+        let r_real = canonicalize_nearest(&resolved);
+        resolved == b
+            || resolved.starts_with(&format!("{b}/"))
+            || r_real == b_real
+            || r_real.starts_with(&format!("{b_real}/"))
     })
+}
+
+fn has_windows_ads(target: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let t = target.replace('\\', "/");
+    let start = if HAS_DRIVE_RE.is_match(&t) { 2 } else { 0 };
+    t[start..].contains(':')
+}
+
+fn strip_file_url_prefix(s: &str) -> Option<&str> {
+    if s.len() < 7 || !s[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &s[7..];
+    let rest = if rest.len() >= 9
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && rest.as_bytes().get(9).is_none_or(|&b| b == b'/')
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    if cfg!(windows) {
+        let b = rest.as_bytes();
+        if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/'
+        {
+            return Some(&rest[1..]);
+        }
+    }
+    Some(rest)
+}
+
+fn msys_drive_alias(s: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let u = s.replace('\\', "/");
+    let b = u.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        return Some(format!("{}:{}", (b[1] as char).to_ascii_uppercase(), &u[2..]));
+    }
+    None
 }
 
 /// `target` with `.`/`..` folded away, joined onto `base` (already `norm`ed)
 /// when it is relative, and `norm`ed itself. Purely lexical: no filesystem
 /// access, so a path that does not exist yet (a write) resolves too.
 fn lexical_resolve(base: &str, target: &str) -> String {
-    let t = target.replace('\\', "/");
-    let is_absolute = ABSOLUTE_DRIVE_RE.is_match(&t) || t.starts_with("/");
-    let candidate = if is_absolute {
+    let mut t = target.replace('\\', "/");
+    if cfg!(windows) {
+        if let Some(rest) = t.strip_prefix("//?/UNC/") {
+            t = format!("//{rest}");
+        } else if let Some(rest) = t.strip_prefix("//?/") {
+            t = rest.to_string();
+        } else if let Some(rest) = t.strip_prefix("//./") {
+            t = rest.to_string();
+        }
+    }
+    let candidate = if ABSOLUTE_DRIVE_RE.is_match(&t) {
         t
+    } else if t.starts_with('/') {
+        // On Windows, a single leading slash/backslash is rooted on `base`'s drive.
+        if cfg!(windows) && !t.starts_with("//") && HAS_DRIVE_RE.is_match(base) {
+            format!("{}{t}", &base[..2])
+        } else {
+            t
+        }
     } else {
         format!("{base}/{t}")
     };
@@ -162,7 +264,14 @@ fn lexical_resolve(base: &str, target: &str) -> String {
     };
 
     let mut stack: Vec<&str> = Vec::new();
-    for seg in rest.split("/") {
+    for seg in rest.split('/') {
+        let seg = if cfg!(windows) && seg != "." && seg != ".." {
+            let s = seg.trim_end_matches(['.', ' ']);
+            // Strip NTFS ADS suffix (`bigtiny.db::$DATA` -> `bigtiny.db`).
+            s.split_once(':').map(|(head, _)| head).unwrap_or(s)
+        } else {
+            seg
+        };
         match seg {
             "" | "." => continue,
             ".." => {
@@ -195,33 +304,85 @@ pub fn daemon_internal_path(args: &Value, data_dir: &str) -> Option<String> {
         return None;
     }
     let root = norm(data_dir);
+    let root_real = canonicalize_nearest(&root);
     let mut candidates = extract_candidate_paths(args);
+    // Include sandbox `workspace` and `module_path` so Python cannot mount
+    // `data_dir` or read `encryption.key`/`bigtiny.db` even when `cwd` is an
+    // ancestor of `data_dir`.
+    for key in ["workspace", "module_path"] {
+        if let Some(v) = args.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            candidates.push(v.to_string());
+        }
+    }
     for key in &["command", "cmd", "script"] {
         if let Some(value) = args.get(*key).and_then(|v| v.as_str()) {
             candidates.extend(extract_shell_paths(value));
+            // Also scan with quotes and Windows `^` stripped (catches
+            // `"C:\...\BigTinyV2\big"tiny.db` and `^`-obfuscated paths),
+            // and extract any `file://` URL paths.
+            let stripped: String = value
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\'' | '^'))
+                .collect();
+            candidates.extend(extract_shell_paths(&stripped));
+            for m in URL_RE.find_iter(value) {
+                if let Some(p) = strip_file_url_prefix(m.as_str()) {
+                    candidates.push(p.to_string());
+                }
+            }
+            if cfg!(windows) {
+                for tok in stripped.split_whitespace() {
+                    if tok.starts_with('\\') && !tok.starts_with("\\\\") {
+                        candidates.push(tok.to_string());
+                    }
+                    if let Some(alias) = msys_drive_alias(tok) {
+                        candidates.push(alias);
+                    }
+                }
+            }
         }
     }
     candidates.into_iter().find(|candidate| {
-        // Only absolute paths: a relative one is relative to the session's
-        // working folder (`qualify_relative_path_args` has already made the
-        // known path arguments absolute), not to the data root.
-        let t = candidate.replace('\\', "/");
-        if !(ABSOLUTE_DRIVE_RE.is_match(&t) || t.starts_with('/')) {
-            return false;
+        let mut t = candidate.replace('\\', "/");
+        if let Some(rest) = strip_file_url_prefix(&t) {
+            t = rest.to_string();
         }
-        let resolved = lexical_resolve(&root, candidate);
-        let Some(inner) = resolved.strip_prefix(&format!("{root}/")) else {
-            return false;
-        };
-        // Already case-folded on Windows by `norm`; exact elsewhere, where
-        // `ENCRYPTION.KEY` would be a different file.
-        let name = inner.rsplit('/').next().unwrap_or(inner);
-        let at_root = !inner.contains('/');
-        (at_root && (name.starts_with("encryption.key") || name.starts_with("daemon.json")))
-            || name == "allowed-dirs.json"
-            || [".db", ".db-wal", ".db-shm", ".db-journal"]
-                .iter()
-                .any(|ext| name.ends_with(ext))
+        let mut to_check = vec![t.clone()];
+        if let Some(alias) = msys_drive_alias(&t) {
+            to_check.push(alias);
+        }
+        let cwd_base = args
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(norm)
+            .unwrap_or_else(|| root.clone());
+        to_check.into_iter().any(|c| {
+            let is_abs = ABSOLUTE_DRIVE_RE.is_match(&c) || c.starts_with('/');
+            if !is_abs {
+                return false;
+            }
+            let base = if cfg!(windows) && c.starts_with('/') && !c.starts_with("//") {
+                &cwd_base
+            } else {
+                &root
+            };
+            let resolved = lexical_resolve(base, &c);
+            let real = canonicalize_nearest(&resolved);
+            let inner = resolved
+                .strip_prefix(&format!("{root}/"))
+                .or_else(|| real.strip_prefix(&format!("{root_real}/")));
+            let Some(inner) = inner else {
+                return false;
+            };
+            let name = inner.rsplit('/').next().unwrap_or(inner);
+            let at_root = !inner.contains('/');
+            (at_root && (name.starts_with("encryption.key") || name.starts_with("daemon.json")))
+                || name == "allowed-dirs.json"
+                || [".db", ".db-wal", ".db-shm", ".db-journal"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+        })
     })
 }
 
@@ -578,14 +739,17 @@ fn sandbox_arg<'a>(tool_name: &str, args: &'a Value, key: &str) -> Option<&'a st
         .filter(|s| !s.is_empty())
 }
 
-/// Whether a sandbox tool asks to mount a folder outside `allowed_dirs`.
+/// Whether a sandbox tool asks to mount a folder outside `allowed_dirs` (or
+/// inside a read-only `chat_stores` folder, or with an ADS suffix).
 pub fn workspace_outside(tool_name: &str, args: &Value, allowed_dirs: &[String]) -> bool {
-    sandbox_arg(tool_name, args, "workspace").is_some_and(|w| !path_within_any(allowed_dirs, w))
+    sandbox_arg(tool_name, args, "workspace")
+        .is_some_and(|w| has_windows_ads(w) || !path_within_any(allowed_dirs, w))
 }
 
 /// Whether `wasm_run_module` asks to run a module outside `allowed_dirs`.
 pub fn module_outside(tool_name: &str, args: &Value, allowed_dirs: &[String]) -> bool {
-    sandbox_arg(tool_name, args, "module_path").is_some_and(|m| !path_within_any(allowed_dirs, m))
+    sandbox_arg(tool_name, args, "module_path")
+        .is_some_and(|m| has_windows_ads(m) || !path_within_any(allowed_dirs, m))
 }
 
 /// `raw` made absolute against `cwd`, or `None` when it already is (or is
@@ -656,6 +820,12 @@ fn qualify_sandbox_args(tool_name: &str, args: &mut Value, cwd: &str) -> bool {
 /// instead, and with it every app's plugin home: each session could read and
 /// write every other chat's and app's downloads, saved searches and
 /// scratchpad, and the engine's logs, without asking.
+/// Writable folders for a session (excludes read-only `chat_stores`, which
+/// must not be mounted read-write as a Python `workspace`).
+pub fn writable_dirs_for_session(metadata: &Value) -> Vec<String> {
+    allowed_dirs_for_session(metadata, &[])
+}
+
 pub fn allowed_dirs_for_session(metadata: &Value, chat_stores: &[String]) -> Vec<String> {
     let mut dirs = Vec::new();
 

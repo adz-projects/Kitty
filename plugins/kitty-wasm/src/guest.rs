@@ -216,6 +216,13 @@ async fn read_body_capped(mut response: reqwest::Response, cap: u64) -> Result<V
     Ok(buf)
 }
 
+/// Singleflight lock so concurrent `install=true` calls never download the
+/// 26 MB CPython guest twice.
+fn download_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Returns the guest path, downloading it first if necessary and permitted.
 ///
 /// The download is verified before it is moved into place, so a truncated or
@@ -243,10 +250,14 @@ pub async fn ensure_python_guest(allow_download: bool) -> Result<PathBuf> {
         );
     }
 
-    let dir = guests_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create guest directory {}", dir.display()))?;
+    let _guard = download_lock().lock().await;
+    // Re-check after acquiring the singleflight lock in case another caller
+    // just finished installing the guest.
+    if let Some(found) = find_python_guest() {
+        return Ok(found);
+    }
 
+    let dir = guests_dir();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()?;
@@ -260,30 +271,37 @@ pub async fn ensure_python_guest(allow_download: bool) -> Result<PathBuf> {
     }
     let bytes = read_body_capped(response, DOWNLOAD_MAX_BYTES).await?;
 
-    let actual = sha256_hex(&bytes);
-    if actual != PYTHON_GUEST_SHA256 {
-        bail!(
-            "downloaded guest failed checksum verification: expected \
-             {PYTHON_GUEST_SHA256}, got {actual}. Refusing to install it."
-        );
-    }
-
     let final_path = dir.join(PYTHON_GUEST_FILENAME);
-    // Process id *and* a per-process counter (the same fix `sandbox.rs`'s
-    // compile cache took for audit #127): the pid alone is not unique when
-    // several servers share one process, which is how this crate is hosted on
-    // Android. Two concurrent `install=true` calls would otherwise interleave
-    // writes into a single temp file and race each other's rename.
     let tmp = dir.join(download_tmp_name());
-    std::fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &final_path).with_context(|| {
-        format!(
-            "failed to move the verified guest into place at {}",
-            final_path.display()
-        )
-    })?;
+    let installed = crate::config::spawn_blocking(move || -> Result<PathBuf> {
+        let actual = sha256_hex(&bytes);
+        if actual != PYTHON_GUEST_SHA256 {
+            bail!(
+                "downloaded guest failed checksum verification: expected \
+                 {PYTHON_GUEST_SHA256}, got {actual}. Refusing to install it."
+            );
+        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create guest directory {}", dir.display()))?;
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &final_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to move the verified guest into place at {}",
+                    final_path.display()
+                )
+            });
+        }
+        Ok(final_path)
+    })
+    .await
+    .context("guest install task panicked")??;
 
-    Ok(final_path)
+    Ok(installed)
 }
 
 /// Test-only helpers for the env vars this module reads.

@@ -292,39 +292,66 @@ fn within_home_of(home: Option<&Path>, path: &Path) -> bool {
 }
 
 fn within_home_of_canon(home_canon: &Path, path: &Path) -> bool {
-    if let Some(anchor) = nearest_existing_ancestor(path) {
+    let normalized = lexically_normalize(path);
+    if let Some((anchor, missing)) = nearest_existing_ancestor_with_tail(&normalized) {
         if let Ok(canon) = std::fs::canonicalize(&anchor) {
-            return path_is_within(home_canon, &canon);
+            let mut full = canon;
+            for seg in missing.into_iter().rev() {
+                full.push(seg);
+            }
+            return path_is_within(home_canon, &full);
         }
     }
 
-    path_is_within(home_canon, path)
+    path_is_within(home_canon, &normalized)
 }
 
 /// The deepest ancestor of `path` (including `path` itself) that exists on
-/// disk, or `None` if even the root-most segment is unavailable.
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+/// disk, plus the missing tail segments in reverse order (leaf first).
+fn nearest_existing_ancestor_with_tail(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
     let mut current = path.to_path_buf();
+    let mut missing = Vec::new();
     loop {
         if current.exists() {
-            return Some(current);
+            return Some((current, missing));
         }
+        let name = current.file_name().map(|n| n.to_os_string());
         if !current.pop() {
             return None;
+        }
+        if let Some(n) = name {
+            missing.push(n);
         }
     }
 }
 
 /// Case-insensitive (on Windows) "is `candidate` equal to `base` or strictly
-/// inside it" check; on Windows the boundary is a trailing `\` so a sibling
-/// like `C:\Users\alice2` can't alias `C:\Users\alice`.
+/// inside it" check; strips verbatim `\\?\` prefixes and trailing backslashes
+/// so drive roots (`C:\`) and non-canonical allowed roots compare cleanly.
 #[cfg(windows)]
 fn path_is_within(base: &Path, candidate: &Path) -> bool {
     fn norm(p: &Path) -> String {
-        p.to_string_lossy().replace('/', "\\").to_lowercase()
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{rest}")
+        } else {
+            s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+        };
+        let lower = s.to_lowercase();
+        if lower.len() > 3 {
+            lower.trim_end_matches('\\').to_string()
+        } else {
+            lower
+        }
     }
     let base_s = norm(base);
     let candidate_s = norm(candidate);
+    if base_s.is_empty() {
+        return false;
+    }
+    if base_s.len() == 3 && base_s.ends_with(":\\") {
+        return candidate_s.starts_with(&base_s);
+    }
     candidate_s == base_s || candidate_s.starts_with(&format!("{base_s}\\"))
 }
 
@@ -334,13 +361,26 @@ fn path_is_within(base: &Path, candidate: &Path) -> bool {
 }
 
 pub fn resolve(path: &str) -> PathBuf {
-    let candidate = Path::new(path);
-    let absolute = if candidate.is_absolute() {
-        candidate.to_path_buf()
+    let expanded = if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        if let Some(home) = home_dir() {
+            let rest = path[1..].trim_start_matches(['/', '\\']);
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
+        } else {
+            PathBuf::from(path)
+        }
+    } else {
+        PathBuf::from(path)
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(candidate)
+            .join(expanded)
     };
     lexically_normalize(&absolute)
 }
@@ -351,12 +391,13 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::ParentDir => {
-                // Mirror Python's pathlib: pop a normal segment if there is
-                // one, otherwise keep the `..` (can't go above a root/prefix).
+                // Pop a normal segment if there is one; drop `..` above a root
+                // or prefix rather than keeping `C:\..\foo` or `/../foo`.
                 match result.components().next_back() {
                     Some(Component::Normal(_)) => {
                         result.pop();
                     }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
                     _ => result.push(".."),
                 }
             }

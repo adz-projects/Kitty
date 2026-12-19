@@ -70,6 +70,11 @@ pub struct PendingAction {
     /// How long this action may wait before the sweep drops it: the waiter's
     /// own timeout, so a long checkpoint is not swept out from under it.
     pub max_age: Duration,
+    /// True when the engine forced this approval for a concrete safety,
+    /// containment, or scope reason (no client may auto-approve it).
+    pub escalated: bool,
+    /// Why this approval was requested.
+    pub reason: Option<String>,
 }
 
 impl PendingAction {
@@ -80,6 +85,8 @@ impl PendingAction {
             "tool_name": self.tool_name,
             "tool_args": self.tool_args,
             "created_at": self.created_at_utc.to_rfc3339(),
+            "escalated": self.escalated,
+            "reason": self.reason,
         })
     }
 }
@@ -288,14 +295,21 @@ impl HITLManager {
                         tool_name,
                         "unrecognized HITL rule decision; requiring approval"
                     );
-                    HITLDecision {
-                        action: "needs_approval".to_string(),
-                        reason: Some(format!(
-                            "A stored rule for this tool has an unrecognized decision                              ('{other}'), so it cannot be applied automatically."
-                        )),
-                        pending_action_id: None,
-                        from_default_policy: false,
+                    let mut d = self.create_pending(
+                        session_id,
+                        tool_name,
+                        args,
+                        &format!(
+                            "matches a stored rule with an unrecognized decision ('{other}'), so it cannot be applied automatically"
+                        ),
+                    );
+                    if let Some(id) = d.pending_action_id.as_deref() {
+                        if let Some(p) = self.pending.get_mut(id) {
+                            p.escalated = true;
+                        }
                     }
+                    d.from_default_policy = false;
+                    d
                 }
             };
         }
@@ -336,7 +350,7 @@ impl HITLManager {
         tool_name: &str,
         args: &Value,
     ) -> HITLDecision {
-        self.create_pending(
+        self.force_approval_because(
             session_id,
             tool_name,
             args,
@@ -353,7 +367,13 @@ impl HITLManager {
         args: &Value,
         reason: &str,
     ) -> HITLDecision {
-        self.create_pending(session_id, tool_name, args, reason)
+        let decision = self.create_pending(session_id, tool_name, args, reason);
+        if let Some(id) = decision.pending_action_id.as_deref() {
+            if let Some(p) = self.pending.get_mut(id) {
+                p.escalated = true;
+            }
+        }
+        decision
     }
 
     fn create_pending(
@@ -365,6 +385,7 @@ impl HITLManager {
     ) -> HITLDecision {
         self.sweep_stale();
         let action_id = uuid::Uuid::new_v4().to_string();
+        let full_reason = format!("Tool '{}' {}", tool_name, reason);
         let pending = PendingAction {
             action_id: action_id.clone(),
             session_id: session_id.to_string(),
@@ -373,6 +394,8 @@ impl HITLManager {
             created_at: Instant::now(),
             created_at_utc: Utc::now(),
             max_age: MAX_PENDING_AGE,
+            escalated: false,
+            reason: Some(full_reason.clone()),
         };
         self.pending.insert(action_id.clone(), pending);
         self.session_pending
@@ -382,7 +405,7 @@ impl HITLManager {
 
         HITLDecision {
             action: "needs_approval".to_string(),
-            reason: Some(format!("Tool '{}' {}", tool_name, reason)),
+            reason: Some(full_reason),
             pending_action_id: Some(action_id),
             from_default_policy: false,
         }
@@ -654,6 +677,8 @@ mod tests {
             created_at: Instant::now(),
             created_at_utc: Utc::now(),
             max_age: MAX_PENDING_AGE,
+            escalated: false,
+            reason: None,
         };
         let dict = action.to_dict();
         assert_eq!(
@@ -830,6 +855,8 @@ mod tests {
             created_at,
             created_at_utc: Utc::now(),
             max_age: MAX_PENDING_AGE,
+            escalated: false,
+            reason: None,
         }
     }
 

@@ -110,7 +110,7 @@ export const useCartridgeStore = create<CartridgeState>((set, get) => ({
       // Opening the chat already shows every deliverable posted so far.
       const done = runs.filter((r) => !isLiveRun(r.status)).map((r) => r.id);
       set((s) => ({
-        runs: runs.reduce(upsertRun, s.runs),
+        runs: runs.reduceRight(upsertRun, s.runs),
         reloaded: Array.from(new Set([...s.reloaded, ...done])),
       }));
     } catch (e) {

@@ -9,7 +9,6 @@ use crate::envelope::{error_response, success_response};
 use crate::paths::path_within_allowed;
 use crate::paths::resolve;
 use crate::query_filter::filter_by_query;
-use crate::text::py_splitlines;
 use serde_json::json;
 
 const FILE_PAGE_SIZE: usize = 200;
@@ -79,6 +78,11 @@ fn decode_text(bytes: &[u8]) -> (String, &'static str, bool) {
             ),
         };
     }
+    // Check UTF-32LE (`FF FE 00 00`) BEFORE UTF-16LE (`FF FE`) so UTF-32 files
+    // are not misidentified as UTF-16LE and corrupted on edit.
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return (String::from_utf8_lossy(bytes).into_owned(), "utf-32", true);
+    }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (s, lossy) = utf16(rest, true);
         return (s, "utf-16le", lossy);
@@ -89,17 +93,97 @@ fn decode_text(bytes: &[u8]) -> (String, &'static str, bool) {
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => (s.to_string(), "utf-8", false),
-        // Not UTF-8 and no BOM: overwhelmingly Windows-1252 on this platform.
-        // Every byte decodes to a character (its own in 0x80-0x9F: curly
-        // quotes, dashes, the euro sign) and encodes back to the same byte,
-        // so the edit tools can write such a file back unchanged. Flagged as
-        // lossy all the same: it is a guess that the bytes meant this.
-        Err(_) => (
-            bytes.iter().map(|&b| cp1252_decode(b)).collect(),
-            WINDOWS_1252,
-            true,
-        ),
+        Err(_) => {
+            // If nearly all bytes are valid UTF-8 (< 1 bad sequence per 1000
+            // bytes), treat it as lossy UTF-8 rather than silently decoding
+            // the whole file as Windows-1252 mojibake (Bug #12).
+            if looks_mostly_utf8(bytes) {
+                (String::from_utf8_lossy(bytes).into_owned(), "utf-8", true)
+            } else {
+                (
+                    bytes.iter().map(|&b| cp1252_decode(b)).collect(),
+                    WINDOWS_1252,
+                    true,
+                )
+            }
+        }
     }
+}
+
+fn looks_mostly_utf8(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    let mut saw_non_ascii_valid = false;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(s) => {
+                if s.bytes().any(|b| b >= 0x80) {
+                    saw_non_ascii_valid = true;
+                }
+                break;
+            }
+            Err(e) => {
+                let ok_len = e.valid_up_to();
+                if ok_len > 0 && bytes[i..i + ok_len].iter().any(|&b| b >= 0x80) {
+                    saw_non_ascii_valid = true;
+                }
+                bad += 1;
+                i += ok_len + e.error_len().unwrap_or(1);
+            }
+        }
+    }
+    saw_non_ascii_valid && bad * 1000 <= bytes.len()
+}
+
+/// Split lines strictly on `\r\n`, `\n`, or `\r` (preserving `\x0c`, U+2028,
+/// U+2029, etc. inside lines — Bug #11 & #18).
+fn split_text_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                out.push(text[start..i].to_string());
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                out.push(text[start..i].to_string());
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        out.push(text[start..].to_string());
+    }
+    out
+}
+
+/// Sniff the first few bytes of a file to detect BOM, CRLF, and NUL bytes
+/// without loading the whole file into memory (fixes Bug #20 & OOM).
+fn sniff_file_prefix(path: &std::path::Path) -> std::io::Result<(Vec<u8>, u64)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let cap = (len as usize).min(8192);
+    let mut buf = vec![0u8; cap];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok((buf, len))
 }
 
 /// Envelope-free plain-text read for the memorabilia ingest path
@@ -108,10 +192,13 @@ fn decode_text(bytes: &[u8]) -> (String, &'static str, bool) {
 /// daemon ingests files the user themselves attached, not paths the model
 /// chose. Honors the same `MAX_FILE_BYTES` cap as `file_read`.
 pub fn extract_text_file(resolved: &std::path::Path) -> Result<String, String> {
-    let bytes = std::fs::read(resolved).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_FILE_BYTES {
+    let len = std::fs::metadata(resolved)
+        .map_err(|e| e.to_string())?
+        .len();
+    if len > MAX_FILE_BYTES as u64 {
         return Err(format!("file exceeds the {MAX_FILE_BYTES} byte read limit"));
     }
+    let bytes = std::fs::read(resolved).map_err(|e| e.to_string())?;
     let (text, _encoding, _lossy) = decode_text(&bytes);
     Ok(text)
 }
@@ -151,13 +238,15 @@ pub fn file_read(
     // it is that a text file gets a `document_id` on the same terms as a PDF
     // or a .docx, so one read loop (`lean_doc_read_chunk`/`lean_doc_search`)
     // works across every document kind instead of three per-kind paginations.
-    let doc = match doc_store::ensure(&resolved, doc_store::UNIT_LINE, "", || {
+    let (doc, persisted) = match doc_store::ensure(&resolved, doc_store::UNIT_LINE, "", || {
         let bytes = std::fs::read(&resolved).map_err(|e| e.to_string())?;
         let (text, encoding, lossy) = decode_text(&bytes);
-        // Stored raw and numbered on serve (`display_*` in `doc_store`): the
-        // cache holds no `"N: "` prefixes, so it is smaller on disk and in
-        // memory, and extraction skips a `format!` per line.
-        let mut extraction = Extraction::new(py_splitlines(&text), Vec::new());
+        let utf16 = encoding.starts_with("utf-16");
+        if !utf16 && bytes.contains(&0) {
+            return Err("NOT_TEXT:This is not a text file, so it cannot be read as text.".into());
+        }
+        // Stored raw and numbered on serve (`display_*` in `doc_store`).
+        let mut extraction = Extraction::new(split_text_lines(&text), Vec::new());
         // Plain UTF-8 is the unremarkable case and says nothing.
         if encoding != "utf-8" || lossy {
             extraction
@@ -169,7 +258,15 @@ pub fn file_read(
         }
         Ok::<_, String>(extraction)
     }) {
-        Ok((doc, _persisted)) => doc,
+        Ok(pair) => pair,
+        Err(e) if e.starts_with("NOT_TEXT:") => {
+            return error_response(
+                "FILE_NOT_TEXT",
+                e.trim_start_matches("NOT_TEXT:"),
+                Some(&resolved.to_string_lossy()),
+                Some("Word, Excel and PDF files have their own tools (lean_word_*, lean_excel_*, lean_pdf_*)."),
+            )
+        }
         Err(e) => {
             return error_response(
                 "FILE_READ_ERROR",
@@ -182,30 +279,46 @@ pub fn file_read(
     let total_lines = doc.total_units;
 
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        // Score the numbered display forms — the same text pre-numbered
-        // records carried, so ranking (including its tie order) is unchanged.
-        let numbered = doc_store::display_all(&doc);
-        let result = filter_by_query(&numbered, Some(q), 50, 0)
+        // Score raw units (not `"N: "` prefixed lines, so searching `"42"`
+        // never falsely matches line 42), then attach `"N: "` only to the
+        // winning lines.
+        let mut result = filter_by_query(&doc.units, Some(q), 50, 0)
             .fit_to_budget(0, doc_store::RESPONSE_BUDGET_BYTES);
+        if !result.no_match {
+            let mut search_from = 0usize;
+            result.items = result
+                .items
+                .into_iter()
+                .map(|line| {
+                    if let Some(rel) = doc.units[search_from..].iter().position(|u| u == &line) {
+                        let idx = search_from + rel;
+                        search_from = idx + 1;
+                        format!("{}: {line}", idx + 1)
+                    } else if let Some(idx) = doc.units.iter().position(|u| u == &line) {
+                        format!("{}: {line}", idx + 1)
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+        }
+        // If there were zero matches, do not advertise `next_offset` on the
+        // fallback top slice.
+        if result.no_match {
+            result.next_offset = None;
+        }
         let message = result
             .no_match
             .then(|| format!("No direct matches for query '{q}'. Showing top section."));
-        // The query searches the *whole* file, so any `start_line`/`end_line`
-        // the caller also passed does not apply. That has always been the
-        // behaviour; what it never did was say so, leaving a caller who sent
-        // both to conclude the range was honoured and the file simply had no
-        // matches outside it.
         let mut meta = serde_json::Map::new();
-        meta.insert("document_id".into(), json!(doc.document_id));
+        if persisted {
+            meta.insert("document_id".into(), json!(doc.document_id));
+        }
         meta.insert("total_lines".into(), json!(total_lines));
         meta.insert("filtered_by_query".into(), json!(q));
         meta.insert("total_matches".into(), json!(result.total_matches));
-        // This tool takes no offset, so later matches are reached through the
-        // cached document instead: `lean_doc_search` runs the same ranking
-        // and does paginate. Without this, matches past the first page were
-        // simply unreachable from here.
         let message = match result.next_offset {
-            Some(next) => {
+            Some(next) if persisted => {
                 meta.insert("next_offset".into(), json!(next));
                 Some(format!(
                     "{}Showing {} of {} matching lines. For the rest, call lean_doc_search \
@@ -215,7 +328,7 @@ pub fn file_read(
                     result.total_matches,
                 ))
             }
-            None => message,
+            _ => message,
         };
         meta.extend(doc.diagnostics.clone());
         if start_line.is_some() || end_line.is_some() {
@@ -243,6 +356,14 @@ pub fn file_read(
         .and_then(|e| usize::try_from(e).ok())
         .unwrap_or_else(|| start_line.saturating_add(FILE_PAGE_SIZE - 1));
     let actual_end = window_end.min(total_lines);
+    if start_line > window_end {
+        return error_response(
+            "OUT_OF_BOUNDS",
+            &format!("Invalid line range {start_line}-{window_end} for file with {total_lines} lines."),
+            Some(&resolved.to_string_lossy()),
+            Some("Ensure 1 <= start_line <= end_line."),
+        );
+    }
 
     // Numbered on serve: only the served slice pays for its `"N: "` prefixes.
     let window: Vec<String> = if start_line <= actual_end && start_line <= total_lines {
@@ -353,10 +474,18 @@ fn cp1252_encode(c: char) -> Option<u8> {
 }
 
 /// `text` in the encoding `decode_text` reported, or the first character
-/// that encoding cannot hold.
-fn encode_text(text: &str, encoding: &str) -> Result<Vec<u8>, char> {
-    fn utf16(text: &str, le: bool) -> Vec<u8> {
-        let mut out = if le {
+/// that encoding cannot hold. When `with_bom` is false, omits the BOM (for
+/// appending to an existing file).
+fn encode_text_bom(text: &str, encoding: &str, with_bom: bool) -> Result<Vec<u8>, char> {
+    let text = if with_bom {
+        text.strip_prefix('\u{FEFF}').unwrap_or(text)
+    } else {
+        text
+    };
+    fn utf16(text: &str, le: bool, with_bom: bool) -> Vec<u8> {
+        let mut out = if !with_bom {
+            Vec::new()
+        } else if le {
             vec![0xFF, 0xFE]
         } else {
             vec![0xFE, 0xFF]
@@ -371,15 +500,19 @@ fn encode_text(text: &str, encoding: &str) -> Result<Vec<u8>, char> {
         out
     }
     Ok(match encoding {
-        "utf-8-bom" => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
-        "utf-16le" => utf16(text, true),
-        "utf-16be" => utf16(text, false),
+        "utf-8-bom" if with_bom => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+        "utf-16le" => utf16(text, true, with_bom),
+        "utf-16be" => utf16(text, false, with_bom),
         WINDOWS_1252 => text
             .chars()
             .map(|c| cp1252_encode(c).ok_or(c))
             .collect::<Result<Vec<u8>, char>>()?,
         _ => text.as_bytes().to_vec(),
     })
+}
+
+fn encode_text(text: &str, encoding: &str) -> Result<Vec<u8>, char> {
+    encode_text_bom(text, encoding, true)
 }
 
 fn encoding_name(encoding: &str) -> &'static str {
@@ -445,13 +578,13 @@ fn read_for_edit(resolved: &std::path::Path) -> Result<EditText, String> {
     })
 }
 
-/// Write `text` back in the file's own encoding, or say which character it
-/// cannot hold.
-fn write_back(resolved: &std::path::Path, text: &str, encoding: &str) -> Option<String> {
+/// Write `text` back in the file's own encoding, returning the byte count
+/// written or an error envelope.
+fn write_back(resolved: &std::path::Path, text: &str, encoding: &str) -> Result<usize, String> {
     let bytes = match encode_text(text, encoding) {
         Ok(b) => b,
         Err(c) => {
-            return Some(error_response(
+            return Err(error_response(
                 "FILE_ENCODING_ERROR",
                 &format!(
                     "The file is saved as {}, which cannot hold the character '{c}' (U+{:04X}). \
@@ -464,14 +597,15 @@ fn write_back(resolved: &std::path::Path, text: &str, encoding: &str) -> Option<
             ))
         }
     };
-    doc_store::write_atomic(resolved, &bytes).err().map(|e| {
+    doc_store::write_atomic(resolved, &bytes).map_err(|e| {
         error_response(
             "FILE_WRITE_ERROR",
             &format!("Cannot write file: {e}"),
             Some(&resolved.to_string_lossy()),
             None,
         )
-    })
+    })?;
+    Ok(bytes.len())
 }
 
 /// `s` with its line breaks made CRLF, for a file that uses them, when the
@@ -486,9 +620,30 @@ fn with_file_eol(s: &str, crlf: bool) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// The 1-based line `offset` falls on in `text`.
+/// The 1-based line `offset` falls on in `text`, agreeing with
+/// [`split_text_lines`] (counts `\r\n`, `\n`, and lone `\r`).
 fn line_of(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())].matches('\n').count() + 1
+    let bytes = &text.as_bytes()[..offset.min(text.len())];
+    let mut lines = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines += 1;
+                i += 1;
+            }
+            b'\r' => {
+                lines += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    lines
 }
 
 /// Most lines an edit result shows.
@@ -542,26 +697,29 @@ fn loose_match(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     // The haystack with each run of whitespace made one space, and for each
     // byte of that, where it came from.
     let mut norm = String::with_capacity(haystack.len());
-    let mut from: Vec<usize> = Vec::with_capacity(haystack.len());
+    // File reads are capped at MAX_FILE_BYTES (4 MB), so byte offsets fit in u32
+    // and halve allocation size compared to Vec<usize>.
+    let mut from: Vec<u32> = Vec::with_capacity(haystack.len());
     let mut in_space = false;
     for (i, c) in haystack.char_indices() {
+        let idx = i as u32;
         if c.is_whitespace() {
             if !in_space {
                 norm.push(' ');
-                from.push(i);
+                from.push(idx);
                 in_space = true;
             }
         } else {
             let start = norm.len();
             norm.push(c);
-            from.extend(std::iter::repeat_n(i, norm.len() - start));
+            from.extend(std::iter::repeat_n(idx, norm.len() - start));
             in_space = false;
         }
     }
     let pos = norm.find(&want)?;
     let last = pos + want.len() - 1;
-    let start = from[pos];
-    let end_char = from[last];
+    let start = from[pos] as usize;
+    let end_char = from[last] as usize;
     let end = end_char
         + haystack[end_char..]
             .chars()
@@ -570,8 +728,46 @@ fn loose_match(haystack: &str, needle: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Detect when a model accidentally copied the `"N: "` line-number prefix from
+/// `lean_file_read` output into `old_str`.
+fn has_line_number_prefixes(old_str: &str) -> bool {
+    let lines: Vec<&str> = old_str.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let prefixed = lines
+        .iter()
+        .filter(|l| {
+            let t = l.trim_start();
+            let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+            digits > 0 && t[digits..].starts_with(": ")
+        })
+        .count();
+    prefixed == lines.len() && (lines.len() >= 2 || lines[0].trim_start().contains(": "))
+}
+
 /// What to tell a model whose `old_str` matched nothing.
 fn target_not_found_hint(text: &str, old_str: &str) -> String {
+    if has_line_number_prefixes(old_str) {
+        let stripped: String = old_str
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 && t[digits..].starts_with(": ") {
+                    &t[digits + 2..]
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.contains(&stripped) {
+            return "Remove the 'N: ' line-number prefixes copied from lean_file_read — \
+                    old_str must contain only the raw file lines."
+                .to_string();
+        }
+    }
     if let Some((start, end)) = loose_match(text, old_str) {
         let (first, last) = (line_of(text, start), line_of(text, end.saturating_sub(1)));
         let exact = &text[start..end];
@@ -617,15 +813,36 @@ fn not_found(resolved: &std::path::Path, extra_hint: Option<&str>) -> String {
 }
 
 /// The encoding an existing file is written back in by `lean_file_write`:
-/// its own when that is unambiguous and can hold `content` (a byte-order
-/// mark, or Windows-1252 text), otherwise UTF-8.
+/// stats size BEFORE reading (fixes OOM on huge files), sniffs the prefix
+/// first for BOM/ASCII, and only reads/decodes the full file for non-ASCII
+/// BOM-less files.
 fn encoding_for_rewrite(resolved: &std::path::Path, content: &str) -> &'static str {
+    let Ok((prefix, len)) = sniff_file_prefix(resolved) else {
+        return "utf-8";
+    };
+    if len == 0 || len > MAX_FILE_BYTES as u64 {
+        return "utf-8";
+    }
+    if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return "utf-8-bom";
+    }
+    if prefix.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || prefix.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
+        return "utf-8";
+    }
+    if prefix.starts_with(&[0xFF, 0xFE]) {
+        return "utf-16le";
+    }
+    if prefix.starts_with(&[0xFE, 0xFF]) {
+        return "utf-16be";
+    }
+    if prefix.len() as u64 == len && prefix.is_ascii() {
+        return "utf-8";
+    }
     let Ok(bytes) = std::fs::read(resolved) else {
         return "utf-8";
     };
-    if bytes.len() > MAX_FILE_BYTES || bytes.is_empty() {
-        return "utf-8";
-    }
     let (_, encoding, lossy) = decode_text(&bytes);
     let usable = match encoding {
         WINDOWS_1252 => !bytes.contains(&0) && encode_text(content, WINDOWS_1252).is_ok(),
@@ -671,10 +888,11 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
     let encoding = encoding_for_rewrite(&resolved, content);
     // Same-dir temp + rename (no fsync): a reader never sees a torn file,
     // without paying the scratchpad's durability cost on every save.
-    if let Some(err) = write_back(&resolved, content, encoding) {
-        return err;
-    }
-    let mut data = json!({"path": resolved.to_string_lossy(), "bytes": content.len()});
+    let bytes_written = match write_back(&resolved, content, encoding) {
+        Ok(n) => n,
+        Err(err) => return err,
+    };
+    let mut data = json!({"path": resolved.to_string_lossy(), "bytes": bytes_written});
     if encoding != "utf-8" {
         data["encoding"] = json!(encoding);
     }
@@ -703,7 +921,7 @@ pub fn file_append(path: &str, content: &str, dry_run: bool) -> String {
             Some(&crate::paths::allowed_roots_hint()),
         );
     }
-    let Some(len) = stat_len(&resolved) else {
+    let Some(_len) = stat_len(&resolved) else {
         // Append cannot create the file, and nothing said so — which the
         // natural "keep a running log" idiom hits on its very first call.
         return not_found(
@@ -720,24 +938,54 @@ pub fn file_append(path: &str, content: &str, dry_run: bool) -> String {
         );
     }
     let _guard = crate::file_lock::lock(&resolved);
-    // Added in the file's own encoding and line ending. A file past the read
-    // cap is not decoded to find out: it is taken as UTF-8, as before.
-    let (encoding, crlf) = if len as usize <= MAX_FILE_BYTES {
-        match read_for_edit(&resolved) {
-            Ok(t) => (t.encoding, t.crlf),
-            Err(e) => return e,
+    // Sniff the prefix first so appends stay O(append size), handle >4 MB
+    // UTF-16/UTF-8-BOM files (Bug #20), detect CRLF, and refuse binary files.
+    let (encoding, crlf) = match sniff_file_prefix(&resolved) {
+        Ok((prefix, file_len)) => {
+            if prefix.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+                || prefix.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+            {
+                return error_response(
+                    "FILE_ENCODING_ERROR",
+                    "UTF-32 files cannot be appended to safely.",
+                    Some(&resolved.to_string_lossy()),
+                    None,
+                );
+            }
+            if prefix.starts_with(&[0xFF, 0xFE]) {
+                ("utf-16le", prefix.windows(4).any(|w| w == [b'\r', 0, b'\n', 0]))
+            } else if prefix.starts_with(&[0xFE, 0xFF]) {
+                ("utf-16be", prefix.windows(4).any(|w| w == [0, b'\r', 0, b'\n']))
+            } else if prefix.contains(&0) {
+                return error_response(
+                    "FILE_NOT_TEXT",
+                    "This is not a text file, so text cannot be appended to it.",
+                    Some(&resolved.to_string_lossy()),
+                    Some("Word, Excel and PDF files have their own tools (lean_word_*, lean_excel_*, lean_pdf_*)."),
+                );
+            } else if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                ("utf-8-bom", prefix.windows(2).any(|w| w == b"\r\n"))
+            } else if file_len <= MAX_FILE_BYTES as u64 && !prefix.is_ascii() {
+                match read_for_edit(&resolved) {
+                    Ok(t) => (t.encoding, t.crlf),
+                    Err(e) => return e,
+                }
+            } else {
+                ("utf-8", prefix.windows(2).any(|w| w == b"\r\n"))
+            }
         }
-    } else {
-        ("utf-8", false)
+        Err(e) => {
+            return error_response(
+                "FILE_READ_ERROR",
+                &format!("Cannot read file: {e}"),
+                Some(&resolved.to_string_lossy()),
+                None,
+            )
+        }
     };
     let content = with_file_eol(content, crlf);
-    let bytes = match encode_text(&content, encoding) {
-        // A byte-order mark belongs at the start of the file only.
-        Ok(b) => match encoding {
-            "utf-8-bom" => b[3..].to_vec(),
-            "utf-16le" | "utf-16be" => b[2..].to_vec(),
-            _ => b,
-        },
+    let bytes = match encode_text_bom(&content, encoding, false) {
+        Ok(b) => b,
         Err(c) => {
             return error_response(
                 "FILE_ENCODING_ERROR",
@@ -841,10 +1089,20 @@ pub fn file_replace_str(
         Ok(f) => f,
         Err(e) => return e,
     };
-    let old = with_file_eol(old_str, file.crlf);
-    let new = with_file_eol(new_str, file.crlf);
     let text = file.text.as_str();
-    let starts: Vec<usize> = text.match_indices(old.as_ref()).map(|(i, _)| i).collect();
+    // Try exact `old_str` first before adapting LF -> CRLF, so LF lines inside
+    // a mixed-EOL file match cleanly instead of causing an infinite retry loop
+    // (Bug #19).
+    let exact_starts: Vec<usize> = text.match_indices(old_str).map(|(i, _)| i).collect();
+    let (old, use_crlf_new, starts) = if !exact_starts.is_empty() {
+        let matched_crlf = old_str.contains("\r\n");
+        (std::borrow::Cow::Borrowed(old_str), matched_crlf, exact_starts)
+    } else {
+        let adapted = with_file_eol(old_str, file.crlf);
+        let adapted_starts: Vec<usize> = text.match_indices(adapted.as_ref()).map(|(i, _)| i).collect();
+        (adapted, file.crlf, adapted_starts)
+    };
+    let new = with_file_eol(new_str, use_crlf_new);
     if starts.is_empty() {
         return error_response(
             "TARGET_NOT_FOUND",
@@ -879,6 +1137,19 @@ pub fn file_replace_str(
         );
     }
     let occurrences = starts.len();
+    if old.as_ref() == new.as_ref() {
+        return success_response(
+            json!({
+                "path": resolved.to_string_lossy(),
+                "replacements_made": 0,
+                "new_total_lines": split_text_lines(text).len(),
+                "changed_lines": "",
+            }),
+            Some("No change needed: old_str and new_str are identical."),
+            false,
+            None,
+        );
+    }
     if dry_run {
         return success_response(
             json!({"occurrences": occurrences, "path": resolved.to_string_lossy()}),
@@ -889,9 +1160,25 @@ pub fn file_replace_str(
             None,
         );
     }
-    // Rebuilt in one pass, noting where each replacement lands in the new
-    // text, for the result.
-    let mut updated = String::with_capacity(text.len() + new.len() * occurrences);
+    // Overflow-checked output size cap so `replace_all: true` cannot OOM the
+    // server (or crash Android in-process).
+    let removed_total = old.len().saturating_mul(occurrences);
+    let added_total = new.len().checked_mul(occurrences);
+    let out_cap = added_total
+        .and_then(|a| (text.len().saturating_sub(removed_total)).checked_add(a))
+        .unwrap_or(usize::MAX);
+    if out_cap > MAX_FILE_BYTES.saturating_mul(2) {
+        return error_response(
+            "FILE_TOO_LARGE",
+            &format!(
+                "Replacement would grow the file past the {} byte limit ({occurrences} matches).",
+                MAX_FILE_BYTES * 2
+            ),
+            Some(&resolved.to_string_lossy()),
+            Some("Narrow old_str or replace a smaller section."),
+        );
+    }
+    let mut updated = String::with_capacity(out_cap);
     let mut landed: Vec<usize> = Vec::with_capacity(occurrences);
     let mut rest = 0;
     for &s in &starts {
@@ -901,12 +1188,14 @@ pub fn file_replace_str(
         rest = s + old.len();
     }
     updated.push_str(&text[rest..]);
-    if let Some(err) = write_back(&resolved, &updated, file.encoding) {
+    if let Err(err) = write_back(&resolved, &updated, file.encoding) {
         return err;
     }
     // Lines the replacement covers; a trailing line break ends its last line
     // rather than starting another.
-    let span = new.trim_end_matches(['\r', '\n']).matches('\n').count();
+    let span = split_text_lines(new.trim_end_matches(['\r', '\n']))
+        .len()
+        .saturating_sub(1);
     let ranges: Vec<(usize, usize)> = landed
         .iter()
         .map(|&at| {
@@ -914,7 +1203,7 @@ pub fn file_replace_str(
             (first, first + span)
         })
         .collect();
-    let lines = py_splitlines(&updated);
+    let lines = split_text_lines(&updated);
     success_response(
         json!({
             "path": resolved.to_string_lossy(),
@@ -947,9 +1236,17 @@ pub fn file_replace_lines(
         Err(e) => return e,
     };
     let text = file.text.as_str();
-    let mut lines = py_splitlines(text);
+    let mut lines = split_text_lines(text);
     let total_lines = lines.len() as i64;
 
+    if total_lines == 0 {
+        return error_response(
+            "OUT_OF_BOUNDS",
+            "The file is empty (0 lines).",
+            Some(&resolved.to_string_lossy()),
+            Some("Use lean_file_write to write into an empty file."),
+        );
+    }
     if start_line < 1 || start_line > total_lines || end_line < start_line {
         return error_response(
             "OUT_OF_BOUNDS",
@@ -976,22 +1273,26 @@ pub fn file_replace_lines(
     let new_lines: Vec<String> = if new_content.is_empty() {
         Vec::new()
     } else {
-        py_splitlines(new_content)
+        split_text_lines(new_content)
     };
     let removed = actual_end - start_idx + 1;
     lines.splice(start_idx - 1..actual_end, new_lines.iter().cloned());
 
-    // Preserve the file's own EOL style and trailing-newline state (audit
-    // #128): joining with "\n" used to convert CRLF files to LF and force a
-    // trailing newline onto files that didn't have one — a whole-file
-    // mangling for a two-line edit.
-    let eol = if file.crlf { "\r\n" } else { "\n" };
+    // Preserve the file's own EOL style and trailing-newline state (including
+    // lone `\r` files).
+    let eol = if file.crlf {
+        "\r\n"
+    } else if text.contains('\r') && !text.contains('\n') {
+        "\r"
+    } else {
+        "\n"
+    };
     let had_trailing_newline = text.ends_with('\n') || text.ends_with('\r');
     let mut out = lines.join(eol);
     if had_trailing_newline && !lines.is_empty() {
         out.push_str(eol);
     }
-    if let Some(err) = write_back(&resolved, &out, file.encoding) {
+    if let Err(err) = write_back(&resolved, &out, file.encoding) {
         return err;
     }
 

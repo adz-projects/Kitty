@@ -1083,12 +1083,19 @@ fn brave_api_key() -> String {
     crate::config::current().brave_api_key.clone()
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Calls Brave's LLM-context search API with bounded 429 retry/backoff.
@@ -1133,8 +1140,9 @@ async fn brave_query(
                     .headers()
                     .get("Retry-After")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .map(|v| v.clamp(0.0, MAX_RETRY_AFTER_SECONDS));
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, MAX_RETRY_AFTER_SECONDS.min(10.0)));
                 let delay = retry_after.unwrap_or_else(|| backoff_seconds(attempt));
                 tokio::time::sleep(Duration::from_secs_f64(delay)).await;
                 continue;
@@ -1556,7 +1564,16 @@ pub fn place_wikipedia(
         .filter(|a| seen.insert(normalize_url_key(&a.url)))
         .take(wikipedia_slots(count))
         .collect();
-    let head = count.saturating_sub(articles.len()).min(primary.len());
+    if primary.is_empty() && !articles.is_empty() {
+        return articles;
+    }
+    let head = if count <= 1 && !primary.is_empty() {
+        // When only 1 result was requested, keep the primary #1 result instead
+        // of letting Wikipedia replace it completely.
+        return primary;
+    } else {
+        count.saturating_sub(articles.len()).min(primary.len())
+    };
     let mut primary = primary;
     let tail = primary.split_off(head);
     primary.extend(articles);
@@ -1564,8 +1581,12 @@ pub fn place_wikipedia(
     primary
 }
 
-/// The key-free search: Firecrawl with Wikipedia, and the scraped engines
-/// only when Firecrawl produced nothing.
+/// Overall budget for a single `normal_search` call (below the daemon's 30 s
+/// MCP timeout so we always return what arrived rather than timing out blind).
+const SEARCH_DEADLINE: Duration = Duration::from_secs(24);
+
+/// The key-free search: Firecrawl with Wikipedia (within `deadline`), and the
+/// scraped engines when Firecrawl fails or spends past half the budget.
 async fn free_search(
     query: &str,
     count: usize,
@@ -1573,14 +1594,31 @@ async fn free_search(
     freshness: Option<&str>,
     outcome: &mut SearchOutcome,
 ) -> Vec<SearchItem> {
-    let (firecrawl, wikipedia) = tokio::join!(
-        crate::firecrawl::search(query, count, locale, freshness),
-        wikipedia_search(query, locale, freshness)
-    );
-    let mut primary = record_firecrawl(firecrawl, outcome);
-    let articles = record_wikipedia(query, wikipedia, outcome);
-    if primary.is_empty() {
-        primary = scraped_search(query, count, locale, outcome).await;
+    let deadline = tokio::time::Instant::now() + SEARCH_DEADLINE;
+    let mut fc_fut = Box::pin(crate::firecrawl::search(query, count, locale, freshness));
+    let mut wiki_fut = Box::pin(wikipedia_search(query, locale, freshness));
+    let (fc_res, wiki_res) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(&mut fc_fut, &mut wiki_fut)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            crate::firecrawl::FirecrawlOutcome {
+                results: Err(crate::firecrawl::FirecrawlFailure::Network(
+                    "search deadline exceeded".into(),
+                )),
+                key_failure: None,
+            },
+            Some(Err("timeout")),
+        )
+    });
+    let mut primary = record_firecrawl(fc_res, outcome);
+    let articles = record_wikipedia(query, wiki_res, outcome);
+    if primary.is_empty() && tokio::time::Instant::now() + Duration::from_secs(2) < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        primary = tokio::time::timeout(remaining, scraped_search(query, count, locale, outcome))
+            .await
+            .unwrap_or_default();
     }
     place_wikipedia(primary, articles, count)
 }
@@ -1724,7 +1762,11 @@ pub async fn web_search(
         // fixes; returning NO_RESULTS for all of them sends the model off
         // rewording a query that was never the issue. `diagnostics` is the
         // discriminator.
-        let any_ok = diagnostics.values().any(|s| s == "ok");
+        // An empty Wikipedia `"ok"` must not mask total failure of every actual
+        // web search engine as `NO_RESULTS`.
+        let any_ok = diagnostics
+            .iter()
+            .any(|(eng, s)| eng != "wikipedia" && s == "ok");
         let any_off_topic = diagnostics.values().any(|s| s == OFF_TOPIC);
         if any_off_topic && !any_ok {
             let detail = serde_json::to_string(&diagnostics).unwrap_or_default();

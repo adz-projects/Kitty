@@ -41,14 +41,28 @@ const PREFIX_CHARS: usize = 5;
 
 /// The query's content words, lowercased and deduplicated in order.
 pub fn query_terms(query: &str) -> Vec<String> {
+    // Only filter with English stopwords when the query looks primarily ASCII/English
+    // (avoids dropping valid non-English queries like French/German/Spanish).
+    let ascii_words = query.is_ascii();
     let mut seen = HashSet::new();
     words(query)
         .into_iter()
-        .filter(|w| w.chars().count() > 2)
-        .filter(|w| !crate::search::is_stopword(w) && !EXTRA_STOPWORDS.contains(&w.as_str()))
+        .filter(|w| w.chars().count() >= 2)
+        .filter(|w| {
+            !ascii_words
+                || (!crate::search::is_stopword(w)
+                    && !EXTRA_STOPWORDS.contains(&w.as_str())
+                    && !CONTRACTION_STEMS.contains(&w.as_str()))
+        })
         .filter(|w| seen.insert(w.clone()))
         .collect()
 }
+
+/// Contraction stems left after splitting on apostrophes (`doesn't` -> `doesn`).
+const CONTRACTION_STEMS: &[&str] = &[
+    "doesn", "don", "didn", "isn", "aren", "wasn", "weren", "haven", "hasn", "hadn", "won",
+    "wouldn", "shouldn", "couldn", "mustn", "ain", "ll", "ve", "re",
+];
 
 /// Whether the query is in a script written without spaces between words.
 fn unspaced_script(query: &str) -> bool {

@@ -63,6 +63,14 @@ async fn listen_once(app: &AppHandle) -> Result<(), String> {
     if !resp.status().is_success() {
         return Err(format!("the engine answered {}", resp.status()));
     }
+    // Re-apply approval policy on reconnect (in case the daemon restarted),
+    // without blocking the stream loop.
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            apply_approval_policy(&app).await;
+        });
+    }
     // Anything that paused while nobody was listening.
     recover_pending(app).await;
 
@@ -114,6 +122,8 @@ fn handle(app: &AppHandle, event: SSEEvent) {
                     session_id,
                     event.tool_name.unwrap_or_default(),
                     event.tool_args.unwrap_or(Value::Null),
+                    event.escalated,
+                    event.reason.or(event.content),
                 )
                 .await;
             });
@@ -240,12 +250,19 @@ pub(crate) async fn recover_pending(app: &AppHandle) {
     for item in items {
         let text = |key: &str| item.get(key).and_then(|v| v.as_str()).map(str::to_string);
         if let (Some(action_id), Some(session_id)) = (text("action_id"), text("session_id")) {
+            let escalated = item
+                .get("escalated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reason = text("reason");
             on_pause(
                 app,
                 action_id,
                 session_id,
                 text("tool_name").unwrap_or_default(),
                 item.get("tool_args").cloned().unwrap_or(Value::Null),
+                escalated,
+                reason,
             )
             .await;
         }
@@ -260,6 +277,8 @@ async fn on_pause(
     session_id: String,
     tool_name: String,
     tool_args: Value,
+    escalated: bool,
+    reason: Option<String>,
 ) {
     if app
         .state::<AppState>()
@@ -278,9 +297,19 @@ async fn on_pause(
     let session = session_view(app, &session_id).await;
     // A call that is itself a question for the user (a proposed task) is
     // never answered by Kitty, however safe its arguments look.
+    let mut shell_needs_person = false;
     let mut decision = if approvals::is_always_ask(&tool_name) {
         Decision::Prompt {
             warning: String::new(),
+        }
+    } else if escalated {
+        // The engine escalated this pause for a concrete containment, scope, or
+        // safety reason: never auto-approve it and never re-run the screen.
+        shell_needs_person = true;
+        Decision::Prompt {
+            warning: reason.unwrap_or_else(|| {
+                format!("The engine asked for your say-so before running {tool_name}.")
+            }),
         }
     } else if tool_name == crate::bigtiny::ssh::INSPECT_TOOL {
         // `/ssh`'s look-around: Kitty runs a read-only command itself and
@@ -292,27 +321,20 @@ async fn on_pause(
             Some(warning) => Decision::Prompt { warning },
         }
     } else if approvals::SHELL_TOOLS.contains(&tool_name.as_str()) {
-        approvals::decide_shell(
+        let (d, needs_person) = approvals::decide_shell(
             &tool_args,
             session.grants.as_ref(),
             read_anywhere(app),
             &approvals::kitty_protected_paths(),
-        )
+        );
+        shell_needs_person = needs_person;
+        d
     } else {
         approvals::decide(&tool_args, session.dirs.as_deref())
     };
-    // An "Always allow" rule cannot stop the engine asking about a shell
-    // command that reaches outside the chat's folders, so it is not offered.
-    let can_always_allow = !(approvals::SHELL_TOOLS.contains(&tool_name.as_str())
-        && session.grants.as_ref().is_some_and(|g| {
-            approvals::judge_shell(
-                &tool_args,
-                g,
-                read_anywhere(app),
-                &approvals::kitty_protected_paths(),
-            )
-            .needs_person()
-        }));
+    let can_always_allow = !escalated
+        && !shell_needs_person
+        && approvals::can_always_allow_call(&tool_name, &tool_args);
     // A shell command Kitty would allow on its own gets a second opinion from
     // the decision model, when there is one. Escalation only: a flagged
     // command goes to a person; anything else is decided as before.
@@ -561,7 +583,15 @@ fn ensure_approval_action_watcher(app: &AppHandle) {
                 .is_empty();
             if empty {
                 WATCHING.store(false, Ordering::SeqCst);
-                break;
+                let still_empty = app
+                    .state::<AppState>()
+                    .pending_approvals
+                    .lock()
+                    .unwrap()
+                    .is_empty();
+                if still_empty || WATCHING.swap(true, Ordering::SeqCst) {
+                    break;
+                }
             }
         }
     });
@@ -636,14 +666,16 @@ async fn session_view(app: &AppHandle, session_id: &str) -> SessionView {
         let Ok(client) = crate::bigtiny::client::ensure_client(app) else {
             return false;
         };
-        let s = crate::bigtiny::sessions::metadata(&client, session_id)
-            .await
-            .get("schedule_id")
-            .is_some_and(|v| !v.is_null());
-        scheduled_cache()
-            .lock()
-            .unwrap()
-            .insert(session_id.to_string(), s);
+        let meta = crate::bigtiny::sessions::metadata(&client, session_id).await;
+        if meta.is_null() {
+            return false;
+        }
+        let s = meta.get("schedule_id").is_some_and(|v| !v.is_null());
+        let mut cache = scheduled_cache().lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(session_id.to_string(), s);
         s
     };
     let (dirs, scheduled) = tokio::join!(

@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, type MouseEvent } from 'react';
+import { memo, useMemo, type MouseEvent } from 'react';
 import {
   isVisualizationToolCall,
   stripInternalMarkers,
@@ -15,8 +15,8 @@ import { MessageAttachmentChips } from './MessageAttachmentChips';
 import { VisualizationCard } from './VisualizationCard';
 import { MarkdownBlocks } from './MarkdownBlocks';
 import { OutputCards } from './OutputCards';
-import { PlanChecklist, PlanContext } from './PlanChecklist';
-import { isPlanToolCall } from '@/lib/plan';
+import { PlanChecklist } from './PlanChecklist';
+import { isPlanToolCall, type PlanView } from '@/lib/plan';
 
 /** Taps on these do their own thing and must not also toggle the message's
     actions: links, buttons (code-block copy, the Thinking toggle, the actions
@@ -49,15 +49,17 @@ export const MessageItem = memo(function MessageItem({
   message,
   index,
   progressStage,
+  plan,
 }: {
   message: Message;
   index: number;
   progressStage?: ProgressStage | null;
+  plan?: PlanView | null;
 }) {
   const toggleReveal = useMobileUiStore((s) => s.toggleRevealMessage);
   // The task plan's calls never render as tool cards: a checklist when the
-  // setting is on, nothing when it is off.
-  const plan = useContext(PlanContext)?.get(message.id);
+  // setting is on, nothing when it is off. Passed as a prop instead of read
+  // from context so unrelated streaming tokens don't defeat `React.memo`.
 
   // Two fresh arrays per render, and this component is the one that genuinely
   // does re-render every animation frame — it is the streaming message. Keyed

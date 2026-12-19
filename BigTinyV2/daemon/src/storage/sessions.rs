@@ -415,7 +415,7 @@ pub async fn tool_scope_idle_secs(
            SELECT (julianday('now') - MAX(t)) * 86400.0 FROM (
                SELECT julianday(updated_at) AS t FROM members
                UNION ALL
-               SELECT julianday(MAX(created_at)) FROM messages
+               SELECT MAX(julianday(created_at)) FROM messages
                WHERE session_id IN (SELECT id FROM members)
            )"#,
     )
@@ -423,6 +423,50 @@ pub async fn tool_scope_idle_secs(
     .fetch_one(pool)
     .await?;
     Ok(row.0.map(|s| s.max(0.0) as i64))
+}
+
+/// Idle seconds for EVERY chat folder in one grouped scan (replaces N full
+/// scans of `sessions` inside `sweep_idle_chat_caches`). Keyed by both the raw
+/// scope and its `safe_scope` folder name so non-alphanumeric scopes are never
+/// mistaken for orphaned/idle folders.
+pub async fn tool_scope_idle_secs_all(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashMap<String, i64>, StorageError> {
+    let rows: Vec<(String, Option<f64>)> = sqlx::query_as(
+        r#"SELECT
+               COALESCE(
+                   CASE WHEN json_valid(s.metadata)
+                        THEN NULLIF(json_extract(s.metadata, '$.tool_scope'), '')
+                   END,
+                   s.id
+               ) AS scope,
+               (julianday('now') - MAX(COALESCE(
+                   MAX(julianday(s.updated_at), COALESCE(m.last_msg, 0.0)),
+                   julianday(s.updated_at)
+               ))) * 86400.0 AS idle_secs
+           FROM sessions s
+           LEFT JOIN (
+               SELECT session_id, MAX(julianday(created_at)) AS last_msg
+               FROM messages
+               GROUP BY session_id
+           ) m ON m.session_id = s.id
+           GROUP BY scope"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut map: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::with_capacity(rows.len() * 2);
+    for (scope, idle) in rows {
+        let secs = idle.map(|s| s.max(0.0) as i64).unwrap_or(0);
+        let safe = crate::agent::sandbox::safe_scope(&scope);
+        map.entry(scope)
+            .and_modify(|cur| *cur = (*cur).min(secs))
+            .or_insert(secs);
+        map.entry(safe)
+            .and_modify(|cur| *cur = (*cur).min(secs))
+            .or_insert(secs);
+    }
+    Ok(map)
 }
 
 pub async fn update_session_name(
@@ -562,7 +606,9 @@ pub async fn try_acquire_compaction_lock(
     Ok(result.rows_affected() > 0)
 }
 
-/// Release the compaction lock, whether or not the pass succeeded.
+/// Release the compaction lock only if `started_at` (when given) still matches
+/// the lock row we acquired, so a stale pass's late `Drop` can never release a
+/// newer pass's live lock.
 pub async fn release_compaction_lock(
     pool: &SqlitePool,
     session_id: &str,
@@ -572,6 +618,47 @@ pub async fn release_compaction_lock(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Release the compaction lock only when `compaction_started_at` still equals
+/// the timestamp captured when this pass acquired the lock.
+pub async fn release_compaction_lock_checked(
+    pool: &SqlitePool,
+    session_id: &str,
+    acquired_at: Option<&str>,
+) -> Result<(), StorageError> {
+    match acquired_at {
+        Some(ts) => {
+            sqlx::query(
+                r#"UPDATE sessions SET compaction_state = 'idle'
+                   WHERE id = ?1 AND compaction_started_at = ?2"#,
+            )
+            .bind(session_id)
+            .bind(ts)
+            .execute(pool)
+            .await?;
+        }
+        None => {
+            release_compaction_lock(pool, session_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Read the current `compaction_started_at` stamp for `session_id`.
+pub async fn compaction_lock_stamp(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT compaction_started_at FROM sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
 }
 
 /// Commit one step of a compaction pass that is still running: memory and

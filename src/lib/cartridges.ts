@@ -112,7 +112,7 @@ export function parseCartridgeCommand(
   text: string,
   catalog: CartridgeInfo[]
 ): { cartridge: CartridgeInfo; text: string } | null {
-  const m = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const m = /^\/([A-Za-z0-9][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!m) return null;
   const name = m[1].toLowerCase();
   const cartridge = catalog.find((c) => !c.shadowed && c.command.name.toLowerCase() === name);
@@ -126,7 +126,7 @@ export function cartridgeHint(c: CartridgeInfo): string {
   if (c.command.input === 'draft') parts.push('Attach or paste the draft.');
   for (const v of c.variants) {
     if (v.id === c.default_variant || !v.triggers.length) continue;
-    parts.push(`Say “${v.triggers[0]}” for ${v.when}.`);
+    parts.push(v.when ? `Say “${v.triggers[0]}” for ${v.when}.` : `Say “${v.triggers[0]}” for ${v.id}.`);
   }
   return parts.join(' ');
 }
@@ -173,8 +173,14 @@ export function hasLiveRun(runs: CartridgeRun[], sessionId: string): boolean {
 export function upsertRun(runs: CartridgeRun[], run: CartridgeRun): CartridgeRun[] {
   const i = runs.findIndex((r) => r.id === run.id);
   if (i === -1) return [run, ...runs];
+  const prev = runs[i];
+  // Never regress a terminal run state back to `running` (e.g. when a `cancel()`
+  // or `start()` HTTP response arrives after the terminal SSE event).
+  if (!isLiveRun(prev.status) && isLiveRun(run.status)) {
+    return runs;
+  }
   const next = runs.slice();
-  next[i] = { ...next[i], ...run };
+  next[i] = { ...prev, ...run };
   return next;
 }
 

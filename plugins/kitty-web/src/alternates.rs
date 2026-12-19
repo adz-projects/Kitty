@@ -76,7 +76,7 @@ pub fn wayback_snapshot(body: &str, page_url: &str) -> Option<(String, String)> 
 
 /// `20240131120000` as `2024-01-31`.
 pub fn wayback_date(ts: &str) -> String {
-    if ts.len() >= 8 {
+    if ts.len() >= 8 && ts.as_bytes()[..8].iter().all(|b| b.is_ascii_digit()) {
         format!("{}-{}-{}", &ts[0..4], &ts[4..6], &ts[6..8])
     } else {
         ts.to_string()

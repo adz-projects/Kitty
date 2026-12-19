@@ -754,7 +754,7 @@ fn doc_load_error(document_id: &str, err: doc_store::LoadError) -> String {
             &format!("No cached document for document_id '{document_id}'."),
             None,
             Some(
-                "This document_id may have expired (only the 20 most recent documents are kept). \
+                "This document_id may have expired (only the 100 most recent documents are kept). \
                  Read the file again by path to get a fresh one.",
             ),
         ),

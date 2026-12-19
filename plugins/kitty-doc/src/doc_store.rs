@@ -415,19 +415,44 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "tmp".to_string());
-    let tmp = path.with_file_name(format!(".{stem}.tmp-{}-{n}", std::process::id()));
+    // Truncate long stems so the temp suffix stays under the 255-byte component limit.
+    let short_stem: String = stem.chars().take(180).collect();
+    let tmp = path.with_file_name(format!(".{short_stem}.tmp-{}-{n}", std::process::id()));
 
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    f.write_all(bytes)?;
-    f.flush()?;
-    drop(f);
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+    let write_res = (|| {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        f.write_all(bytes)?;
+        f.flush()?;
+        drop(f);
+        Ok::<(), std::io::Error>(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Brief bounded retry on Windows sharing violations (Defender / indexer /
+    // concurrent reader momentarily holding the target open).
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
             Err(e)
+                if cfg!(windows)
+                    && attempt < 4
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1) as u64));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
 }
 
 /// One window of units, plus whether anything follows it. Clamps rather than

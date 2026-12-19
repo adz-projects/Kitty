@@ -172,6 +172,15 @@ _kitty_globals.update(_kitty_vars)
 try:
     exec(compile(_kitty_code, "<user_code>", "exec"), _kitty_globals)
     _kitty_envelope["result"] = _kitty_globals.get("result", _kitty_globals.get("_last_result"))
+except SystemExit as _e:
+    if _e.code in (None, 0):
+        _kitty_envelope["result"] = _kitty_globals.get("result", _kitty_globals.get("_last_result"))
+    else:
+        _kitty_envelope["status"] = "error"
+        _kitty_envelope["result"] = None
+        _kitty_envelope["error_type"] = "SystemExit"
+        _kitty_envelope["error"] = str(_e.code)
+        _kitty_envelope["traceback"] = traceback.format_exc()
 except BaseException as _e:
     _tb = _e.__traceback__
     _line = None

@@ -37,6 +37,23 @@ pub const SALVAGEABLE_TOOLS: [&str; 2] = ["lean_file_write", "lean_file_append"]
 const PART_CHARS: &str = "20,000";
 
 /// Remove each call's partial arguments, returning them by call id.
+/// Take any raw partial arguments out of `calls` before they are saved, keyed
+/// by call index (so local servers that omit or reuse `call.id` never collide).
+pub fn take_partials_indexed(calls: &mut [ToolCall]) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    for (idx, call) in calls.iter_mut().enumerate() {
+        let partial = call
+            .function
+            .get_mut("arguments")
+            .and_then(Value::as_object_mut)
+            .and_then(|args| args.remove(PARTIAL_KEY));
+        if let Some(Value::String(raw)) = partial {
+            out.insert(idx, raw);
+        }
+    }
+    out
+}
+
 pub fn take_partials(calls: &mut [ToolCall]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for call in calls {
@@ -55,7 +72,7 @@ pub fn take_partials(calls: &mut [ToolCall]) -> HashMap<String, String> {
 /// Whether an `__error` text is a cut-off rather than malformed JSON: the
 /// step ended on the output limit, or the arguments simply stop.
 pub fn looks_cut_off(error: &str, step_hit_limit: bool) -> bool {
-    step_hit_limit || error.contains("EOF while parsing")
+    step_hit_limit || error.contains("EOF while parsing") || error.contains("expected ident")
 }
 
 /// What the model is told about a cut-off call that was not run.
@@ -68,7 +85,9 @@ pub fn cut_off_message(tool_name: &str, received_chars: usize, exists: bool) -> 
     if exists {
         msg.push_str(" The file already exists and was left as it was.");
     }
-    if tool_name.starts_with("lean_file_") {
+    if matches!(tool_name, "lean_file_replace_str" | "lean_file_replace_lines") {
+        msg.push_str(" Make smaller, targeted edits instead of one large replacement.");
+    } else if tool_name.starts_with("lean_file_") {
         msg.push_str(&format!(
             " Send less in one call: write a long file in parts under {PART_CHARS} characters, \
              the first with lean_file_write and each next one with lean_file_append."
@@ -85,8 +104,9 @@ pub fn kept_note(received_chars: usize, saved_chars: usize, last_line: &str) -> 
     format!(
         "[This call was cut off by the output limit after {received_chars} characters, so only \
          its first part arrived. That part was saved: {saved_chars} characters, ending with the \
-         line {last:?}. Continue with lean_file_append, starting with the text that comes after \
-         that line, in parts under {PART_CHARS} characters.]"
+         line {last:?} (already followed by a newline). Continue with lean_file_append starting \
+         directly with the next line — no extra leading newline — in parts under {PART_CHARS} \
+         characters.]"
     )
 }
 
@@ -118,9 +138,17 @@ pub fn resolve(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+        // Resolve relative path against `session_cwd` rather than daemon cwd.
+        let check_path = if std::path::Path::new(path).is_absolute() {
+            std::path::PathBuf::from(path)
+        } else if let Some(cwd) = session_cwd.filter(|c| !c.trim().is_empty()) {
+            std::path::Path::new(cwd).join(path)
+        } else {
+            std::path::PathBuf::from(path)
+        };
         // A write would replace an existing file with its first part. A
         // home-relative path cannot be checked here; it is left alone too.
-        exists = tool_name == "lean_file_write" && std::path::Path::new(path).exists();
+        exists = tool_name == "lean_file_write" && check_path.exists();
         if !exists && !path.starts_with('~') {
             *tool_args = args;
             return Some(kept_note(received, kept.saved_chars, &kept.last_line));
@@ -146,7 +174,11 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
         return None;
     }
     let parsed = parse_prefix(raw)?;
-    if parsed.cut_in.as_deref() != Some("content") {
+    // Salvage when cut inside `content`, OR when `content` closed and only the
+    // trailing brace/whitespace was cut off (do not discard a whole 20k write
+    // for a single missing `}`).
+    let cut_ok = parsed.cut_in.as_deref() == Some("content") || parsed.cut_in.is_none();
+    if !cut_ok {
         return None;
     }
     let path = parsed.fields.get("path")?.as_str()?.trim();
@@ -154,10 +186,15 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
         return None;
     }
     let content = parsed.fields.get("content")?.as_str()?;
-    // Up to the last line break, so the model continues from a whole line.
-    let kept = match content.rfind('\n') {
-        Some(i) if i > 0 => content[..=i].to_string(),
-        _ => content.to_string(),
+    // If `content` closed completely, keep all of it; otherwise trim to the
+    // last complete line so mid-word/leading-`\n` fragments are never saved.
+    let kept = if parsed.cut_in.is_none() {
+        content.to_string()
+    } else {
+        match content.rfind('\n') {
+            Some(i) if i > 0 => content[..=i].to_string(),
+            _ => return None,
+        }
     };
     if kept.trim().is_empty() {
         return None;
@@ -281,10 +318,16 @@ fn read_string(raw: &str, start: usize) -> (String, usize, bool) {
                     _ => None,
                 };
                 if let Some(ch) = simple {
+                    pending_high = None;
                     out.push(ch);
                     continue;
                 }
                 if e != 'u' {
+                    // Preserve unknown escapes (e.g. `\d`, `\s`, Windows paths)
+                    // rather than silently deleting both characters.
+                    pending_high = None;
+                    out.push('\\');
+                    out.push(e);
                     continue;
                 }
                 let hex: String = (0..4)
@@ -294,10 +337,19 @@ fn read_string(raw: &str, start: usize) -> (String, usize, bool) {
                     break;
                 }
                 let Ok(unit) = u16::from_str_radix(&hex, 16) else {
-                    break;
+                    // Non-hex `\u` (e.g. `C:\users\...`): keep verbatim and continue.
+                    pending_high = None;
+                    out.push('\\');
+                    out.push('u');
+                    out.push_str(&hex);
+                    continue;
                 };
                 match (pending_high.take(), unit) {
                     (None, 0xD800..=0xDBFF) => pending_high = Some(unit),
+                    (Some(_), 0xD800..=0xDBFF) => {
+                        out.push('\u{FFFD}');
+                        pending_high = Some(unit);
+                    }
                     (Some(high), 0xDC00..=0xDFFF) => {
                         if let Some(ch) =
                             char::decode_utf16([high, unit]).next().and_then(Result::ok)
@@ -308,7 +360,10 @@ fn read_string(raw: &str, start: usize) -> (String, usize, bool) {
                     (_, u) => out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}')),
                 }
             }
-            c => out.push(c),
+            c => {
+                pending_high = None;
+                out.push(c);
+            }
         }
     }
     (out, raw.len(), false)

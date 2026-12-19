@@ -217,7 +217,18 @@ pub fn render(template: &str, vars: &BTreeMap<String, String>) -> String {
 pub fn render_task(command: &Command, request: &str, documents: &[String]) -> String {
     let request = request.trim();
     match command.input {
-        InputKind::Text => request.to_string(),
+        InputKind::Text => {
+            if documents.is_empty() {
+                request.to_string()
+            } else {
+                let docs: Vec<&str> = documents.iter().map(|d| d.trim()).filter(|d| !d.is_empty()).collect();
+                if docs.is_empty() {
+                    request.to_string()
+                } else {
+                    format!("{request}{SEPARATOR}{}\n", docs.join(SEPARATOR))
+                }
+            }
+        }
         InputKind::Draft => {
             let request = if request.is_empty() {
                 command.default_request.as_str()
@@ -538,8 +549,8 @@ pub fn parse(source: &Source, folder: Option<&str>) -> Result<Cartridge, Vec<Str
             stage_tools.insert(sid.clone(), tools);
         }
         match s.max_steps {
-            Some(n) if n >= 1 => {}
-            other => errs.push(format!("{at}.max_steps {other:?} must be at least 1")),
+            Some(n) if (1..=100).contains(&n) => {}
+            other => errs.push(format!("{at}.max_steps {other:?} must be between 1 and 100")),
         }
         if let Some(cap) = s.max_tool_calls {
             if cap < 0 {
@@ -547,8 +558,8 @@ pub fn parse(source: &Source, folder: Option<&str>) -> Result<Cartridge, Vec<Str
             }
         }
         if let Some(t) = s.timeout_secs {
-            if t < 1 {
-                errs.push(format!("{at}.timeout_secs must be at least 1"));
+            if !(1..=3600).contains(&t) {
+                errs.push(format!("{at}.timeout_secs must be between 1 and 3600"));
             }
         }
         for k in s.vars.keys() {
@@ -615,6 +626,8 @@ pub fn parse(source: &Source, folder: Option<&str>) -> Result<Cartridge, Vec<Str
         }
         if v.stages.is_empty() {
             errs.push(format!("{at} lists no stages"));
+        } else if v.stages.len() > 16 {
+            errs.push(format!("{at} lists more than 16 stages"));
         }
 
         let mut resolved: Vec<Stage> = Vec::new();
@@ -868,7 +881,7 @@ file = true
             "must equal its folder name",
             "default_variant \"nope\" is not a variant",
             "stage \"b\" continues \"write\", which has not run before it",
-            "[stages.write].max_steps Some(0) must be at least 1",
+            "[stages.write].max_steps Some(0) must be between 1 and 100",
             "[stages.b].tools \"@one2\" must name a stage",
             "uses {{critique}}, which nothing fills",
         ] {

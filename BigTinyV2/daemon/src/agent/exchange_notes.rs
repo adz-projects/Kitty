@@ -211,8 +211,18 @@ fn text_of(m: &Value) -> String {
 }
 
 /// The user's message, if the exchange starts with one.
+/// Boilerplate appended on "Regenerate" turns (same constant as
+/// `memorabilia_harvest::REGENERATE_NOTE`).
+const REGENERATE_NOTE: &str =
+    "\n\n(Please reconsider your previous answer above and provide an improved response.)";
+
 fn user_message(rows: &[Value]) -> Option<String> {
-    rows.first().filter(|m| role(m) == "user").map(text_of)
+    rows.first()
+        .filter(|m| role(m) == "user")
+        .map(|m| {
+            let t = text_of(m);
+            t.strip_suffix(REGENERATE_NOTE).unwrap_or(&t).to_string()
+        })
 }
 
 /// The assistant's last message with text: its reply.
@@ -526,7 +536,7 @@ pub fn fallback_note(rows: &[Value]) -> Note {
 
 static SELF_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:I'm an?|I am an?|I work (?:at|as|in|for)|I run|I live in|I'm based in|my name is|we're both|we are both)\b[^.!?;
+        r"(?i)\b(?:I'm an?|I am an?|I work (?:at|as|in|for)|I run (?:an?|my|our|the|IT\b)|I live in|I'm based in|my name is|we're both|we are both)\b[^.!?;
 ]{2,100}",
     )
     .unwrap()
@@ -711,7 +721,13 @@ pub fn files_written(rows: &[Value]) -> Vec<String> {
         .filter(|m| role(m) == "tool")
         .filter(|m| {
             let t = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            t.starts_with("[Tool '") || t.contains(" denied") || t.contains("\"ok\":false")
+            t.starts_with("[Tool '")
+                || (t.starts_with("Tool ") && t.contains(" call failed:"))
+                || t.contains(" denied")
+                || t.contains("\"ok\":false")
+                || t.contains("\"ok\": false")
+                || t.contains("\"status\":\"error\"")
+                || t.contains("\"status\": \"error\"")
         })
         .filter_map(|m| m.get("tool_call_id").and_then(|v| v.as_str()))
         .collect();
@@ -737,22 +753,31 @@ pub fn files_written(rows: &[Value]) -> Vec<String> {
     out
 }
 
-/// A deliverable's text, verbatim: the reply's head, and its tail when it is
-/// long. Copied by code, so it can never be paraphrased or invented.
+/// A deliverable's text, verbatim (preserving Markdown line breaks and
+/// headings): the reply's head, and its tail when it is long.
 pub fn deliverable_excerpt(rows: &[Value]) -> Option<String> {
     let reply = final_reply(rows)?;
-    let words: Vec<&str> = reply.split_whitespace().collect();
-    if words.len() < 60 {
+    let word_count = reply.split_whitespace().count();
+    if word_count < 60 {
         return None;
     }
-    let text = if words.len() > 240 {
-        format!(
-            "{} \u{2026} {}",
-            words[..200].join(" "),
-            words[words.len() - 40..].join(" ")
-        )
+    let text = if reply.chars().count() > EXCERPT_MAX {
+        let head_budget = (EXCERPT_MAX * 4) / 5;
+        let tail_budget = EXCERPT_MAX.saturating_sub(head_budget + 8);
+        let head_end = reply
+            .char_indices()
+            .nth(head_budget)
+            .map(|(i, _)| i)
+            .unwrap_or(reply.len());
+        let tail_start = reply
+            .char_indices()
+            .rev()
+            .nth(tail_budget)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        format!("{}\n\u{2026}\n{}", reply[..head_end].trim_end(), reply[tail_start..].trim_start())
     } else {
-        words.join(" ")
+        reply.trim().to_string()
     };
     Some(cut(&text, EXCERPT_MAX))
 }
@@ -791,7 +816,7 @@ const STOPWORDS: &[&str] = &[
 fn words(s: &str) -> std::collections::HashSet<String> {
     norm(s)
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(w))
+        .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(w))
         .map(str::to_string)
         .collect()
 }
@@ -816,7 +841,8 @@ fn ledger(slots: &Map<String, Value>) -> Vec<LedgerEntry> {
 /// Whether two items' `about` name the same thing.
 /// Whether two topics name the same thing. A topic may list several
 /// ("spelling, word limit"); two match when a part of one equals a part of
-/// the other, or holds all its words ("length limit" and "length").
+/// the other (exact equality avoids generic single words like "formatting"
+/// wiping out unrelated "output formatting" entries).
 fn same_topic(a: &str, b: &str) -> bool {
     let parts = |t: &str| -> Vec<std::collections::HashSet<String>> {
         t.split([',', ';', '/', '&'])
@@ -826,8 +852,7 @@ fn same_topic(a: &str, b: &str) -> bool {
             .collect()
     };
     let (a, b) = (parts(a), parts(b));
-    a.iter()
-        .any(|x| b.iter().any(|y| x.is_subset(y) || y.is_subset(x)))
+    a.iter().any(|x| b.iter().any(|y| x == y))
 }
 
 /// Add an item. The same item said again (most of its words), or a newer one
@@ -1242,7 +1267,13 @@ pub async fn ensure_notes(
                 .local_only(&note_prompt(exchanges[i]), &NOTE_SCHEMA)
                 .await
             {
-                Some(raw) => notes[i] = Some(ground_note(&raw, exchanges[i])),
+                Some(raw) => {
+                    let note = ground_note(&raw, exchanges[i]);
+                    if let (Some(s), Some(e)) = (starts[i], ends[i]) {
+                        save_note(pool, session_id, s, e, &note).await;
+                    }
+                    notes[i] = Some(note);
+                }
                 None => for_batch.push(i),
             }
         }
@@ -1279,11 +1310,19 @@ pub async fn ensure_notes(
             Ok(reply) => {
                 for (k, &i) in group.iter().enumerate() {
                     if let Some(raw) = note_from_batch(&reply, k) {
-                        notes[i] = Some(ground_note(raw, exchanges[i]));
+                        let note = ground_note(raw, exchanges[i]);
+                        if let (Some(s), Some(e)) = (starts[i], ends[i]) {
+                            save_note(pool, session_id, s, e, &note).await;
+                        }
+                        notes[i] = Some(note);
                     }
                 }
             }
-            Err(e) if e.contains("yielded its slot") => return Err(e),
+            Err(e) if e.contains("yielded its slot") => {
+                // Notes already produced by `local_only` or earlier chunks were
+                // saved immediately as they completed.
+                return Err(e);
+            }
             Err(e) => tracing::warn!(
                 "compaction: notes call failed for {session_id}: {e}; code writes them"
             ),
@@ -1291,9 +1330,12 @@ pub async fn ensure_notes(
     }
 
     for &i in &missing {
-        let note = notes[i].get_or_insert_with(|| fallback_note(exchanges[i]));
-        if let (Some(s), Some(e)) = (starts[i], ends[i]) {
-            save_note(pool, session_id, s, e, note).await;
+        if notes[i].is_none() {
+            let note = fallback_note(exchanges[i]);
+            if let (Some(s), Some(e)) = (starts[i], ends[i]) {
+                save_note(pool, session_id, s, e, &note).await;
+            }
+            notes[i] = Some(note);
         }
     }
     Ok(notes)

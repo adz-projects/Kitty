@@ -19,7 +19,7 @@
 //! | Instances  | Fresh `Store` + instance per call; no reuse between runs |
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -59,6 +59,35 @@ struct StoreState {
     limits: StoreLimits,
 }
 
+/// Active-run counter paired with a condvar so the epoch ticker parks with
+/// zero wakeups while no guest is executing (important for Android battery).
+fn epoch_gate() -> &'static (Mutex<usize>, Condvar) {
+    static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct ActiveRunGuard;
+
+impl ActiveRunGuard {
+    fn enter() -> Self {
+        let (lock, cv) = epoch_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        if *active == 1 {
+            cv.notify_all();
+        }
+        Self
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let (lock, _cv) = epoch_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+    }
+}
+
 /// Shared, process-wide engine.
 ///
 /// Reused deliberately: an `Engine` owns the compilation cache and the epoch
@@ -66,34 +95,66 @@ struct StoreState {
 /// runs comes from a fresh `Store` (and therefore fresh linear memory,
 /// fresh WASI context, fresh fuel/epoch budget) per call, not from a fresh
 /// engine.
-pub fn engine() -> &'static Engine {
-    static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        let mut config = Config::new();
-        // Wall-clock timeouts. Chosen over fuel metering as the *primary*
-        // mechanism because the tool contract promises `timeout_s` in
-        // seconds, and fuel is a deterministic instruction count with no
-        // stable mapping to wall time — a fuel budget that lets CPython
-        // finish importing its stdlib on one machine can be wildly wrong on
-        // another. Fuel remains available for callers who want determinism
-        // (see `RunRequest::fuel`).
-        config.epoch_interruption(true);
-        config.consume_fuel(true);
-        let engine = Engine::new(&config).expect("wasmtime engine config is valid");
+/// Tracked engines ticked by the single parked epoch thread.
+fn ticked_engines() -> &'static Mutex<Vec<Engine>> {
+    static ENGINES: OnceLock<Mutex<Vec<Engine>>> = OnceLock::new();
+    ENGINES.get_or_init(|| Mutex::new(Vec::new()))
+}
 
-        // One ticker for the process. Daemon-style: it exits with the
-        // process, and an idle tick is a single atomic increment.
-        let ticker = engine.clone();
+fn spawn_epoch_ticker_once() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
         std::thread::Builder::new()
             .name("kitty-wasm-epoch".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                ticker.increment_epoch();
+            .spawn(move || {
+                let (lock, cv) = epoch_gate();
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _guard = cv
+                        .wait_while(guard, |active| *active == 0)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(_guard);
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    let engines = ticked_engines().lock().unwrap_or_else(|e| e.into_inner());
+                    for eng in engines.iter() {
+                        eng.increment_epoch();
+                    }
+                }
             })
             .expect("failed to spawn epoch ticker");
+    });
+}
 
-        engine
-    })
+fn build_engine(with_fuel: bool) -> Engine {
+    let mut config = Config::new();
+    // Wall-clock timeouts via epoch interruption. Fuel instrumentation is kept
+    // off on the default engine so CPython doesn't pay fuel-check overhead on
+    // every basic block; callers wanting determinism use `fuel_engine()`.
+    config.epoch_interruption(true);
+    if with_fuel {
+        config.consume_fuel(true);
+    }
+    let engine = Engine::new(&config).expect("wasmtime engine config is valid");
+    ticked_engines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(engine.clone());
+    spawn_epoch_ticker_once();
+    engine
+}
+
+/// Shared, process-wide engine without fuel instrumentation (used by
+/// `execute_math_python` and ordinary wall-clock-bounded runs).
+pub fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| build_engine(false))
+}
+
+/// Shared, process-wide engine with deterministic fuel metering enabled.
+/// Allocated lazily only when a caller opts into `RunRequest::fuel`.
+pub fn fuel_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| build_engine(true))
 }
 
 /// A directory granted to the guest.
@@ -198,7 +259,7 @@ pub struct RunOutput {
 /// `tokio::task::spawn_blocking`. Running a CPU-bound sandbox on a blocking
 /// thread is what you'd want regardless; the panic just makes it mandatory.
 pub fn run_module(module: &Module, request: &RunRequest) -> Result<RunOutput> {
-    let engine = engine();
+    let engine = module.engine();
 
     let stdout = CaptureStream::default();
     let stderr = CaptureStream::default();
@@ -250,12 +311,9 @@ pub fn run_module(module: &Module, request: &RunRequest) -> Result<RunOutput> {
     store.set_epoch_deadline(ticks);
 
     if let Some(fuel) = request.fuel {
-        store.set_fuel(fuel)?;
-    } else {
-        // `consume_fuel` is on engine-wide (so callers *can* opt into
-        // determinism), which means every store must be given a budget or it
-        // traps immediately. Effectively-unbounded stands in for "off".
-        store.set_fuel(u64::MAX)?;
+        store.set_fuel(fuel).context(
+            "fuel budget requested for a module not compiled with sandbox::fuel_engine()",
+        )?;
     }
 
     let mut linker: Linker<StoreState> = Linker::new(engine);
@@ -263,6 +321,7 @@ pub fn run_module(module: &Module, request: &RunRequest) -> Result<RunOutput> {
         .context("failed to link WASI preview1")?;
 
     let started = Instant::now();
+    let _active_run = ActiveRunGuard::enter();
     let outcome = (|| -> Outcome {
         let instance = match linker.instantiate(&mut store, module) {
             Ok(i) => i,
@@ -332,13 +391,46 @@ fn classify_trap(err: &anyhow::Error) -> Outcome {
 /// deserialize, gets deleted, and is transparently rebuilt under the same
 /// key — so an upgrade degrades to "slow once" with no stale files left
 /// behind, and there is no version constant that can drift out of sync.
+/// Small bounded in-memory cache of compiled/deserialized `Module`s (keyed by
+/// `cache_key`), so warm calls skip reading and deserializing the ~26 MB
+/// `.cwasm` from disk every time. `Module` is immutable and `Clone` is an Arc
+/// bump.
+const MEM_CACHE_CAP: usize = 4;
+
+fn mem_cache() -> &'static Mutex<Vec<(String, Module)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, Module)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn mem_cache_get(key: &str) -> Option<Module> {
+    let mut cache = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let module = entry.1.clone();
+    cache.push(entry);
+    Some(module)
+}
+
+fn mem_cache_put(key: String, module: Module) {
+    let mut cache = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(k, _)| k != &key);
+    cache.push((key, module));
+    if cache.len() > MEM_CACHE_CAP {
+        cache.remove(0);
+    }
+}
+
 pub fn load_module_cached(path: &Path, cache_dir: &Path) -> Result<Module> {
     let key = cache_key(path)
         .with_context(|| format!("failed to stat wasm module at {}", path.display()))?;
+    if let Some(module) = mem_cache_get(&key) {
+        return Ok(module);
+    }
     let cached = cache_dir.join(format!("{key}.cwasm"));
 
     if cached.exists() {
         if let Some(module) = load_cached_entry(&cached) {
+            mem_cache_put(key, module.clone());
             return Ok(module);
         }
         let _ = std::fs::remove_file(&cached);
@@ -369,6 +461,7 @@ pub fn load_module_cached(path: &Path, cache_dir: &Path) -> Result<Module> {
         }
     }
 
+    mem_cache_put(key, module.clone());
     Ok(module)
 }
 
@@ -487,7 +580,11 @@ mod tests {
 
     #[test]
     fn fuel_exhaustion_is_reported_distinctly_from_a_timeout() {
-        let module = wat_module(r#"(module (func (export "_start") (loop $l (br $l))))"#);
+        let module = Module::new(
+            fuel_engine(),
+            r#"(module (func (export "_start") (loop $l (br $l))))"#,
+        )
+        .expect("test WAT should compile");
         let out = run(
             &module,
             RunRequest {

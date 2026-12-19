@@ -278,14 +278,15 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         out
     };
 
-    lines.extend(list_block(
-        "Decision Rationale",
-        &path_strings(&slots, "decision_rationale"),
-    ));
-    lines.extend(list_block(
-        "Decisions",
-        &exchange_notes::render_ledger(&slots, "decision"),
-    ));
+    let decisions_new = exchange_notes::render_ledger(&slots, "decision");
+    if !decisions_new.is_empty() {
+        lines.extend(list_block("Decisions", &decisions_new));
+    } else {
+        lines.extend(list_block(
+            "Decision Rationale",
+            &path_strings(&slots, "decision_rationale"),
+        ));
+    }
 
     let ident = vec![
         (
@@ -313,31 +314,31 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         &exchange_notes::render_files(&slots),
     ));
 
-    let facts = vec![
-        (
-            "personal",
-            path_strings(&slots, "user_facts_and_entities.personal_details"),
-        ),
-        (
-            "entities",
-            path_strings(&slots, "user_facts_and_entities.named_entities"),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, v)| !v.is_empty())
-    .collect::<Vec<_>>();
-    if !facts.is_empty() {
-        has_content = true;
-        lines.push("## User Facts & Entities".to_string());
-        for (sub, v) in facts {
-            lines.push(format!("- {sub}: {}", v.join(", ")));
+    let facts_new = exchange_notes::render_ledger(&slots, "fact");
+    if !facts_new.is_empty() {
+        lines.extend(list_block("About the User", &facts_new));
+    } else {
+        let facts = vec![
+            (
+                "personal",
+                path_strings(&slots, "user_facts_and_entities.personal_details"),
+            ),
+            (
+                "entities",
+                path_strings(&slots, "user_facts_and_entities.named_entities"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .collect::<Vec<_>>();
+        if !facts.is_empty() {
+            has_content = true;
+            lines.push("## User Facts & Entities".to_string());
+            for (sub, v) in facts {
+                lines.push(format!("- {sub}: {}", v.join(", ")));
+            }
         }
     }
-
-    lines.extend(list_block(
-        "About the User",
-        &exchange_notes::render_ledger(&slots, "fact"),
-    ));
     lines.extend(list_block(
         "How This Chat Got Here",
         &exchange_notes::render_timeline(&slots),
@@ -1192,9 +1193,11 @@ const JUDGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 /// Characters of each message shown to the filler question.
 const JUDGE_MESSAGE_CHARS: usize = 600;
 /// Characters of the user's message shown to the key questions.
+#[cfg(test)]
 const JUDGE_USER_CHARS: usize = 1_200;
 
 /// The user's message in an exchange, as the key questions see it.
+#[cfg(test)]
 fn user_text(exchange: &[Value]) -> Option<String> {
     let m = exchange
         .iter()
@@ -1205,6 +1208,7 @@ fn user_text(exchange: &[Value]) -> Option<String> {
 }
 
 /// The key score from the three answers.
+#[cfg(test)]
 fn key_score(p_rule: f32, p_fact: f32, p_one_off: f32) -> f32 {
     p_rule.max(p_fact) * (1.0 - p_one_off)
 }
@@ -1255,25 +1259,10 @@ async fn judge_exchanges(
         let Some(p_filler) = filler.get("filler").and_then(|a| a.yes) else {
             break;
         };
-        // An exchange with no user message (a run that starts mid-turn) can
-        // only be judged for filler.
-        let key = match user_text(ex) {
-            Some(text) => {
-                let Some(answers) = hub
-                    .ask(app_id, Feature::Compaction, &text, &key_q, JUDGE_BUDGET)
-                    .await
-                else {
-                    break;
-                };
-                let p = |name: &str| answers.get(name).and_then(|a| a.yes);
-                match (p("rule"), p("fact"), p("one_off")) {
-                    (Some(r), Some(f), Some(o)) => key_score(r, f, o),
-                    _ => 0.0,
-                }
-            }
-            None => 0.0,
-        };
-        *slot = Some((p_filler, key));
+        // Skip the unused `key_q` decider calls (nothing consumes
+        // `MARK_KEY_EXCHANGE`). Keep `p_filler` to filter filler exchanges.
+        let _ = &key_q;
+        *slot = Some((p_filler, 0.0));
     }
     out
 }
@@ -1447,9 +1436,11 @@ pub async fn run_compaction(
     // new turn cancels the session's background work). Released in ordinary
     // code, an aborted pass left the lock held until it went stale, and the
     // pass the next overflow started was refused meanwhile.
+    let acquired_at = sessions::compaction_lock_stamp(pool, session_id).await;
     let _lock = CompactionLock {
         pool: pool.clone(),
         session_id: session_id.to_string(),
+        acquired_at,
     };
 
     run_compaction_inner(
@@ -1468,19 +1459,27 @@ pub async fn run_compaction(
     .await
 }
 
-/// Holds a session's compaction lock; releases it on drop.
+/// Holds a session's compaction lock; releases it on drop (checked against
+/// `acquired_at` so a stale pass cannot release a newer pass's live lock).
 struct CompactionLock {
     pool: SqlitePool,
     session_id: String,
+    acquired_at: Option<String>,
 }
 
 impl Drop for CompactionLock {
     fn drop(&mut self) {
         let pool = self.pool.clone();
         let session_id = std::mem::take(&mut self.session_id);
+        let acquired_at = self.acquired_at.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = sessions::release_compaction_lock(&pool, &session_id).await;
+                let _ = sessions::release_compaction_lock_checked(
+                    &pool,
+                    &session_id,
+                    acquired_at.as_deref(),
+                )
+                .await;
             });
         }
     }
@@ -1570,7 +1569,10 @@ async fn run_compaction_inner(
     }
 
     let high_water = compaction_high_water(token_cfg, context_length);
-    let low_water = (context_length as f64 * token_cfg.compaction_target_ratio) as i32;
+    // Guarantee hysteresis so 8k-60k windows do not have `high_water == low_water`
+    // and thrash the KV prefix cache by folding 1 exchange on every turn.
+    let low_water = ((context_length as f64 * token_cfg.compaction_target_ratio) as i32)
+        .min(high_water / 2);
 
     // Sum only the FOLDABLE rows' tokens, not `rows.iter()` as a whole. The
     // old `total_tokens` included the reserved live tail (never foldable) and
@@ -1655,36 +1657,43 @@ async fn run_compaction_inner(
     // budget is the window less the instructions, the schema, the reply and
     // a margin. Anything that does not fit is folded by a later pass below
     // rather than dropped.
+    // The owning app's choice of summarizer, read before sizing chunks so
+    // `fold_budget` reflects the model that actually writes the notes.
+    let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
+    let uses_local_summarizer =
+        matches!(choice, crate::agent::summarizer_model::SummarizerModel::Local);
     let fold_budget = {
         let overhead = count_messages_tokens(&exchange_notes::batch_prompt(&[]))
             + count_text_tokens(&exchange_notes::batch_schema(1).to_string()) * 2;
-        // With a local summarizer (Windows), chunks are sized to its own
-        // window, which is usually smaller than the chat model's.
-        let window = summarizer
-            .local_window()
-            .map_or(context_length, |w| w.min(context_length));
+        let window = if uses_local_summarizer {
+            summarizer
+                .local_window()
+                .map_or(context_length, |w| w.min(context_length))
+        } else {
+            context_length
+        };
         let budget = window
             .saturating_sub(overhead)
             .saturating_sub(SUMMARIZER_REPLY_RESERVE)
             .saturating_sub(SUMMARIZER_PROMPT_MARGIN);
-        // A window too small to hold even the overhead still gets a usable
-        // floor: one exchange is folded per pass regardless (see the
-        // `is_empty` guard in the chunk loop).
         budget.max(1024) as i64
     };
     // Split the fold region into window-sized chunks of whole exchanges,
-    // oldest first, stopping once enough has been folded to bring the rest
-    // under low-water. Each exchange carries whether the decision model
-    // called it filler.
+    // oldest first, stopping once enough raw tokens have been folded to bring
+    // the rest under low-water. Chunk *packing* uses the rendered exchange
+    // token count (tool outputs are dropped by `render_exchange`), so
+    // tool-heavy exchanges pack into one batch instead of 4 single calls.
     let mut chunks: Vec<Vec<(Vec<Value>, bool)>> = Vec::new();
     let mut current: Vec<(Vec<Value>, bool)> = Vec::new();
-    let mut current_tokens: i64 = 0;
+    let mut current_rendered_tokens: i64 = 0;
     let mut remaining_tokens = foldable_tokens;
     for (i, exchange) in candidate_exchanges.into_iter().enumerate() {
         let exchange_tokens: i64 = exchange
             .iter()
             .map(|v| token_of(v.get("rowid").and_then(|r| r.as_i64()).unwrap_or(0)))
             .sum();
+        let rendered_tokens =
+            count_text_tokens(&exchange_notes::render_exchange(&exchange)) as i64;
         // A dropped exchange rides along so the watermark passes it, but
         // gets no note, so it costs the chunk nothing.
         if dropped[i] {
@@ -1697,12 +1706,12 @@ async fn run_compaction_inner(
         }
         // Never a new chunk on an empty one: a single exchange larger than
         // the whole budget still has to go somewhere.
-        if !current.is_empty() && current_tokens + exchange_tokens > fold_budget {
+        if !current.is_empty() && current_rendered_tokens + rendered_tokens > fold_budget {
             chunks.push(std::mem::take(&mut current));
-            current_tokens = 0;
+            current_rendered_tokens = 0;
         }
         current.push((exchange, false));
-        current_tokens += exchange_tokens;
+        current_rendered_tokens += rendered_tokens;
         remaining_tokens -= exchange_tokens;
         if remaining_tokens <= low_water as i64 {
             break;
@@ -1722,8 +1731,6 @@ async fn run_compaction_inner(
     // paid for, and the next pass starts after it.
     let mut merged = existing_slots.clone().unwrap_or_else(|| json!({}));
     let mut watermark = compacted_through;
-    // The owning app's choice of summarizer, read once per compaction.
-    let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
     let user_rowids = exchange_notes::turn_numbers(pool, session_id).await;
     let plan = crate::plan::load(pool, session_id).await;
     let mut folded_rows = 0usize;
@@ -1894,10 +1901,11 @@ mod tests {
         let exchanges: Vec<Vec<Value>> = (0..12).map(|_| ex("a", "b")).collect();
         let ratings = judge_exchanges(&hub, "kitty", &exchanges).await;
         assert_eq!(ratings.len(), 12);
-        // key = max(0.8, 0.2) × (1 − 0.25)
+        // `key_q` decider calls are skipped because nothing consumes
+        // `MARK_KEY_EXCHANGE`, so key score stays 0.0 while filler is rated.
         assert!(ratings
             .iter()
-            .all(|r| r.is_some_and(|(f, k)| (f - 0.1).abs() < 1e-6 && (k - 0.6).abs() < 1e-6)));
+            .all(|r| r.is_some_and(|(f, k)| (f - 0.1).abs() < 1e-6 && k.abs() < 1e-6)));
 
         let mut failing = Scripted::yes(|_, _| 0.0);
         failing.fail = true;

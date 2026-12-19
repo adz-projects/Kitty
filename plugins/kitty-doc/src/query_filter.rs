@@ -133,26 +133,41 @@ pub fn filter_by_query(
     };
 
     let query_words = words_lower(query);
-    if query_words.is_empty() {
-        let (p, truncated, next_offset) = page(items, offset, max_results, items.len());
-        return QueryFilterResult {
-            items: p,
-            truncated,
-            total_matches: items.len(),
-            next_offset,
-            no_match: false,
-        };
-    }
-
-    let ranked = rank(items, &query_words);
+    let ranked: Vec<usize> = if query_words.is_empty() {
+        let q_lower = query.to_lowercase();
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.to_lowercase().contains(&q_lower))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        let mut r = rank(items, &query_words);
+        if r.is_empty() {
+            // Fall back to case-insensitive substring match so e.g. `"tokens"`
+            // finds `max_tokens` and `"auth"` finds `authenticate`.
+            let q_lower = query.to_lowercase();
+            let q_words_vec: Vec<&str> = query_words.iter().map(String::as_str).collect();
+            r = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    let il = item.to_lowercase();
+                    il.contains(&q_lower) || q_words_vec.iter().all(|w| il.contains(w))
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
+        r
+    };
 
     if ranked.is_empty() {
-        let (p, truncated, next_offset) = page(items, offset, max_results, items.len());
+        let (p, truncated, _) = page(items, offset, max_results, items.len());
         return QueryFilterResult {
             items: p,
             truncated,
             total_matches: 0,
-            next_offset,
+            next_offset: None,
             no_match: true,
         };
     }

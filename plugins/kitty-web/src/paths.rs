@@ -110,6 +110,169 @@ pub fn log_download_source(sources: &std::path::Path, file: &std::path::Path, ur
     let _ = written;
 }
 
+/// Check whether `target` is safe to write for `lean_web_scrape(path=...)`:
+/// absolute, no Windows reserved device names or NTFS ADS, and inside an
+/// allowed root (`KITTY_ALLOWED_DIRS` / `KITTY_ALLOWED_DIRS_FILE` / home /
+/// plugin home) with nearest existing ancestor canonicalized.
+pub fn validate_save_target(target: &std::path::Path) -> Result<(), String> {
+    if !target.is_absolute() {
+        return Err("path must be a full path to save the page to.".into());
+    }
+    if cfg!(windows) {
+        let s = target.to_string_lossy();
+        let after_drive = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+            &s[2..]
+        } else {
+            &s[..]
+        };
+        if after_drive.contains(':') {
+            return Err("path contains an unsupported ':' stream separator.".into());
+        }
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+            if matches!(
+                stem.to_ascii_uppercase().as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                return Err(format!("'{name}' is a reserved Windows device name."));
+            }
+        }
+    }
+    let normalized = lexically_normalize(target);
+    let candidate = canonicalize_nearest(&normalized);
+    let roots = allowed_save_roots();
+    if roots.is_empty() {
+        return Err("no allowed save directories are configured.".into());
+    }
+    let ok = roots.iter().any(|r| {
+        let r_canon = canonicalize_nearest(&lexically_normalize(r));
+        is_within(&r_canon, &candidate)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is outside the folders this session may write.",
+            target.display()
+        ))
+    }
+}
+
+fn allowed_save_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(h) = home_dir() {
+        roots.push(h);
+    }
+    if let Ok(env_dirs) = std::env::var("KITTY_ALLOWED_DIRS") {
+        for p in std::env::split_paths(&env_dirs) {
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+    }
+    if let Ok(file) = std::env::var("KITTY_ALLOWED_DIRS_FILE") {
+        if let Ok(raw) = std::fs::read_to_string(file) {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                for s in list {
+                    if !s.trim().is_empty() {
+                        roots.push(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn lexically_normalize(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_nearest(path: &std::path::Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut full = real;
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return full;
+        }
+        let name = cur.file_name().map(|n| n.to_os_string());
+        if !cur.pop() {
+            return path.to_path_buf();
+        }
+        if let Some(n) = name {
+            tail.push(n);
+        }
+    }
+}
+
+fn is_within(base: &std::path::Path, candidate: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        let norm = |p: &std::path::Path| {
+            let s = p.to_string_lossy().replace('/', "\\");
+            let s = if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+                format!("\\\\{rest}")
+            } else {
+                s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+            };
+            let lower = s.to_lowercase();
+            if lower.len() > 3 {
+                lower.trim_end_matches('\\').to_string()
+            } else {
+                lower
+            }
+        };
+        let b = norm(base);
+        let c = norm(candidate);
+        if b.is_empty() {
+            return false;
+        }
+        if b.len() == 3 && b.ends_with(":\\") {
+            return c.starts_with(&b);
+        }
+        c == b || c.starts_with(&format!("{b}\\"))
+    } else {
+        candidate == base || candidate.starts_with(base)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

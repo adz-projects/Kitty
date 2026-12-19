@@ -364,7 +364,14 @@ pub fn build(path: &Path) -> Result<Document, String> {
     let mut root = tree(blocks);
     // One heading over everything is the document's title.
     let mut title = stem_title;
-    if root.children.len() == 1 && body_tokens(&root.body) < 100 {
+    if root.children.len() == 1
+        && root.children[0]
+            .body
+            .first()
+            .is_some_and(|b| matches!(b.kind, Kind::Heading(1)))
+        && body_tokens(&root.body) < 100
+        && (!root.children[0].children.is_empty() || root.children[0].body.len() > 1)
+    {
         let only = root.children.pop().expect("one child");
         title = only.title.clone();
         let mut body = std::mem::take(&mut root.body);

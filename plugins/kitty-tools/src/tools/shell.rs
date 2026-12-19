@@ -141,17 +141,27 @@ pub async fn shell(
 /// as a change. Computed once per process, so it is the same on every turn
 /// and the prompt cache holds.
 pub fn description() -> String {
+    description_for(shell_policy::Os::current(), std::env::var("PATH").ok().as_deref())
+}
+
+fn description_for(os: shell_policy::Os, path: Option<&str>) -> String {
     use shell_policy::Os;
-    let os = Os::current();
-    let path = std::env::var("PATH").ok();
-    let reads = shell_policy::available_read_programs(os, path.as_deref());
-    let mut reads_text = reads.join(", ");
-    if os == Os::Windows
-        && reads.contains(&"find")
-        && !shell_policy::unix_find_first(path.as_deref())
-    {
-        reads_text = reads_text.replace("find", "find (Windows' text search)");
-    }
+    let reads = shell_policy::available_read_programs(os, path);
+    let win_find =
+        os == Os::Windows && reads.contains(&"find") && !shell_policy::unix_find_first(path);
+    // Replace the list entry itself rather than `str::replace("find", ...)`,
+    // which otherwise mangled `findstr` into `find (...)str`.
+    let reads_text = reads
+        .iter()
+        .map(|&name| {
+            if win_find && name == "find" {
+                "find (Windows' text search)"
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let (shell, joins, extra) = match os {
         Os::Windows => (
             "cmd",
@@ -193,7 +203,12 @@ async fn shell_impl(
     #[cfg(windows)]
     let mut std_cmd = {
         let mut c = std::process::Command::new("cmd");
-        c.raw_arg(format!("/c {command}"));
+        // `/s /c "..."` strips only our outer quote pair, preserving inner
+        // quotes (e.g. `"C:\Program Files\Python\python.exe" "script.py"`).
+        c.raw_arg(format!("/s /c \"{command}\""));
+        // Prevent cmd.exe from searching `cwd` before PATH for non-builtin
+        // commands (so a repo's `rg.bat` cannot hijack a read-only call).
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -344,43 +359,94 @@ async fn kill_process_tree(pid: u32) {
     }
 }
 
+/// Total character cap on shell output returned to the model (guards against
+/// single-line minified files bypassing `SHELL_MAX_LINES`).
+const SHELL_MAX_CHARS: usize = 32_000;
+const SHELL_KEEP_HEAD_CHARS: usize = 16_000;
+const SHELL_KEEP_TAIL_CHARS: usize = 16_000;
+
+fn cap_chars(text: &str) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= SHELL_MAX_CHARS {
+        return (text.to_string(), false);
+    }
+    let head: String = text.chars().take(SHELL_KEEP_HEAD_CHARS).collect();
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(SHELL_KEEP_TAIL_CHARS - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &text[tail_start..];
+    let omitted = total.saturating_sub(SHELL_KEEP_HEAD_CHARS + SHELL_KEEP_TAIL_CHARS);
+    (
+        format!("{head}\n... [{omitted} chars omitted] ...\n{tail}"),
+        true,
+    )
+}
+
 fn finish(output: std::process::Output, capture_truncated: bool) -> String {
     let returncode = output.status.code().unwrap_or(-1);
 
+    let format_lines = |raw: &str, max_lines: usize, keep_head: usize, keep_tail: usize| {
+        let cleaned = strip_ansi(raw);
+        let trimmed = cleaned.trim();
+        let lines = py_splitlines(trimmed);
+        if lines.len() > max_lines {
+            let head = if keep_head > 0 {
+                format!("{}\n", lines[..keep_head].join("\n"))
+            } else {
+                String::new()
+            };
+            let tail = lines[lines.len() - keep_tail..].join("\n");
+            let omitted = lines.len() - keep_head - keep_tail;
+            (
+                format!("{head}... [{omitted} lines omitted] ...\n{tail}"),
+                true,
+            )
+        } else {
+            (trimmed.to_string(), false)
+        }
+    };
+
     if returncode != 0 {
         let stderr_raw = String::from_utf8_lossy(&output.stderr);
-        let stderr = strip_ansi(&stderr_raw);
-        let lines = py_splitlines(stderr.trim());
-        let stderr = if lines.len() > SHELL_KEEP_TAIL {
-            lines[lines.len() - SHELL_KEEP_TAIL..].join("\n")
-        } else {
-            stderr.trim().to_string()
+        let (stderr_lines, _) = format_lines(&stderr_raw, SHELL_KEEP_TAIL, 0, SHELL_KEEP_TAIL);
+        let (stderr, _) = cap_chars(&stderr_lines);
+        // Surface stdout tail on failure too (pytest/tsc/cargo/fc/diff/rg
+        // write diagnostics or match output to stdout and exit non-zero).
+        let stdout_raw = String::from_utf8_lossy(&output.stdout);
+        let (stdout_lines, _) = format_lines(&stdout_raw, SHELL_KEEP_TAIL, 0, SHELL_KEEP_TAIL);
+        let (stdout, _) = cap_chars(&stdout_lines);
+        let combined = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, false) => format!("{stderr}\n\n[stdout]\n{stdout}"),
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (true, true) => String::new(),
         };
         return error_response(
             "SHELL_NONZERO",
             &format!("Exit code {returncode}"),
-            Some(&stderr),
+            Some(&combined),
             None,
         );
     }
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout);
-    let stdout = strip_ansi(&stdout_raw);
-    let lines = py_splitlines(stdout.trim());
-    // `line_truncated` drives the head/tail formatting; `capture_truncated`
-    // (the streaming byte cap was hit) only flips the flag so the response is
-    // honest about truncated output even when it still fits in 100 lines.
-    let line_truncated = lines.len() > SHELL_MAX_LINES;
-    let truncated = line_truncated || capture_truncated;
-
-    let final_output = if line_truncated {
-        let head = lines[..SHELL_KEEP_HEAD].join("\n");
-        let tail = lines[lines.len() - SHELL_KEEP_TAIL..].join("\n");
-        let omitted = lines.len() - SHELL_KEEP_HEAD - SHELL_KEEP_TAIL;
-        format!("{head}\n... [{omitted} lines omitted] ...\n{tail}")
-    } else {
-        stdout.trim().to_string()
-    };
+    let (stdout_lines, line_truncated) =
+        format_lines(&stdout_raw, SHELL_MAX_LINES, SHELL_KEEP_HEAD, SHELL_KEEP_TAIL);
+    let (mut final_output, char_truncated) = cap_chars(&stdout_lines);
+    let mut truncated = line_truncated || char_truncated || capture_truncated;
+    if final_output.is_empty() {
+        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        let (stderr_lines, st_line_trunc) =
+            format_lines(&stderr_raw, SHELL_MAX_LINES, SHELL_KEEP_HEAD, SHELL_KEEP_TAIL);
+        if !stderr_lines.is_empty() {
+            let (stderr_capped, st_char_trunc) = cap_chars(&stderr_lines);
+            final_output = stderr_capped;
+            truncated = truncated || st_line_trunc || st_char_trunc;
+        }
+    }
 
     success_response(
         json!(final_output),

@@ -91,6 +91,7 @@ fn ipv4_is_public(ip: Ipv4Addr) -> bool {
         || ip.is_private()          // 10/8, 172.16/12, 192.168/16
         || ip.is_loopback()         // 127/8
         || ip.is_link_local()       // 169.254/16 (cloud metadata endpoint)
+        || ip.is_multicast()        // 224.0.0.0/4
         || ip.is_broadcast()        // 255.255.255.255
         || ip.is_documentation()    // 192.0.2/24, 198.51.100/24, 203.0.113/24
         || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
@@ -118,6 +119,17 @@ fn ipv4_is_public(ip: Ipv4Addr) -> bool {
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return Some(mapped);
+    }
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1`).
+    if let [0, 0, 0, 0, 0, 0, hi, lo] = ip.segments() {
+        if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) {
+            return Some(Ipv4Addr::new(
+                (hi >> 8) as u8,
+                (hi & 0xFF) as u8,
+                (lo >> 8) as u8,
+                (lo & 0xFF) as u8,
+            ));
+        }
     }
     let seg = ip.segments();
     // NAT64 well-known prefix: 64:ff9b::/96 (and 64:ff9b:1::/48, the local-use

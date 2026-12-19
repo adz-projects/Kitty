@@ -756,6 +756,13 @@ pub fn convert(pages: Vec<(u32, String)>, outline: &[(u32, String, u32)]) -> Pdf
             .find(|(n, _, _)| *n == p)
             .map(|(_, _, l)| l.join(" "))
     });
+    struct VocabGuard;
+    impl Drop for VocabGuard {
+        fn drop(&mut self) {
+            clear_vocabulary();
+        }
+    }
+    let _vocab_guard = VocabGuard;
     let mut out = Vec::new();
     for (page, note, lines) in bodies {
         if let Some(note) = note {
@@ -770,7 +777,7 @@ pub fn convert(pages: Vec<(u32, String)>, outline: &[(u32, String, u32)]) -> Pdf
         let md = render(paragraphs(&lines, typical, &headings));
         out.push((Some(page as i64), md));
     }
-    clear_vocabulary();
+    drop(_vocab_guard);
     PdfText {
         pages: out,
         image_only,

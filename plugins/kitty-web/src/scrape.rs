@@ -650,10 +650,15 @@ pub fn download_kind(stripped_url: &str, content_type: &str) -> Option<DownloadK
 /// `CON.pdf` becomes `<digest>-CON_.pdf` — though `pdf_filename_for` keeps its
 /// own guard for that (audit #125), since it is the function whose output a
 /// human reads.
-fn download_cache_filename_for(stripped_url: &str, ext: &str) -> String {
+fn download_cache_filename_for(full_url: &str, ext: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    // Hash the full URL without `#fragment` so distinct query parameters
+    // (e.g. `?doc=1` vs `?doc=2`) never collide on the same cached file, while
+    // keeping the human-readable filename derived from the stripped URL.
+    let key = full_url.split('#').next().unwrap_or(full_url);
+    let stripped = key.split('?').next().unwrap_or(key);
     let mut hasher = DefaultHasher::new();
-    stripped_url.hash(&mut hasher);
+    key.hash(&mut hasher);
     // Not a security boundary — this only has to separate distinct URLs from
     // one another inside one cache directory. Stability across Rust releases
     // is not required either: the absolute `cached_path` is handed back to the
@@ -661,7 +666,7 @@ fn download_cache_filename_for(stripped_url: &str, ext: &str) -> String {
     format!(
         "{:016x}-{}",
         hasher.finish(),
-        download_filename_for(stripped_url, ext)
+        download_filename_for(stripped, ext)
     )
 }
 
@@ -676,8 +681,25 @@ fn download_filename_for(stripped_url: &str, ext: &str) -> String {
     let fallback = format!("downloaded.{ext}");
     let tail = if tail.is_empty() { &fallback } else { tail };
     let mut name = re.replace_all(tail, "_").into_owned();
+    // Cap filename stem length so `<16-hex>-<tail>.<ext>` inside a chat cache
+    // folder stays safely below Windows MAX_PATH (260) and NTFS 255 bytes.
     let suffix = format!(".{}", ext.to_lowercase());
-    if !name.to_lowercase().ends_with(&suffix) {
+    let max_stem = 80usize;
+    let stem = name
+        .strip_suffix(&suffix)
+        .or_else(|| {
+            let nl = name.len();
+            if nl >= suffix.len() && name[nl - suffix.len()..].eq_ignore_ascii_case(&suffix) {
+                Some(&name[..nl - suffix.len()])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(&name);
+    if stem.chars().count() > max_stem {
+        let short: String = stem.chars().take(max_stem).collect();
+        name = format!("{short}{suffix}");
+    } else if !name.to_lowercase().ends_with(&suffix) {
         name.push_str(&suffix);
     }
     // Windows reserved device names (audit #125): `CON.pdf` is the console,
@@ -907,6 +929,7 @@ pub async fn web_scrape(
     // A stub that redirects with `<meta http-equiv="refresh">` (a download
     // page's "your file will start shortly", an old URL's forwarding page)
     // is followed when it gave nothing worth keeping itself.
+    let mut final_status = status;
     let mut hops = 0;
     while let Some(target) = page.as_ref().and_then(|p| p.refresh.clone()) {
         if hops >= MAX_REFRESH_HOPS || !(error_code(&out).is_some() || thin_success(&out)) {
@@ -925,6 +948,7 @@ pub async fn web_scrape(
         if !next.status().is_success() {
             break;
         }
+        final_status = next.status();
         let (next_out, next_page) = read_response(next, url, &opts, None).await;
         if error_code(&next_out).is_some() && error_code(&out).is_none() {
             break;
@@ -941,7 +965,7 @@ pub async fn web_scrape(
     // A 202 with nothing in it is a bot check (AWS WAF and DuckDuckGo both
     // answer that way), not an empty page — say so, which also makes the
     // archive worth a try.
-    if status.as_u16() == 202 && error_code(&out).as_deref() == Some("SCRAPE_EMPTY") {
+    if final_status.as_u16() == 202 && error_code(&out).as_deref() == Some("SCRAPE_EMPTY") {
         if let Some(challenge) = relabel(crate::decider::PageKind::Challenge, url) {
             out = challenge;
         }
@@ -1251,7 +1275,7 @@ async fn read_response(
 async fn save_download(
     response: reqwest::Response,
     url: &str,
-    stripped_url: &str,
+    _stripped_url: &str,
     content_type: &str,
     kind: DownloadKind,
 ) -> String {
@@ -1289,7 +1313,7 @@ async fn save_download(
             Some("Check filesystem permissions for the user cache directory."),
         );
     }
-    let file_path = dir.join(download_cache_filename_for(stripped_url, kind.ext));
+    let file_path = dir.join(download_cache_filename_for(url, kind.ext));
     if let Err(e) = std::fs::write(&file_path, &bytes) {
         return error_response(
             "SCRAPE_NETWORK_ERROR",
@@ -1866,13 +1890,21 @@ pub async fn web_scrape_to_file(
     include_links: bool,
     favor_precision: bool,
 ) -> String {
-    let target = std::path::Path::new(path.trim());
+    let target = std::path::PathBuf::from(path.trim());
     if !target.is_absolute() {
         return error_response(
             "INVALID_ARGUMENT",
             "path must be a full path to save the page to.",
             Some(path),
             Some("Give the file's full path, inside the chat's folder."),
+        );
+    }
+    if let Err(why) = crate::paths::validate_save_target(&target) {
+        return error_response(
+            "PATH_OUTSIDE_ALLOWED",
+            &why,
+            Some(path),
+            Some("Give a valid file path inside the chat's folder."),
         );
     }
     let out = web_scrape(
@@ -1885,7 +1917,31 @@ pub async fn web_scrape_to_file(
         favor_precision,
     )
     .await;
-    save_scrape_result(&out, target)
+    crate::config::spawn_blocking(move || save_scrape_result(&out, &target))
+        .await
+        .unwrap_or_else(|e| {
+            error_response("SAVE_FAILED", "Could not save the scraped file.", Some(&e.to_string()), None)
+        })
+}
+
+/// Write `bytes` atomically via a sibling temp file + rename (cleaning up on error).
+fn write_bytes_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".kitty-scrape-{}-{seq}.tmp", std::process::id()));
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Save what a scrape returned to `target`: a page's text with a `Source:`
@@ -1917,7 +1973,30 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
         .to_string();
     // A document: its file, as downloaded.
     if let Some(cached) = v["data"]["cached_path"].as_str() {
-        return match std::fs::copy(cached, target) {
+        let cached_path = std::path::Path::new(cached);
+        let same_file = match (std::fs::canonicalize(cached_path), std::fs::canonicalize(target)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        let copy_res = if same_file {
+            std::fs::metadata(cached_path).map(|m| m.len())
+        } else {
+            // Stream-copy via a sibling temp file + rename so partial writes
+            // never corrupt target and large PDFs aren't buffered in RAM.
+            static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = parent.join(format!(".kitty-copy-{}-{seq}.tmp", std::process::id()));
+            let res = std::fs::copy(cached_path, &tmp).and_then(|n| {
+                std::fs::rename(&tmp, target)?;
+                Ok(n)
+            });
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            res
+        };
+        return match copy_res {
             Ok(bytes) => success_response(
                 json!({
                     "path": shown,
@@ -1944,7 +2023,7 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
         return out.to_string();
     };
     let body = format!("Source: {url}\n\n{text}\n");
-    if let Err(e) = std::fs::write(target, body.as_bytes()) {
+    if let Err(e) = write_bytes_atomic(target, body.as_bytes()) {
         return error_response(
             "SAVE_FAILED",
             "Could not write the page to the file.",
@@ -2496,6 +2575,10 @@ mod tests {
             a,
             download_cache_filename_for("https://a.com/docs/report.pdf", "pdf")
         );
+        // Different query strings must not collide on the same cache file.
+        let q1 = download_cache_filename_for("https://a.com/file?id=1", "pdf");
+        let q2 = download_cache_filename_for("https://a.com/file?id=2", "pdf");
+        assert_ne!(q1, q2, "different query strings must not share a cache file");
     }
 
     #[test]

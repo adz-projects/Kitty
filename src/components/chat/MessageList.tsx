@@ -8,7 +8,6 @@ import { isAndroid } from '@/lib/platform';
 import { KittyIcon } from '@/components/icons/KittyIcon';
 import { ipc, onConfigChanged } from '@/lib/ipc';
 import { planViews } from '@/lib/plan';
-import { PlanContext } from './PlanChecklist';
 
 /** Settings → General → "Show task plans", kept current. */
 function useShowTaskPlans(): boolean {
@@ -83,14 +82,10 @@ export function MessageList({
   const finding = useFindStore((s) => s.open);
   const showPlans = useShowTaskPlans();
   const plans = useMemo(() => (showPlans ? planViews(messages) : null), [showPlans, messages]);
-  return (
-    <PlanContext.Provider value={plans}>
-      {messages.length > VIRTUALIZE_THRESHOLD && !finding ? (
-        <VirtualList messages={messages} stage={stage} carry={carry} />
-      ) : (
-        <PlainList messages={messages} empty={empty} stage={stage} carry={carry} />
-      )}
-    </PlanContext.Provider>
+  return messages.length > VIRTUALIZE_THRESHOLD && !finding ? (
+    <VirtualList messages={messages} stage={stage} carry={carry} plans={plans} />
+  ) : (
+    <PlainList messages={messages} empty={empty} stage={stage} carry={carry} plans={plans} />
   );
 }
 
@@ -125,11 +120,13 @@ function PlainList({
   empty,
   stage,
   carry,
+  plans,
 }: {
   messages: Message[];
   empty: string;
   stage: ProgressStage | null;
   carry: ScrollCarry;
+  plans: ReturnType<typeof planViews> | null;
 }) {
   const { scrollRef } = carry;
   // Only auto-scroll on new content if the user was already at (or near)
@@ -204,6 +201,7 @@ function PlainList({
             message={m}
             index={i}
             progressStage={stageInLastTurn && i === messages.length - 1 ? stage : null}
+            plan={plans?.get(m.id) ?? null}
           />
         ))}
         {stage && !stageInLastTurn && <ThinkingIndicator stage={stage} />}
@@ -226,10 +224,12 @@ function VirtualList({
   messages,
   stage,
   carry,
+  plans,
 }: {
   messages: Message[];
   stage: ProgressStage | null;
   carry: ScrollCarry;
+  plans: ReturnType<typeof planViews> | null;
 }) {
   const { scrollRef } = carry;
   const stickToBottomRef = useRef(true);
@@ -316,6 +316,7 @@ function VirtualList({
                 message={messages[vi.index]}
                 index={vi.index}
                 progressStage={stageInLastTurn && vi.index === messages.length - 1 ? stage : null}
+                plan={plans?.get(messages[vi.index].id) ?? null}
               />
             </div>
           ))}

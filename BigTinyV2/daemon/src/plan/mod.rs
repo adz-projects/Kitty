@@ -89,9 +89,9 @@ pub struct Plan {
 
 fn clean_step(text: &str) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = one_line
-        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | ' '))
-        .trim();
+    // Only strip explicit list markers (`1. `, `2) `, `- `), never digits
+    // belonging to the step itself (`2026 budget`, `3D export`, `2FA setup`).
+    let trimmed = strip_list_prefix(&one_line).trim();
     let base = if trimmed.is_empty() {
         one_line.trim()
     } else {
@@ -104,6 +104,20 @@ fn clean_step(text: &str) -> String {
         s.push('\u{2026}');
         s
     }
+}
+
+fn strip_list_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+        return rest;
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &s[digits..];
+        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return after;
+        }
+    }
+    s
 }
 
 fn clean_steps(steps: &[String]) -> Vec<Step> {
@@ -218,12 +232,34 @@ impl Plan {
     }
 }
 
+/// Actions supported by the `plan` tool (constrains JSON Schema to an enum
+/// for grammar-constrained local 20-90B models and hosted providers alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PlanAction {
+    Set,
+    Done,
+    Revise,
+    Drop,
+}
+
+impl PlanAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            PlanAction::Set => "set",
+            PlanAction::Done => "done",
+            PlanAction::Revise => "revise",
+            PlanAction::Drop => "drop",
+        }
+    }
+}
+
 /// What the model asked the tool to do.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PlanRequest {
     /// `set` (write the plan), `done` (mark a step finished), `revise`
     /// (replace the steps not yet done) or `drop` (abandon the plan).
-    pub action: String,
+    pub action: PlanAction,
     /// For `set` and `revise`: the steps, in order, each a short instruction
     /// to yourself. At most 12.
     #[serde(default)]
@@ -331,12 +367,12 @@ pub async fn begin_turn(pool: &SqlitePool, session_id: &str) -> Option<Plan> {
 /// Apply one tool call to the stored plan and say what the model should do
 /// next.
 pub async fn apply(pool: &SqlitePool, session_id: &str, req: &PlanRequest) -> String {
-    let action = req.action.trim().to_ascii_lowercase();
+    let action = req.action.as_str();
     let steps = req.steps.as_deref().map(clean_steps).unwrap_or_default();
     let step = req.step;
     let user = last_user_rowid(pool, session_id).await;
     let result = update(pool, session_id, |slot| -> Result<String, String> {
-        match action.as_str() {
+        match action {
             "set" => {
                 if steps.is_empty() {
                     return Err("give the plan's steps in `steps`".into());
@@ -552,8 +588,15 @@ mod tests {
     }
 
     fn req(action: &str, steps: &[&str], step: Option<u32>) -> PlanRequest {
+        let action = match action {
+            "set" => PlanAction::Set,
+            "done" => PlanAction::Done,
+            "revise" => PlanAction::Revise,
+            "drop" => PlanAction::Drop,
+            other => panic!("unexpected test plan action: {other}"),
+        };
         PlanRequest {
-            action: action.into(),
+            action,
             steps: (!steps.is_empty()).then(|| steps.iter().map(|s| s.to_string()).collect()),
             step,
             session_id: Some("s".into()),
@@ -626,8 +669,10 @@ mod tests {
         apply(&pool, "s", &req("set", &["a", "b"], None)).await;
         let out = apply(&pool, "s", &req("done", &[], Some(9))).await;
         assert!(out.contains("no step 9"), "{out}");
-        let out = apply(&pool, "s", &req("frobnicate", &[], None)).await;
-        assert!(out.contains("unknown action"), "{out}");
+        assert!(
+            serde_json::from_value::<PlanRequest>(json!({"action": "frobnicate"})).is_err(),
+            "PlanAction enum must reject unknown actions at deserialization"
+        );
         assert_eq!(load(&pool, "s").await.unwrap().done_count(), 0);
     }
 

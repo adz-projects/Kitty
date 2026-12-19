@@ -303,13 +303,14 @@ fn export(store: &Store, req: &ExportRequest) -> String {
     if !is_draft(&doc.path) {
         return "Error: doc_export works from a Markdown or text draft (.md, .txt).".to_string();
     }
-    // A relative path is beside the draft.
-    let out = match req.path.as_deref().map(str::trim) {
+    // A relative path is beside the draft; always normalize so `missing/../..`
+    // cannot escape `path_within_allowed`.
+    let out = match req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) if std::path::Path::new(p).is_absolute() => resolve(p),
         Some(p) => doc
             .path
             .parent()
-            .map(|d| d.join(p))
+            .map(|d| resolve(&d.join(p).to_string_lossy()))
             .unwrap_or_else(|| resolve(p)),
         None => doc.path.with_extension("docx"),
     };
@@ -332,6 +333,12 @@ fn export(store: &Store, req: &ExportRequest) -> String {
             out.display()
         );
     }
+    // Re-open from disk so section metadata and title match `source` if the
+    // draft was edited outside `doc_write` since it was first cached.
+    let doc = match store.open(&doc.path) {
+        Ok(d) => d,
+        Err(e) => return format!("Error: {e}"),
+    };
     let (source, _) = match read_draft(&doc.path) {
         Ok(x) => x,
         Err(e) => return e,

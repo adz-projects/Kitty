@@ -248,8 +248,16 @@ async fn call(
                 crate::ratelimit::pause(breaker, OUT_OF_CREDITS_PAUSE);
                 return Err(FirecrawlFailure::OutOfCredits);
             }
-            401 | 403 => return Err(FirecrawlFailure::Auth),
+            401 | 403 => {
+                // Pause a bad key briefly so every search doesn't waste an HTTP
+                // round trip before falling back to key-free search.
+                crate::ratelimit::pause(breaker, Duration::from_secs(300));
+                return Err(FirecrawlFailure::Auth);
+            }
             _ => {}
+        }
+        if !(200..300).contains(&status) {
+            return Err(FirecrawlFailure::Api(format!("HTTP {status}")));
         }
         let bytes = crate::scrape::read_body_capped(response, crate::scrape::SCRAPE_MAX_BODY_BYTES)
             .await
@@ -261,9 +269,6 @@ async fn call(
                     FirecrawlFailure::Network(e.to_string())
                 }
             })?;
-        if !(200..300).contains(&status) {
-            return Err(FirecrawlFailure::Api(format!("HTTP {status}")));
-        }
         let payload: Value = serde_json::from_slice(&bytes)
             .map_err(|e| FirecrawlFailure::Api(format!("unparseable response: {e}")))?;
         if payload.get("success").and_then(Value::as_bool) == Some(false) {
@@ -278,6 +283,21 @@ async fn call(
     Err(FirecrawlFailure::RateLimited)
 }
 
+fn shared_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// Searches Firecrawl with the host's key when there is one, falling back to
 /// a key-free call when the key is the problem.
 pub async fn search(
@@ -286,15 +306,11 @@ pub async fn search(
     locale: Locale<'_>,
     freshness: Option<&str>,
 ) -> FirecrawlOutcome {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-    {
+    let client = match shared_client() {
         Ok(c) => c,
         Err(e) => {
             return FirecrawlOutcome {
-                results: Err(FirecrawlFailure::Network(e.to_string())),
+                results: Err(FirecrawlFailure::Network(e)),
                 key_failure: None,
             }
         }
@@ -303,7 +319,7 @@ pub async fn search(
     let mut key_failure = None;
     if !key.is_empty() {
         let body = request_body(query, count, true, locale, freshness);
-        match call(&client, Some(&key), &body).await {
+        match call(client, Some(&key), &body).await {
             Ok(results) => {
                 return FirecrawlOutcome {
                     results: Ok(results),

@@ -176,10 +176,27 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 #[cfg(windows)]
 fn path_is_within(base: &Path, candidate: &Path) -> bool {
     fn norm(p: &Path) -> String {
-        p.to_string_lossy().replace('/', "\\").to_lowercase()
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{rest}")
+        } else {
+            s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+        };
+        let lower = s.to_lowercase();
+        if lower.len() > 3 {
+            lower.trim_end_matches('\\').to_string()
+        } else {
+            lower
+        }
     }
     let base_s = norm(base);
     let candidate_s = norm(candidate);
+    if base_s.is_empty() {
+        return false;
+    }
+    if base_s.len() == 3 && base_s.ends_with(":\\") {
+        return candidate_s.starts_with(&base_s);
+    }
     candidate_s == base_s || candidate_s.starts_with(&format!("{base_s}\\"))
 }
 

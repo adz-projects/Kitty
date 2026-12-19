@@ -114,6 +114,10 @@ pub struct SSEEvent {
     /// On `ScheduleRun`: the schedule this run belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<String>,
+    /// On `HitlPause`: true when the engine escalated the call for a concrete
+    /// containment/scope/safety reason so no client may auto-approve it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escalated: bool,
     /// On `CartridgeProgress`: the cartridge run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -193,6 +197,7 @@ impl Default for SSEEvent {
             total_tokens: None,
             is_error: None,
             reason: None,
+            escalated: false,
             from_provider_id: None,
             schedule_id: None,
             run_id: None,

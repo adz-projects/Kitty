@@ -433,6 +433,20 @@ impl Runner {
         Ok(view)
     }
 
+    /// Whether a cartridge run currently owns `chat` (checked by `send_message`
+    /// so normal turns and cartridge runs never interleave on one chat).
+    pub fn is_claimed(chat: &str) -> bool {
+        CLAIMS.contains_key(chat)
+    }
+
+    /// Cancel any active cartridge run owned by `chat` (used on chat delete).
+    pub async fn cancel_for_chat(&self, app_id: &str, chat: &str) {
+        let Some(run_id) = CLAIMS.get(chat).map(|v| v.clone()) else {
+            return;
+        };
+        let _ = self.cancel(app_id, &run_id).await;
+    }
+
     /// Run an earlier run's request again in its chat, with the documents it
     /// was given: as `variant`, else as the variant it ran. The chat gets the
     /// command line alone, since the documents are already above it.
@@ -446,6 +460,14 @@ impl Runner {
             .await
             .map_err(|e| StartError::Internal(e.to_string()))?
             .ok_or_else(|| StartError::UnknownRun(run_id.to_string()))?;
+        if sessions::get_session(&self.pool, &row.session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return Err(StartError::UnknownRun(run_id.to_string()));
+        }
         let documents: Vec<String> = serde_json::from_str(&row.documents).unwrap_or_default();
         let request = StartRequest {
             message: Some(chat_request(&row.command, &row.request, &[])),
@@ -490,18 +512,29 @@ impl Runner {
         })
     }
 
-    /// A chat's runs, newest first.
+    /// A chat's runs, newest first (loads the app's cartridge catalog once).
     pub async fn list_for_chat(&self, app_id: &str, chat: &str) -> Vec<Value> {
         let rows = store::list_for_session(&self.pool, app_id, chat)
             .await
             .unwrap_or_default();
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(v) = self.view(app_id, &row.id).await {
-                out.push(v);
-            }
-        }
-        out
+        let catalog: std::collections::HashMap<String, Cartridge> =
+            registry::list_for_app(&self.pool, app_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| (e.cartridge.id.clone(), e.cartridge))
+                .collect();
+        rows.iter()
+            .map(|row| {
+                let current = LIVE
+                    .get(&row.id)
+                    .and_then(|l| l.current.lock().ok().and_then(|c| c.clone()));
+                match catalog.get(&row.cartridge_id) {
+                    Some(c) => run_view(row, c, current.as_ref()),
+                    None => bare_view(row),
+                }
+            })
+            .collect()
     }
 
     fn publish(&self, row: &RunRow, cartridge: &Cartridge, current: Option<&Current>) {
@@ -549,7 +582,30 @@ impl Runner {
                     }
                 }
                 StageSession::Continue(other) => match sessions_by_stage.get(other) {
-                    Some(id) => id.clone(),
+                    Some(id) => {
+                        // Update continued stage metadata so its own
+                        // `max_steps`, `max_tool_calls`, and stage id apply.
+                        let stage_id = stage.id.clone();
+                        let max_steps = stage.max_steps;
+                        let max_tool_calls = stage.max_tool_calls;
+                        let _ = sessions::update_metadata_with(&self.pool, id, move |mut m| {
+                            if let Some(obj) = m.as_object_mut() {
+                                obj.insert(META_STAGE.into(), Value::String(stage_id));
+                                obj.insert("max_steps".into(), json!(max_steps));
+                                match max_tool_calls {
+                                    Some(cap) => {
+                                        obj.insert("max_tool_calls".into(), json!(cap));
+                                    }
+                                    None => {
+                                        obj.remove("max_tool_calls");
+                                    }
+                                }
+                            }
+                            m
+                        })
+                        .await;
+                        id.clone()
+                    }
                     None => {
                         failure = Some(format!("Stage {} has no session to continue", stage.id));
                         break;
@@ -571,7 +627,17 @@ impl Runner {
                 records[i].status = "cancelled".into();
                 break;
             }
-            let text = outcome.text;
+            let text = strip_verify_plan(&outcome.text);
+            // Only salvage partial output on timeout; a fatal stage error
+            // (401/429/network/context limit) must fail the run rather than
+            // posting pre-tool narration as the deliverable.
+            if outcome.error.is_some() && !outcome.timed_out {
+                let why = outcome.error.clone().unwrap_or_else(|| "failed".into());
+                records[i].status = "failed".into();
+                records[i].error = Some(why.clone());
+                failure = Some(format!("Stage {} {why}", stage.id));
+                break;
+            }
             if text.trim().is_empty() {
                 let why = if outcome.timed_out {
                     format!("ran out of time after {} s", stage.timeout_secs)
@@ -586,12 +652,9 @@ impl Runner {
                 failure = Some(format!("Stage {} {why}", stage.id));
                 break;
             }
-            // As in the Harness, a stage that failed or ran out of time after
-            // writing something still hands that on.
+            // A stage that ran out of time after writing something still hands that on.
             records[i].status = if outcome.timed_out {
                 "timed_out".into()
-            } else if outcome.error.is_some() {
-                "failed".into()
             } else {
                 "done".into()
             };
@@ -616,7 +679,13 @@ impl Runner {
         } else {
             let deliverable = last_text.trim().to_string();
             let output = if cartridge.output_file {
-                save_output(&chat_meta, &cartridge, &deliverable)
+                let meta_c = chat_meta.clone();
+                let cart_c = cartridge.clone();
+                let deliv_c = deliverable.clone();
+                tokio::task::spawn_blocking(move || save_output(&meta_c, &cart_c, &deliv_c))
+                    .await
+                    .ok()
+                    .flatten()
             } else {
                 None
             };
@@ -715,9 +784,9 @@ impl Runner {
                     watch.push(&ev);
                     text.observe(&ev);
                     current.last_activity_ms = chrono::Utc::now().timestamp_millis();
-                    if update_current(&mut current, &ev, text.since_tool())
-                        || last_publish.elapsed() >= TEXT_PUBLISH_EVERY
-                    {
+                    let urgent = update_current(&mut current, &ev);
+                    if urgent || last_publish.elapsed() >= TEXT_PUBLISH_EVERY {
+                        current.text = tail(text.since_tool(), MAX_LIVE_TEXT);
                         set_current(live, &current);
                         self.publish(row, cartridge, Some(&current));
                         last_publish = Instant::now();
@@ -737,9 +806,17 @@ impl Runner {
         while let Some(ev) = orx.recv().await {
             watch.push(&ev);
             text.observe(&ev);
-            update_current(&mut current, &ev, text.since_tool());
+            update_current(&mut current, &ev);
         }
+        current.text = tail(text.since_tool(), MAX_LIVE_TEXT);
         watch.flush();
+        // Avoid leaking a live `TurnBuffer` when a stage aborted before any
+        // terminal event was emitted.
+        if !self.replay.is_live(session) {
+            // Already finished cleanly.
+        } else {
+            self.replay.forget(session);
+        }
         StageOutcome {
             text: text.finish(),
             tool_calls: current.tool_calls,
@@ -827,12 +904,9 @@ fn set_current(live: &LiveRun, current: &Current) {
 
 /// Fold one event into the live state. `true` when it is worth publishing at
 /// once (a step or a tool call), rather than at the next text tick.
-fn update_current(current: &mut Current, ev: &SSEEvent, since_tool: &str) -> bool {
+fn update_current(current: &mut Current, ev: &SSEEvent) -> bool {
     match ev.event_type {
-        SSEEventType::LlmDelta => {
-            current.text = tail(since_tool, MAX_LIVE_TEXT);
-            false
-        }
+        SSEEventType::LlmDelta => false,
         SSEEventType::LlmStop => {
             current.step += 1;
             true
@@ -866,13 +940,23 @@ fn update_current(current: &mut Current, ev: &SSEEvent, since_tool: &str) -> boo
     }
 }
 
-/// The last `max` characters of `s`.
+/// Remove any `VERIFY PLAN: ... END PLAN` scratchpad block from a deliverable
+/// (emitted by `critique/factcheck` before its first search).
+fn strip_verify_plan(s: &str) -> String {
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?is)VERIFY PLAN:.*?END PLAN\s*").unwrap()
+    });
+    RE.replace_all(s, "").trim().to_string()
+}
+
+/// The last `max` characters of `s` (O(max) reverse scan instead of O(len)).
 fn tail(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        s.to_string()
-    } else {
-        s.chars().skip(n - max).collect()
+    if max == 0 || s.is_empty() {
+        return String::new();
+    }
+    match s.char_indices().rev().nth(max - 1) {
+        Some((idx, _)) => s[idx..].to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -1014,15 +1098,60 @@ fn save_output(chat_meta: &Value, cartridge: &Cartridge, deliverable: &str) -> O
 }
 
 fn write_output(dir: &Path, stem: &str, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
     std::fs::create_dir_all(dir)?;
-    let mut path = dir.join(format!("{stem}.md"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{stem}-{n}.md"));
-        n += 1;
+    let safe_stem = if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        format!("{stem}-out")
+    } else {
+        stem.to_string()
+    };
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("{safe_stem}.md")
+        } else {
+            format!("{safe_stem}-{n}.md")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    std::fs::write(&path, text)?;
-    Ok(path)
 }
 
 /// A file name from the deliverable's first heading (else its first line),

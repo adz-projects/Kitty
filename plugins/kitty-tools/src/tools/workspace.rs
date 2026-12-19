@@ -12,10 +12,35 @@ const WORKSPACE_MAX_FILES: usize = 150;
 const WORKSPACE_MAX_DIRS: usize = 500;
 
 fn blacklisted(name: &str) -> bool {
+    let lower = if cfg!(windows) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     matches!(
-        name,
-        ".git" | "node_modules" | "__pycache__" | "venv" | ".venv" | "dist" | "build" | ".tox"
+        lower.as_ref(),
+        ".git" | "node_modules" | "__pycache__" | "venv" | ".venv" | "dist" | "build" | ".tox" | "target"
     )
+}
+
+/// True for symlinks AND Windows NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
+fn is_reparse_or_symlink(entry: &std::fs::DirEntry, file_type: &std::fs::FileType) -> bool {
+    if file_type.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(meta) = entry.metadata() {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = entry;
+    false
 }
 
 /// The directory this walk actually starts from.
@@ -143,20 +168,20 @@ fn walk(root: &Path, current: &Path, current_depth: u32, max_depth: u32, found: 
         return;
     }
 
-    let mut entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(current) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+    let mut entries: Vec<(bool, String, std::fs::DirEntry)> = match std::fs::read_dir(current) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+                let key = e.file_name().to_string_lossy().to_lowercase();
+                (is_file, key, e)
+            })
+            .collect(),
         Err(_) => return,
     };
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Python: `sorted(current.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))`
-    // — directories first (False < True), then case-insensitive name.
-    entries.sort_by_key(|e| {
-        let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        (is_file, name)
-    });
-
-    for entry in entries {
+    for (_, _, entry) in entries {
         if found.abort {
             return;
         }
@@ -178,7 +203,10 @@ fn walk(root: &Path, current: &Path, current_depth: u32, max_depth: u32, found: 
         // filed under `files` and counted against that budget. Report it as
         // what it is instead of mislabelling it.
         let file_type = entry.file_type();
-        let is_symlink = file_type.as_ref().map(|t| t.is_symlink()).unwrap_or(false);
+        let is_symlink = file_type
+            .as_ref()
+            .map(|t| is_reparse_or_symlink(&entry, t))
+            .unwrap_or(false);
         let is_dir = file_type.map(|t| t.is_dir()).unwrap_or(false);
 
         if is_symlink {

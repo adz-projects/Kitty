@@ -85,13 +85,9 @@ pub fn grants_file(data_dir: &Path, app_id: &str) -> PathBuf {
     data_dir.join("apps").join(app_id).join("allowed-dirs.json")
 }
 
-/// Write the volatile grants for `app_id`.
-///
-/// `dirs` is a union across the app's sessions rather than one session's set,
-/// because the file is process-wide and the child cannot tell which session a
-/// call belongs to. That is sound for the reason given in the module docs: this
-/// daemon has already applied the per-session check, and this file only stops
-/// the child's second gate from contradicting the first.
+/// Write the volatile grants for `app_id`, unioning across concurrent sessions
+/// so one session starting does not wipe another session's attached files or
+/// working directories from `allowed-dirs.json`.
 ///
 /// Best-effort and idempotent: an unchanged set is not rewritten, so a
 /// long-running turn does not churn the file the child stats on every call.
@@ -99,24 +95,28 @@ pub fn publish(data_dir: &Path, app_id: &str, dirs: &[String]) {
     if data_dir.as_os_str().is_empty() || app_id.is_empty() {
         return;
     }
-    let mut sorted: Vec<&str> = dirs
+    let path = grants_file(data_dir, app_id);
+    let mut merged: Vec<String> = dirs
         .iter()
-        .map(|s| s.as_str())
         .filter(|s| !s.trim().is_empty())
+        .cloned()
         .collect();
-    sorted.sort_unstable();
-    sorted.dedup();
+    let existing_raw = std::fs::read_to_string(&path).ok();
+    if let Some(raw) = existing_raw.as_deref() {
+        if let Ok(existing) = serde_json::from_str::<Vec<String>>(raw) {
+            merged.extend(existing.into_iter().filter(|s| !s.trim().is_empty()));
+        }
+    }
+    merged.sort_unstable();
+    merged.dedup();
 
-    let Ok(json) = serde_json::to_string(&sorted) else {
+    let Ok(json) = serde_json::to_string(&merged) else {
         return;
     };
-    let path = grants_file(data_dir, app_id);
     // Skip a no-op write: `kitty-tools` caches on (mtime, len), so rewriting
     // identical content would drop its cache on every turn for nothing.
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if existing == json {
-            return;
-        }
+    if existing_raw.as_deref() == Some(json.as_str()) {
+        return;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

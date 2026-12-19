@@ -149,18 +149,25 @@ pub async fn search(
         return Err("paused");
     }
     let host = wiki_host(locale);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| "network")?;
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let Some(client) = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .ok()
+    }) else {
+        return Err("network");
+    };
+    // MediaWiki `srsearch` rejects queries over 300 chars.
+    let query: String = query.chars().take(300).collect();
     let limit = count.clamp(1, 10).to_string();
     let response = client
         .get(format!("https://{host}/w/api.php"))
         .query(&[
             ("action", "query"),
             ("list", "search"),
-            ("srsearch", query),
+            ("srsearch", query.as_str()),
             ("srlimit", limit.as_str()),
             ("srprop", "snippet"),
             ("format", "json"),
@@ -184,12 +191,12 @@ pub async fn search(
         crate::ratelimit::pause(BREAKER, wait.clamp(MIN_PAUSE, MAX_PAUSE));
         return Err("rate_limited");
     }
-    let bytes = crate::scrape::read_body_capped(response, crate::scrape::SCRAPE_MAX_BODY_BYTES)
-        .await
-        .map_err(|_| "network")?;
     if status != 200 {
         return Err("http_error");
     }
+    let bytes = crate::scrape::read_body_capped(response, crate::scrape::SCRAPE_MAX_BODY_BYTES)
+        .await
+        .map_err(|_| "network")?;
     let payload: Value = serde_json::from_slice(&bytes).map_err(|_| "api")?;
     Ok(parse_results(&payload, &host))
 }

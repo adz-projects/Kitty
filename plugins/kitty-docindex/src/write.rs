@@ -121,7 +121,17 @@ fn splice(before: &str, text: &str, after: &str) -> String {
 /// first subsection, or the section's end).
 fn own_text(d: &Document, i: usize, r: &Range<usize>, source: &str) -> (usize, usize) {
     let s = &d.sections[i];
-    let head_end = if s.generated {
+    // Only skip a heading line when the section actually starts with one
+    // (fixes heading-less/single-section drafts where `generated == false`
+    // would otherwise keep the first prose paragraph forever on `doc_write`).
+    let slice = source.get(r.start..r.end).unwrap_or("");
+    let starts_with_md_heading = slice.trim_start().starts_with('#')
+        && {
+            let trimmed = slice.trim_start();
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
+        };
+    let head_end = if s.generated || !starts_with_md_heading {
         r.start
     } else {
         source[r.start..]
@@ -265,34 +275,54 @@ pub fn for_export(doc: &Document, source: &str) -> String {
     let mut lines: Vec<&str> = source.lines().collect();
     if let Some(first) = lines.iter().position(|l| !l.trim().is_empty()) {
         let l = lines[first].trim();
-        if l.starts_with("# ") && l[2..].trim() == doc.title.trim() {
+        if l.starts_with("# ")
+            && crate::text::plain(l[2..].trim()).trim() == doc.title.trim()
+        {
             lines.remove(first);
         }
     }
-    let mut fence = false;
+    let toggle_fence = |line: &str, fence: &mut Option<char>| -> bool {
+        let t = line.trim_start();
+        let ch = if t.starts_with("```") {
+            Some('`')
+        } else if t.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        if let Some(c) = ch {
+            match *fence {
+                None => *fence = Some(c),
+                Some(open) if open == c => *fence = None,
+                Some(_) => {}
+            }
+            return true;
+        }
+        false
+    };
+    let mut fence: Option<char> = None;
     let mut min = 6;
     for l in &lines {
-        if l.trim_start().starts_with("```") {
-            fence = !fence;
+        if toggle_fence(l, &mut fence) {
             continue;
         }
-        if !fence {
-            let n = l.chars().take_while(|c| *c == '#').count();
-            if (1..=6).contains(&n) && l[n..].starts_with(' ') {
+        if fence.is_none() {
+            let t = l.trim_start();
+            let n = t.chars().take_while(|c| *c == '#').count();
+            if (1..=6).contains(&n) && t[n..].starts_with(' ') {
                 min = min.min(n);
             }
         }
     }
     let shift = min.saturating_sub(1);
-    let mut fence = false;
+    let mut fence: Option<char> = None;
     let mut out = String::with_capacity(source.len());
     for l in lines {
-        if l.trim_start().starts_with("```") {
-            fence = !fence;
-        }
-        let n = l.chars().take_while(|c| *c == '#').count();
-        if !fence && shift > 0 && (1..=6).contains(&n) && l[n..].starts_with(' ') {
-            out.push_str(&l[shift..]);
+        let is_fence = toggle_fence(l, &mut fence);
+        let t = l.trim_start();
+        let n = t.chars().take_while(|c| *c == '#').count();
+        if !is_fence && fence.is_none() && shift > 0 && (1..=6).contains(&n) && t[n..].starts_with(' ') {
+            out.push_str(&t[shift..]);
         } else {
             out.push_str(l);
         }

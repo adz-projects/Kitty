@@ -409,6 +409,10 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
         flush(&mut run, &mut toc);
         // Everything under a "Contents" heading, up to the first paragraph
         // of running prose, is the contents too.
+    // Only run the aggressive "Contents" TOC demotion on PDFs (clean
+    // Markdown/DOCX documents rarely have un-nested PDF TOC lines).
+    let is_pdf = blocks.iter().any(|b| b.page.is_some());
+    if is_pdf {
         let mut i = 0;
         while i < blocks.len() {
             let is_contents = matches!(blocks[i].kind, Kind::Heading(_) | Kind::Paragraph)
@@ -436,6 +440,7 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
             }
             i += 1;
         }
+    }
         for &i in &toc {
             demote(&mut blocks[i]);
             blocks[i].aside = true;
@@ -535,7 +540,7 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
         for _ in 0..4 {
             let mut changed = false;
             let mut used: HashSet<Num> = HashSet::new();
-            let mut i = 0;
+                let mut i = 0;
             while i < blocks.len() {
                 if let Kind::Heading(_) = blocks[i].kind {
                     if let Some((n, _)) = number_of(&heading_text(&blocks[i])) {
@@ -674,7 +679,7 @@ pub fn apply(blocks: &mut Vec<Block>, format: &str) {
             .collect();
         match levels.as_slice() {
             [] => 1,
-            [only] => only + 1,
+            [only] => (only + 1).min(6),
             [_, rest @ ..] => *rest.iter().min().expect("non-empty"),
         }
     };
@@ -814,9 +819,12 @@ fn candidate(b: &Block) -> Option<(Num, Option<usize>)> {
         }
         return None;
     }
-    // A lead-in: number, a short title, then the paragraph.
+    // A lead-in: number, a short title, then the paragraph. Include the
+    // trimmed leading byte offset so `apply()` slices `blocks[i].md` at the
+    // right UTF-8 char boundary (prevents panic on indented lead-in blocks).
+    let lead = b.md.len() - md.len();
     let title_end = lead_in_end(md)?;
-    Some((n, Some(title_end)))
+    Some((n, Some(lead + title_end)))
 }
 
 /// Where a numbered lead-in's title ends in `md`: after a title closed by a

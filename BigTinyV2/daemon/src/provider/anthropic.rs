@@ -905,6 +905,51 @@ fn parse_anthropic_sse(
 }
 
 impl AnthropicSSEStream {
+    /// Drain any still-open entries in `tool_input_buf` (when a truncated or
+    /// proxied stream sends `message_delta`/`message_stop`/EOF without a
+    /// closing `content_block_stop`).
+    fn flush_open_tool_blocks(&mut self) {
+        if self.tool_input_buf.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = self.tool_input_buf.keys().copied().collect();
+        indices.sort_unstable();
+        for idx in indices {
+            self.finish_tool_block(idx);
+        }
+    }
+
+    fn finish_tool_block(&mut self, idx: usize) {
+        if let Some(entry) = self.tool_input_buf.remove(&idx) {
+            let arguments: Value = if entry.input_json.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_str(&entry.input_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            "tool call {:?} had unparseable streamed input: {e}",
+                            entry.name
+                        );
+                        serde_json::json!({
+                            "__error": format!("malformed tool input: {e}"),
+                            crate::agent::cut_off::PARTIAL_KEY: entry.input_json.clone(),
+                        })
+                    }
+                }
+            };
+            let function = serde_json::json!({
+                "name": entry.name.unwrap_or_default(),
+                "arguments": arguments,
+            });
+            self.pending_tool_calls.push(super::base::ToolCall {
+                id: entry.id.unwrap_or_default(),
+                r#type: "function".into(),
+                function,
+            });
+        }
+    }
+
     /// Process one complete SSE line, pushing any resulting Delta onto `pending`.
     /// Returns true if this line signalled stream completion (`message_stop`).
     fn process_line(&mut self, line: &str) -> bool {
@@ -1025,48 +1070,14 @@ impl AnthropicSSEStream {
             }
             "content_block_stop" => {
                 let idx = json["index"].as_u64().unwrap_or(0) as usize;
-                if let Some(entry) = self.tool_input_buf.remove(&idx) {
-                    // `function` must carry both `name` and `arguments` —
-                    // the agent loop reads `tc.function.get("name")` /
-                    // `.get("arguments")`. Previously `function` was set to
-                    // just the parsed input object with no `name` key at
-                    // all, so every tool call executed nameless/"unknown".
-                    //
-                    // Non-empty-but-unparseable arguments must NOT be
-                    // silently replaced with `{}` (which executes the tool
-                    // with empty args); empty input is legitimate (a
-                    // no-argument tool), so only that case maps to `{}`.
-                    let arguments: Value = if entry.input_json.is_empty() {
-                        serde_json::json!({})
-                    } else {
-                        match serde_json::from_str(&entry.input_json) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "tool call {:?} had unparseable streamed input: {e}",
-                                    entry.name
-                                );
-                                // As in `openai_compat`: what arrived goes along.
-                                serde_json::json!({
-                                    "__error": format!("malformed tool input: {e}"),
-                                    crate::agent::cut_off::PARTIAL_KEY: entry.input_json.clone(),
-                                })
-                            }
-                        }
-                    };
-                    let function = serde_json::json!({
-                        "name": entry.name.unwrap_or_default(),
-                        "arguments": arguments,
-                    });
-                    self.pending_tool_calls.push(super::base::ToolCall {
-                        id: entry.id.unwrap_or_default(),
-                        r#type: "function".into(),
-                        function,
-                    });
-                }
+                self.finish_tool_block(idx);
             }
             "message_delta" => {
                 let stop = json["delta"]["stop_reason"].as_str().map(|s| s.into());
+                // Drain any unclosed `tool_input_buf` entries (e.g. a proxy
+                // or truncated stream emitting `max_tokens` without
+                // `content_block_stop`), so partial tool calls aren't lost.
+                self.flush_open_tool_blocks();
                 let tool_calls = if !self.pending_tool_calls.is_empty() {
                     Some(self.pending_tool_calls.drain(..).collect())
                 } else {
@@ -1224,6 +1235,9 @@ impl Stream for AnthropicSSEStream {
                     // this drain the completed tool calls would be silently
                     // dropped from the turn. Emit them as a final Delta (same
                     // shape `message_delta` would have produced).
+                    // Flush any still-open tool blocks (missing `content_block_stop`)
+                    // before draining `pending_tool_calls`.
+                    self.flush_open_tool_blocks();
                     if !self.pending_tool_calls.is_empty() {
                         let tool_calls: Vec<super::base::ToolCall> =
                             self.pending_tool_calls.drain(..).collect();

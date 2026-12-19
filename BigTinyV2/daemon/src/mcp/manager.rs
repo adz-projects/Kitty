@@ -728,10 +728,12 @@ impl MCPManager {
 
     /// Clear the downloads and saved searches (`sandbox::CHAT_CACHE_DIRS`) of
     /// every chat whose sessions have all been idle for `idle`, under every
-    /// connected server that keeps files per chat. A folder no session works
-    /// in any more counts as idle. Returns how many chats were cleared.
-    /// Best-effort, like [`Self::remove_chat_store`].
+    /// connected server that keeps files per chat. Measures all scopes in one
+    /// grouped SQL query, runs directory scans on a blocking thread, and skips
+    /// folders containing recently modified files (prevents TOCTOU deletion of
+    /// brand-new downloads when a chat just resumed).
     pub async fn sweep_idle_chat_caches(&self, idle: Duration) -> usize {
+        const CLEAR_GRACE: Duration = Duration::from_secs(15 * 60);
         let mut homes: Vec<std::path::PathBuf> = self
             .chat_store_homes
             .iter()
@@ -739,36 +741,61 @@ impl MCPManager {
             .collect();
         homes.sort();
         homes.dedup();
-        let mut cleared = 0;
-        for home in homes {
-            let root = home.join(crate::agent::sandbox::CHAT_STORES_DIR);
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let Some(scope) = entry.file_name().to_str().map(str::to_string) else {
+        if homes.is_empty() {
+            return 0;
+        }
+        let idle_map = match sessions::tool_scope_idle_secs_all(&self.pool).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not measure idle times for chat cache sweep");
+                return 0;
+            }
+        };
+        let idle_secs = idle.as_secs();
+        tokio::task::spawn_blocking(move || {
+            let mut cleared = 0usize;
+            let now = std::time::SystemTime::now();
+            for home in homes {
+                let root = home.join(crate::agent::sandbox::CHAT_STORES_DIR);
+                let Ok(entries) = std::fs::read_dir(&root) else {
                     continue;
                 };
-                let cache_dirs: Vec<std::path::PathBuf> = crate::agent::sandbox::CHAT_CACHE_DIRS
-                    .iter()
-                    .map(|d| entry.path().join(d))
-                    .filter(|d| d.is_dir())
-                    .collect();
-                if cache_dirs.is_empty() {
-                    continue;
-                }
-                let idle_for = match sessions::tool_scope_idle_secs(&self.pool, &scope).await {
-                    Ok(secs) => secs,
-                    Err(e) => {
-                        tracing::warn!(scope, error = %e, "could not tell how long a chat has been idle");
+                for entry in entries.flatten() {
+                    let Some(scope) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if let Some(&s) = idle_map.get(&scope) {
+                        if (s as u64) < idle_secs {
+                            continue;
+                        }
+                    }
+                    let cache_dirs: Vec<std::path::PathBuf> = crate::agent::sandbox::CHAT_CACHE_DIRS
+                        .iter()
+                        .map(|d| entry.path().join(d))
+                        .filter(|d| d.is_dir())
+                        .collect();
+                    if cache_dirs.is_empty() {
                         continue;
                     }
-                };
-                if idle_for.is_some_and(|s| (s as u64) < idle.as_secs()) {
-                    continue;
-                }
-                let removed = tokio::task::spawn_blocking(move || {
-                    cache_dirs
+                    // Skip if any file inside was touched within CLEAR_GRACE.
+                    let has_recent = cache_dirs.iter().any(|dir| {
+                        std::fs::read_dir(dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|f| {
+                                f.metadata()
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|mt| now.duration_since(mt).ok())
+                                    .is_some_and(|age| age < CLEAR_GRACE)
+                            })
+                    });
+                    if has_recent {
+                        continue;
+                    }
+                    let removed = cache_dirs
                         .iter()
                         .filter(|d| match std::fs::remove_dir_all(d) {
                             Ok(()) => true,
@@ -778,17 +805,17 @@ impl MCPManager {
                                 false
                             }
                         })
-                        .count()
-                })
-                .await
-                .unwrap_or(0);
-                if removed > 0 {
-                    tracing::debug!(scope, "cleared an idle chat's downloads and saved searches");
-                    cleared += 1;
+                        .count();
+                    if removed > 0 {
+                        tracing::debug!(scope, "cleared an idle chat's downloads and saved searches");
+                        cleared += 1;
+                    }
                 }
             }
-        }
-        cleared
+            cleared
+        })
+        .await
+        .unwrap_or(0)
     }
 
     /// Run [`Self::sweep_idle_chat_caches`] now and then every hour.
@@ -904,9 +931,12 @@ impl MCPManager {
     }
 
     pub async fn disconnect_server(&self, server_id: &str) {
+        let lock = self.connect_lock_for(server_id);
+        let _guard = lock.lock().await;
         self.server_timeouts.remove(server_id);
         self.chat_store_homes.remove(server_id);
         self.in_process.remove(server_id);
+        self.server_app.remove(server_id);
         if let Some((_, client)) = self.servers.remove(server_id) {
             self.prune_registry_for(server_id);
             if let Ok(client) = Arc::try_unwrap(client) {

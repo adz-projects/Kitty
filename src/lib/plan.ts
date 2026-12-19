@@ -25,10 +25,10 @@ export function isPlanToolCall(call: ToolCall): boolean {
   return call.toolName === PLAN_TOOL;
 }
 
-/** The engine's `plan::clean_step`: one line, its numbering removed, capped. */
+/** The engine's `plan::clean_step`: one line, list numbering removed, capped. */
 function cleanStep(text: string): string {
   const oneLine = text.split(/\s+/).filter(Boolean).join(' ');
-  const trimmed = oneLine.replace(/^[\d.)\- ]+/, '').trim();
+  const trimmed = oneLine.replace(/^(?:[-*]\s+|\d+[.)]\s+)/, '').trim();
   const base = trimmed || oneLine.trim();
   return [...base].length <= MAX_STEP_CHARS
     ? base
@@ -46,21 +46,30 @@ function asObject(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-/** Whether the tool refused the call (`{"ok": false, ...}`): nothing changed. */
-function refused(output: unknown): boolean {
+/** Whether the tool refused the call (`{"ok": false, ...}` or tool error): nothing changed. */
+function refused(output: unknown, status?: string): boolean {
+  if (status === 'failed' || status === 'error') return true;
   const o = asObject(output);
-  if (o) return o.ok === false;
-  return typeof output === 'string' && output.includes('"ok":false');
+  if (o) return o.ok === false || o.status === 'error';
+  if (typeof output !== 'string') return false;
+  return (
+    output.includes('"ok":false') ||
+    output.includes('"ok": false') ||
+    output.startsWith("[Tool '") ||
+    output.startsWith('Tool plan was denied') ||
+    output.startsWith('Tool plan call failed')
+  );
 }
 
 /** The plan after one call, by the same rules the engine applies. */
 export function applyPlanCall(
   plan: PlanView | null,
   input: unknown,
-  output: unknown
+  output: unknown,
+  status?: string
 ): PlanView | null {
   const args = asObject(input);
-  if (!args || refused(output)) return plan;
+  if (!args || output === undefined || refused(output, status)) return plan;
   const action = String(args.action ?? '')
     .trim()
     .toLowerCase();
@@ -97,18 +106,32 @@ export function applyPlanCall(
   }
 }
 
-/** For each message that called the plan tool, the plan as its calls left
-    it, worked out over the whole chat in order. */
+/** For each message that called the plan tool (and changed the plan), the plan
+    as its calls left it, worked out over the whole chat in order. */
 export function planViews(
-  messages: readonly { id: string; toolCalls: readonly ToolCall[] }[]
+  messages: readonly { id: string; role?: string; toolCalls: readonly ToolCall[] }[]
 ): Map<string, PlanView> {
   const out = new Map<string, PlanView>();
   let plan: PlanView | null = null;
+  let idleTurns = 0;
   for (const m of messages) {
+    if (m.role === 'user' && plan && !plan.closed) {
+      idleTurns += 1;
+      if (idleTurns >= 2) {
+        const current: PlanView = plan;
+        plan = { ...current, closed: true };
+      }
+      continue;
+    }
     const calls = m.toolCalls.filter(isPlanToolCall);
     if (!calls.length) continue;
-    for (const c of calls) plan = applyPlanCall(plan, c.input, c.output);
-    if (plan) out.set(m.id, plan);
+    const before: PlanView | null = plan;
+    for (const c of calls) {
+      const next = applyPlanCall(plan, c.input, c.output, c.status);
+      if (next !== plan) idleTurns = 0;
+      plan = next;
+    }
+    if (plan && plan !== before) out.set(m.id, plan);
   }
   return out;
 }

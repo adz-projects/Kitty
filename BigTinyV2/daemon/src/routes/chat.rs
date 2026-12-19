@@ -221,6 +221,8 @@ pub async fn delete_session(
     if let Some(denied) = deny_unless_owned(&state, &id, &identity).await {
         return denied;
     }
+    // Stop any live cartridge run owned by this chat before deleting the row.
+    crate::cartridges::server::cancel_for_chat(&state, &identity.app_id, &id).await;
     // `cancel` also drops the session's pending HITL approvals and their
     // parked notifies — a deleted session must not leave action ids behind
     // pointing at a session row that no longer exists.
@@ -710,6 +712,12 @@ pub async fn fork_session(
         let meta = match serde_json::from_str::<Value>(meta) {
             Ok(mut parsed) => {
                 crate::agent::sandbox::inherit_tool_scope(&parsed.clone(), &id, &mut parsed);
+                // Drop rowid-scoped metadata whose rowids belong to the source
+                // session and are meaningless after copying rows into a fork.
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.remove(crate::plan::META_PLAN);
+                    obj.remove(crate::agent::context::builder::META_MASKED_THROUGH_ROWID);
+                }
                 parsed.to_string()
             }
             Err(_) => meta.clone(),
@@ -894,13 +902,18 @@ pub async fn approve_action(
     };
     state.agent.resolve_approval(&body.action_id);
     if let Some(tool_name) = rule_to_persist {
-        state
-            .agent
-            .hitl()
-            .lock()
-            .await
-            .persist_allow_rule(&identity.app_id, &tool_name, args_pattern)
-            .await;
+        // Write directly to SQLite without re-acquiring the shared `hitl` mutex.
+        if let Err(e) = crate::storage::hitl_rules::upsert_rule(
+            &state.db,
+            &identity.app_id,
+            &tool_name,
+            args_pattern.as_deref(),
+            "always_allow",
+        )
+        .await
+        {
+            tracing::warn!("failed to persist always_allow rule for {tool_name}: {e}");
+        }
     }
     Json(decision.to_dict()).into_response()
 }
@@ -1122,6 +1135,13 @@ pub async fn send_message(
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 
+    // Refuse concurrent chat turns while a cartridge run owns this chat.
+    if crate::cartridges::runner::Runner::is_claimed(&id) {
+        return err_response(
+            StatusCode::CONFLICT,
+            "a cartridge run is currently running in this chat",
+        );
+    }
     // The app's own allowance of concurrent turns, so one app driving many
     // sessions cannot crowd out the others sharing this engine.
     let Ok(admitted) = state.admission.turns.try_admit(&identity.app_id) else {
@@ -1321,6 +1341,18 @@ pub async fn revoke_dir(
     if target.is_empty() {
         return err_response(StatusCode::BAD_REQUEST, "path must not be empty");
     }
+    let norm_path = |p: &str| {
+        let mut s = p.replace('\\', "/");
+        while s.ends_with('/') && s.len() > 1 {
+            s.pop();
+        }
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let target_norm = norm_path(&target);
 
     let result = sessions::update_metadata_with(&state.db, &id, move |mut merged| {
         if let Some(obj) = merged.as_object_mut() {
@@ -1328,7 +1360,10 @@ pub async fn revoke_dir(
                 if let Some(arr) = obj.get(key).and_then(|v| v.as_array()).cloned() {
                     let kept: Vec<Value> = arr
                         .into_iter()
-                        .filter(|v| v.as_str() != Some(target.as_str()))
+                        .filter(|v| {
+                            v.as_str()
+                                .is_none_or(|s| norm_path(s) != target_norm)
+                        })
                         .collect();
                     obj.insert(key.to_string(), Value::Array(kept));
                 }

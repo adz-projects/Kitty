@@ -90,13 +90,17 @@ impl Inner {
     }
 
     fn render(&self) -> String {
+        if !self.truncated {
+            // Join bytes BEFORE UTF-8 decoding so a multi-byte character
+            // straddling `head_limit` is never split into replacement chars.
+            let mut combined = Vec::with_capacity(self.head.len() + self.tail.len());
+            combined.extend_from_slice(&self.head);
+            combined.extend(self.tail.iter().copied());
+            return String::from_utf8_lossy(&combined).into_owned();
+        }
         let head = String::from_utf8_lossy(&self.head).into_owned();
         let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
         let tail = String::from_utf8_lossy(&tail_bytes).into_owned();
-
-        if !self.truncated {
-            return format!("{head}{tail}");
-        }
         let omitted = self
             .total_bytes
             .saturating_sub(self.head.len())

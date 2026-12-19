@@ -264,8 +264,32 @@ impl ContextBuilder {
             self.reserve_exchanges,
             live_tail_budget,
         );
-        let live_messages = apply_tool_mask(&live_messages, reserve_floor, &self.config);
-        let live_messages = apply_content_mask(&live_messages, reserve_floor, &self.config);
+        let prev_masked = session
+            .metadata
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|m| m.get(META_MASKED_THROUGH_ROWID)?.as_i64())
+            .unwrap_or(0);
+        // Apply the currently latched floor first so we measure the real
+        // token size of the live tail before deciding whether to advance.
+        let mut live_messages = apply_tool_mask(&live_messages, prev_masked, &self.config);
+        live_messages = apply_content_mask(&live_messages, prev_masked, &self.config);
+        let live_tokens = self.count_tokens(&live_messages);
+        let mask_floor = choose_mask_floor(prev_masked, reserve_floor, live_tokens, live_tail_budget);
+        if mask_floor > prev_masked {
+            live_messages = apply_tool_mask(&live_messages, mask_floor, &self.config);
+            live_messages = apply_content_mask(&live_messages, mask_floor, &self.config);
+            if let Err(e) = sessions::update_metadata_with(&self.pool, session_id, |mut meta| {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert(META_MASKED_THROUGH_ROWID.to_string(), json!(mask_floor));
+                }
+                meta
+            })
+            .await
+            {
+                tracing::debug!(session_id, "failed to latch masked_through_rowid: {e}");
+            }
+        }
         let live_messages =
             self.enforce_live_tail_budget(&live_messages, reserve_floor, live_tail_budget);
 
@@ -452,8 +476,11 @@ impl ContextBuilder {
         let mut rows = Vec::new();
         let mut ids: Vec<(usize, String)> = Vec::new();
         for (idx, msg) in message_dicts.iter().enumerate() {
-            // Skip system messages and already-persisted messages
+            // Skip system messages, ephemeral control notices, and already-persisted messages
             if msg.get("role").and_then(|r| r.as_str()) == Some("system") {
+                continue;
+            }
+            if msg.get("_ephemeral").and_then(|v| v.as_bool()) == Some(true) {
                 continue;
             }
             if msg.get("id").is_some() {
@@ -576,6 +603,34 @@ impl ContextBuilder {
 
         // Phase B: drop whole eligible exchanges
         emergency_trim(live_messages, reserve_floor, budget)
+    }
+}
+
+/// Session metadata key latching the highest rowid that Tier-1 masking has
+/// reached. Holding this watermark steady while the live tail sits below
+/// `MASK_ADVANCE_WATERMARK` of `live_tail_budget` keeps the KV prefix cache
+/// byte-identical across turns instead of shifting the mask boundary forward
+/// by one exchange on every turn.
+pub(crate) const META_MASKED_THROUGH_ROWID: &str = "masked_through_rowid";
+const MASK_ADVANCE_WATERMARK: f64 = 0.70;
+
+/// Choose the rowid cutoff for Tier-1 masking this turn.
+///
+/// - Never moves backward below `prev_masked` (once masked, stays masked so the
+///   prefix does not churn back and forth when window sizes or budgets shift).
+/// - Advances toward `reserve_floor` only once the unmasked live tail reaches
+///   70% of `live_tail_budget`.
+pub(crate) fn choose_mask_floor(
+    prev_masked: i64,
+    reserve_floor: i64,
+    live_tokens: i32,
+    live_tail_budget: i32,
+) -> i64 {
+    let watermark = (live_tail_budget.max(0) as f64 * MASK_ADVANCE_WATERMARK) as i32;
+    if live_tail_budget > 0 && live_tokens >= watermark {
+        prev_masked.max(reserve_floor)
+    } else {
+        prev_masked
     }
 }
 
@@ -815,6 +870,18 @@ fn diff_memory_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_floor_stays_latched_below_watermark_and_never_moves_back() {
+        // Below 70% of 1000 tokens -> hold previous latch.
+        assert_eq!(choose_mask_floor(10, 25, 699, 1000), 10);
+        // At 70% -> advance to reserve_floor.
+        assert_eq!(choose_mask_floor(10, 25, 700, 1000), 25);
+        // Even if reserve_floor moves backward (e.g. larger model window), never un-mask.
+        assert_eq!(choose_mask_floor(25, 12, 950, 1000), 25);
+        // Zero/empty budget stays latched.
+        assert_eq!(choose_mask_floor(10, 25, 100, 0), 10);
+    }
 
     #[test]
     fn a_long_anchor_keeps_its_head_and_tail() {

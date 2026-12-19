@@ -359,11 +359,14 @@ async fn prune_compacted_messages(pool: &SqlitePool, keep: i64) -> Result<u64, s
                  SELECT m.rowid AS rid, s.compacted_through_rowid AS mark, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY m.session_id ORDER BY m.rowid DESC \
-                        ) AS rn \
+                        ) AS rn, \
+                        MIN(CASE WHEN m.role = 'user' THEN m.rowid END) OVER ( \
+                            PARTITION BY m.session_id \
+                        ) AS first_user_rid \
                  FROM messages m JOIN sessions s ON s.id = m.session_id \
                  WHERE s.compacted_through_rowid > 0 \
              ) \
-             WHERE rn > ? AND rid <= mark \
+             WHERE rn > ? AND rid <= mark AND (first_user_rid IS NULL OR rid != first_user_rid) \
          )",
     )
     .bind(keep)
@@ -390,6 +393,27 @@ pub async fn retention_sweep(pool: &SqlitePool) {
         Ok(n) if n > 0 => tracing::info!("retention: pruned {n} expired cache entries"),
         Ok(_) => {}
         Err(e) => tracing::warn!("retention: response_cache prune failed: {e}"),
+    }
+
+    // Exchange notes whose starting user message is already at or below the
+    // session's compaction watermark will never be read again.
+    let notes = sqlx::query(
+        "DELETE FROM exchange_notes \
+         WHERE EXISTS ( \
+             SELECT 1 FROM sessions s \
+             WHERE s.id = exchange_notes.session_id \
+               AND s.compacted_through_rowid > 0 \
+               AND exchange_notes.user_rowid <= s.compacted_through_rowid \
+         )",
+    )
+    .execute(pool)
+    .await;
+    match notes {
+        Ok(r) if r.rows_affected() > 0 => {
+            tracing::info!("retention: pruned {} compacted exchange_notes rows", r.rows_affected());
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("retention: exchange_notes prune failed: {e}"),
     }
 
     // Finished executions only — a `running` row belongs to a job that may

@@ -199,6 +199,7 @@ const WRITE_TOOL_NAMES: &[&str] = &[
     "lean_cache_clear",
     "lean_scratchpad_set",
     "lean_scratchpad_delete",
+    "lean_web_scrape",
     "lean_shell",
 ];
 
@@ -1230,7 +1231,20 @@ const REPEAT_TOOL_NUDGE_AFTER: u32 = 5;
 /// the honest description of what these messages are — the caller speaking, not
 /// a new system prompt.
 fn control_message(content: impl Into<Value>) -> Value {
-    json!({"role": "user", "content": content.into()})
+    // `_ephemeral: true` keeps internal notices out of SQLite (`save_messages`)
+    // and marks them so we never pop the wrong message when removing them.
+    json!({"role": "user", "content": content.into(), "_ephemeral": true})
+}
+
+/// Remove the most recent ephemeral control message injected by this step
+/// (leaving any later `reasoning_exhausted` notice intact).
+fn pop_last_control_message(messages: &mut Vec<Value>) {
+    if let Some(pos) = messages
+        .iter()
+        .rposition(|m| m.get("_ephemeral").and_then(|v| v.as_bool()) == Some(true))
+    {
+        messages.remove(pos);
+    }
 }
 
 /// The note appended to a tool result once the same tool has been called
@@ -2140,15 +2154,14 @@ impl AgentLoop {
         // disagree: the daemon allows the session's chat directory, the tool
         // refuses it as outside its own home, and the model is left unable to
         // open a file the user just attached. See `mcp::kitty_grants`.
-        if let (Some(app_id), false) = (
-            self.app_scope(session_id).await.0,
-            self.cache_dir.is_empty(),
-        ) {
-            crate::mcp::kitty_grants::publish(
-                std::path::Path::new(&self.cache_dir),
-                &app_id,
-                &allowed_dirs,
-            );
+        if let (Some(app_id), false) = (owner.as_deref(), self.cache_dir.is_empty()) {
+            let cache_dir = self.cache_dir.clone();
+            let app_id = app_id.to_string();
+            let dirs = allowed_dirs.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::mcp::kitty_grants::publish(std::path::Path::new(&cache_dir), &app_id, &dirs);
+            })
+            .await;
         }
         let chat_dir = metadata.get("chat_dir").and_then(|v| v.as_str());
         let cwd = metadata.get("cwd").and_then(|v| v.as_str());
@@ -2173,7 +2186,7 @@ impl AgentLoop {
         // server and so yields the shared pool alone -- a scheduled run on an
         // unexpected session keeps working with shared tools rather than
         // either failing or seeing everyone's.
-        let tool_scope = self.app_scope(session_id).await.0.unwrap_or_default();
+        let tool_scope = owner.clone().unwrap_or_default();
         let mut active_tools: Vec<ToolDefinition> = self.mcp.list_tools_for_app(&tool_scope);
 
         // Per-run narrowing, on top of the per-app scope above. A specialist
@@ -2652,18 +2665,8 @@ impl AgentLoop {
         let memory_cfg = self.memory_cfg.clone();
         let decider = self.decider.clone();
         let handle = tokio::spawn(async move {
-            // Notes on the newest exchanges first, with the local model,
-            // while the user reads the reply: compaction then mostly merges
-            // notes that exist (`exchange_notes`). Not for a forced pass,
-            // which must free the window as fast as it can.
-            if !force {
-                let n =
-                    crate::agent::exchange_notes::write_pending(&pool, &session_id, &summarizer)
-                        .await;
-                if n > 0 {
-                    tracing::debug!("compaction: wrote {n} exchange note(s) for {session_id}");
-                }
-            }
+            // Run compaction *before* background note-writing when forced or
+            // urgent so slow local note generation never starves compaction.
             let outcome = run_compaction(
                 &pool,
                 &session_id,
@@ -2678,6 +2681,14 @@ impl AgentLoop {
                 decider.as_deref(),
             )
             .await;
+            if !force {
+                let n =
+                    crate::agent::exchange_notes::write_pending(&pool, &session_id, &summarizer)
+                        .await;
+                if n > 0 {
+                    tracing::debug!("compaction: wrote {n} exchange note(s) for {session_id}");
+                }
+            }
             // Still fire-and-forget as far as the turn is concerned, but no
             // longer silent. A forced pass runs because a turn just overflowed
             // the window and the user was told the session "is being compacted
@@ -3642,7 +3653,7 @@ impl AgentLoop {
                 token_cfg.wrapup_reserve_ratio,
                 token_cfg.wrapup_reserve_cap,
             );
-            let projected_input = tokens::projected_input_tokens(last_usage, &messages);
+            let mut projected_input = tokens::projected_input_tokens(last_usage, &messages);
             let wrapup_due = tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
 
             // How long is left, checked once per iteration — which is the only
@@ -3659,8 +3670,23 @@ impl AgentLoop {
             };
 
             // Exactly one intervention per iteration, chosen here rather than
-            // by two independent `if`s — see `decide_turn_mode`.
-            match decide_turn_mode(step, wrapup_issued, wrapup_due, deadline_due, budget_pending) {
+            // by two independent `if`s — see `decide_turn_mode`. Cartridge runs
+            // enforce their own bounded `max_steps` per stage, so suppress the
+            // interactive 20-step `request_more_steps` nudge on them.
+            let is_cartridge_run = metadata
+                .get(crate::cartridges::runner::META_RUN)
+                .is_some();
+            let turn_mode = match decide_turn_mode(
+                step,
+                wrapup_issued,
+                wrapup_due,
+                deadline_due,
+                budget_pending,
+            ) {
+                TurnMode::StepNudge if is_cartridge_run => TurnMode::Normal,
+                other => other,
+            };
+            match turn_mode {
                 TurnMode::WrapUp(reason) => {
                     // Only the context valve can misfire this way; a deadline
                     // that has already passed at step 0 is a fan-out element at
@@ -3845,6 +3871,7 @@ impl AgentLoop {
                             // recounts from scratch instead of adding a delta
                             // to a base that included what we just removed.
                             last_usage = None;
+                            projected_input = tokens::count_messages_tokens(&messages);
                         }
                     }
 
@@ -4270,8 +4297,11 @@ impl AgentLoop {
             let (content_buf, mut turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
             // What arrived of a call the output limit cut off, out of the call
             // before it is saved anywhere (`cut_off`).
-            let cut_off_partials = crate::agent::cut_off::take_partials(&mut turn_tool_calls);
-            let step_hit_limit = matches!(finish_reason.as_deref(), Some("length" | "max_tokens"));
+            let cut_off_partials =
+                crate::agent::cut_off::take_partials_indexed(&mut turn_tool_calls);
+            let step_hit_limit = finish_reason
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"));
 
             // Reasoning accounting. This — not the wire fields — is what makes
             // the cap real: three of the five dialects have no budget field at
@@ -4443,7 +4473,7 @@ impl AgentLoop {
                     tc.function.get("name").and_then(|v| v.as_str()) != Some(BUDGET_TOOL)
                 });
                 if pushed_budget_nudge {
-                    messages.pop(); // Remove budget system message
+                    pop_last_control_message(&mut messages);
                 }
 
                 if has_other && !has_budget {
@@ -4551,8 +4581,11 @@ impl AgentLoop {
                 // `role == "system"` entirely. It is about not leaving a stale
                 // message to drift every later delta count, and about keeping
                 // that invariant one line long.
-                messages.pop();
-                messages.push(wrapup_persist_shape(&content_buf, &turn_tool_calls));
+                pop_last_control_message(&mut messages);
+                messages.push(annotate_assistant(
+                    wrapup_persist_shape(&content_buf, &turn_tool_calls),
+                    &timing,
+                ));
                 if let Err(e) = self.context.save_messages(session_id, &mut messages).await {
                     tracing::warn!("failed to save messages for session {session_id}: {e}");
                 }
@@ -4604,6 +4637,33 @@ impl AgentLoop {
                 continue;
             }
 
+            // Resolve cut-off calls *before* pushing the assistant message and
+            // counting against `max_tool_calls`, so persisted history holds the
+            // resolved arguments instead of `{"__error": ...}` and salvaged
+            // writes count against the tool-call budget.
+            let mut cut_off_notes: Vec<Option<String>> = vec![None; turn_tool_calls.len()];
+            for (idx, tc) in turn_tool_calls.iter_mut().enumerate() {
+                let Some(raw) = cut_off_partials.get(&idx) else {
+                    continue;
+                };
+                let tname = tc
+                    .function
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("unknown")
+                    .to_string();
+                if let Some(args) = tc.function.get_mut("arguments") {
+                    cut_off_notes[idx] = crate::agent::cut_off::resolve(
+                        &tname,
+                        args,
+                        raw,
+                        step_hit_limit,
+                        session_cwd,
+                    );
+                }
+            }
+
             // Add assistant message (reached for a non-budget-check turn, or
             // a budget-check turn that approved more steps and still has
             // real tool calls left to execute this same turn).
@@ -4647,10 +4707,11 @@ impl AgentLoop {
                 .collect();
             let refused = tool_cap_refusals(&counts, max_tool_calls, &mut tool_calls_used);
             let mut real_calls: Vec<ToolCall> = Vec::with_capacity(turn_tool_calls.len());
+            let mut real_notes: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
             // Per call: answered in-process (`request_more_steps`, or refused
             // by the tool-call cap) with this text, or `None` to run it.
             let mut answered: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
-            for (tc, &refuse) in turn_tool_calls.iter().zip(&refused) {
+            for ((tc, &refuse), note) in turn_tool_calls.iter().zip(&refused).zip(cut_off_notes) {
                 let name = tc
                     .function
                     .get("name")
@@ -4690,6 +4751,7 @@ impl AgentLoop {
                 } else {
                     answered.push(None);
                     real_calls.push(tc.clone());
+                    real_notes.push(note);
                 }
             }
             let real_results = if real_calls.is_empty() {
@@ -4700,7 +4762,7 @@ impl AgentLoop {
                     &real_calls,
                     allowed_dirs,
                     session_cwd,
-                    (&cut_off_partials, step_hit_limit),
+                    &real_notes,
                     event_tx,
                     &tool_images,
                 )
@@ -5905,15 +5967,14 @@ impl AgentLoop {
         tool_calls: &[ToolCall],
         allowed_dirs: &[String],
         session_cwd: Option<&str>,
-        // Calls the output limit cut off: what arrived of each, by call id,
-        // and whether the step ended on the limit (`cut_off`).
-        (cut_off_partials, step_hit_limit): (&std::collections::HashMap<String, String>, bool),
+        // Pre-resolved cut-off notes aligned with `tool_calls` (see `cut_off`).
+        cut_off_notes: &[Option<String>],
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
         image_sink: &dashmap::DashMap<String, Vec<crate::models::mcp::ToolResultImage>>,
     ) -> Vec<String> {
         let semaphore = Arc::new(Semaphore::new(self.max_concurrent_tool_calls.max(1)));
 
-        let futures = tool_calls.iter().map(|tc| {
+        let futures = tool_calls.iter().enumerate().map(|(idx, tc)| {
             // `filter(non-empty)` as well as `unwrap_or`: the key is always
             // present in a streamed call, so an empty name read as `""` rather
             // than falling through to "unknown" — which made the failure
@@ -5927,15 +5988,15 @@ impl AgentLoop {
                 .unwrap_or("unknown")
                 .to_string();
             let mut tool_args = tc.function.get("arguments").cloned().unwrap_or(json!({}));
-            let kept_note = cut_off_partials.get(&tc.id).and_then(|raw| {
-                crate::agent::cut_off::resolve(
-                    &tool_name,
-                    &mut tool_args,
-                    raw,
-                    step_hit_limit,
-                    session_cwd,
-                )
-            });
+            let is_dry_run = tool_args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let kept_note = if is_dry_run {
+                None
+            } else {
+                cut_off_notes.get(idx).and_then(|n| n.clone())
+            };
             // Before containment and HITL, so both judge the path the tool
             // will really open rather than a bare "." the tool process would
             // resolve against its own (wrong) working directory.
@@ -6272,8 +6333,14 @@ impl AgentLoop {
 
         // A sandbox tool mounting a folder read-write is a write to that
         // folder, and held to the same rule (`sandbox::SANDBOX_TOOLS`).
-        if workspace_outside(&tool_name, &tool_args, allowed_dirs) {
-            let suggestions = allowed_dirs
+        // Exclude read-only `chat_stores` so Python cannot mount `downloads/`
+        // read-write at `/work` (bypassing read-only `/cache`).
+        let workspace_dirs: &[String] = match &self.shell_scope {
+            Some(s) => &s.write,
+            None => allowed_dirs,
+        };
+        if workspace_outside(&tool_name, &tool_args, workspace_dirs) {
+            let suggestions = workspace_dirs
                 .iter()
                 .take(2)
                 .cloned()
@@ -6363,13 +6430,39 @@ impl AgentLoop {
                 );
             }
         } else if shell_judgement.is_none()
-            && (decision.action == "proceed" || decision.action == "always_allow")
+            && decision.action != "rejected"
             && (!check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
                 || module_outside(&tool_name, &tool_args, allowed_dirs))
         {
+            // Evaluate containment for BOTH `proceed`/`always_allow` AND
+            // `needs_approval`: unattended cartridge runs otherwise bypass
+            // read-tool containment when default policy is `always_ask`.
             escalated_by_containment = true;
             let mut hitl = self.hitl.lock().await;
+            if let Some(old) = decision.pending_action_id.as_deref() {
+                hitl.remove_pending(old);
+            }
             decision = hitl.force_approval(session_id, &tool_name, &tool_args);
+        }
+
+        // Still apply `shell_sensitive_pattern` when a stored `always_allow`
+        // rule matched a shell command (so an "always allow `git status`" rule
+        // cannot silently wave through `git status && ssh box`).
+        if decision.action == "proceed" && shell_judgement.is_some() {
+            if let Some(policies) = &self.approval_policies {
+                if let Some(policy) = policies.for_app(&caller_app).await {
+                    if policy.is_sensitive_shell(&tool_args) {
+                        escalated_by_containment = true;
+                        let mut hitl = self.hitl.lock().await;
+                        decision = hitl.force_approval_because(
+                            session_id,
+                            &tool_name,
+                            &tool_args,
+                            "looks security-sensitive and needs your say-so before it runs",
+                        );
+                    }
+                }
+            }
         }
 
         if decision.action == "rejected" {
@@ -6413,10 +6506,45 @@ impl AgentLoop {
         // and a path outside the session's allowed directories still refuses
         // (`escalated_by_containment`). Those are decisions; this covers only
         // the absence of one.
+        // For unattended runs with `lean_shell` in `tool_allow`, also check
+        // `shell_sensitive_pattern` and the decider's `shell_screen` so a
+        // prompt-injected command inside `cwd` cannot run unchecked.
+        let unattended_shell_safe = if self.hitl_auto_reject
+            && decision.action == "needs_approval"
+            && decision.from_default_policy
+            && !escalated_by_containment
+            && crate::agent::approval_policy::ApprovalPolicy::command(&tool_args).is_some()
+        {
+            let mut ok = true;
+            if let Some(policies) = &self.approval_policies {
+                if let Some(policy) = policies.for_app(&caller_app).await {
+                    if policy.is_sensitive_shell(&tool_args) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                if let (Some(hub), Some(cmd)) = (
+                    &self.decider,
+                    crate::agent::approval_policy::ApprovalPolicy::command(&tool_args),
+                ) {
+                    if crate::decider::shell_screen::screen(hub, &caller_app, cmd)
+                        .await
+                        .is_some_and(|v| v.flagged)
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            ok
+        } else {
+            true
+        };
         let preauthorized_for_unattended_run = decision.action == "needs_approval"
             && self.hitl_auto_reject
             && decision.from_default_policy
             && !escalated_by_containment
+            && unattended_shell_safe
             && self
                 .tool_allow
                 .as_ref()
@@ -6523,6 +6651,8 @@ impl AgentLoop {
                 session_id: Some(session_id.to_string()),
                 action_id: Some(action_id.clone()),
                 content: decision.reason.clone(),
+                reason: decision.reason.clone(),
+                escalated: escalated_by_containment,
                 ..Default::default()
             };
             if let Some(hub) = &self.app_events {

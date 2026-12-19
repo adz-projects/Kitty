@@ -90,6 +90,29 @@ pub struct SummarizerChain {
     local_window: Option<i32>,
 }
 
+/// Heuristic: did a provider reject our structured-output directive (HTTP 400,
+/// unsupported `response_format` / `output_config` / `json_schema` / `format`)
+/// rather than hitting a transient network, auth, or rate-limit failure?
+fn is_schema_rejection_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+    {
+        return false;
+    }
+    lower.contains("400")
+        || lower.contains("422")
+        || lower.contains("response_format")
+        || lower.contains("json_schema")
+        || lower.contains("output_config")
+        || lower.contains("structured")
+        || lower.contains("grammar")
+        || lower.contains("unsupported")
+}
+
 impl SummarizerChain {
     pub fn new(
         local: Option<Arc<dyn StructuredChat + Send + Sync>>,
@@ -228,23 +251,57 @@ impl SummarizerChain {
         });
         let mut preempt = self.router.preempt_signal(provider_id);
         preempt.mark_unchanged();
+        let schema_spec = crate::provider::schema::ResponseSpec::schema(schema.clone());
+        let text_spec = crate::provider::schema::ResponseSpec::text();
         let request = tokio::time::timeout(SUMMARIZER_OVERALL_TIMEOUT, async {
-            let stream = self
-                .router
-                .chat_completion(
-                    provider_id,
-                    &prompted,
-                    None,
-                    sampling,
-                    model,
-                    id_slot,
-                    crate::provider::queue::DAEMON_LANE,
-                    crate::provider::queue::Priority::Background,
-                    &crate::provider::schema::ResponseSpec::text(),
-                )
-                .await
-                .map_err(|e| format!("summarizer fallback call to '{provider_id}' failed: {e}"))?;
-            collect_text(stream).await
+            let mut last_err = String::new();
+            for (idx, spec) in [schema_spec, text_spec].into_iter().enumerate() {
+                let stream = match self
+                    .router
+                    .chat_completion(
+                        provider_id,
+                        &prompted,
+                        None,
+                        sampling.clone(),
+                        model.clone(),
+                        id_slot,
+                        crate::provider::queue::DAEMON_LANE,
+                        crate::provider::queue::Priority::Background,
+                        &spec,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = format!(
+                            "summarizer fallback call to '{provider_id}' failed: {e}"
+                        );
+                        if idx == 0 && is_schema_rejection_error(&last_err) {
+                            tracing::debug!(
+                                provider_id,
+                                "provider rejected structured schema ({e}); retrying with plain text JSON mode"
+                            );
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                };
+                match collect_text(stream).await {
+                    Ok(t) => return Ok(t),
+                    Err(e) => {
+                        last_err = e;
+                        if idx == 0 && is_schema_rejection_error(&last_err) {
+                            tracing::debug!(
+                                provider_id,
+                                "provider rejected structured schema mid-stream ({last_err}); retrying with plain text JSON mode"
+                            );
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(last_err)
         });
         let outcome = if preemptible {
             tokio::select! {
@@ -908,5 +965,15 @@ mod tests {
         let stream: std::pin::Pin<Box<dyn futures::Stream<Item = Delta> + Send>> =
             Box::pin(futures::stream::iter(vec![delta(None, Some("request"))]));
         assert_eq!(collect_text(stream).await.unwrap_err(), "request");
+    }
+
+    #[test]
+    fn schema_rejection_classifier_only_retries_schema_errors() {
+        assert!(is_schema_rejection_error("HTTP 400: invalid response_format"));
+        assert!(is_schema_rejection_error("json_schema is unsupported by model"));
+        assert!(is_schema_rejection_error("422 Unprocessable Entity: output_config"));
+        assert!(!is_schema_rejection_error("HTTP 401 unauthorized"));
+        assert!(!is_schema_rejection_error("HTTP 429 rate limit exceeded"));
+        assert!(!is_schema_rejection_error("request timed out after 30s"));
     }
 }

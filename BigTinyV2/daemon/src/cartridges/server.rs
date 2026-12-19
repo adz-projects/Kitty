@@ -222,6 +222,10 @@ pub async fn get(
 
 /// `POST /api/cartridge-runs/{run_id}/cancel`: stop the running stage and end
 /// the run. A run already over is returned as it is.
+pub async fn cancel_for_chat(state: &Arc<AppState>, app_id: &str, chat: &str) {
+    runner(state).cancel_for_chat(app_id, chat).await;
+}
+
 pub async fn cancel(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<AppIdentity>,

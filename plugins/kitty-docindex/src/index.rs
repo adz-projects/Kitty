@@ -79,16 +79,18 @@ impl Index {
     }
 
     pub fn entries(&self, kind: &str) -> Option<&[Entry]> {
-        Some(match kind {
-            "terms" => &self.glossary,
-            "numbers" => &self.numbers,
-            "dates" => &self.dates,
-            "names" => &self.names,
-            "tables" => &self.tables,
-            "figures" => &self.figures,
-            "footnotes" => &self.footnotes,
-            "references" => &self.references,
-            "xrefs" => &self.xrefs,
+        Some(match kind.trim().to_ascii_lowercase().as_str() {
+            "terms" | "term" | "glossary" | "acronym" | "acronyms" | "definitions" => &self.glossary,
+            "numbers" | "number" | "figures_num" | "metrics" => &self.numbers,
+            "dates" | "date" => &self.dates,
+            "names" | "name" | "people" | "orgs" | "entities" => &self.names,
+            "tables" | "table" => &self.tables,
+            "figures" | "figure" | "fig" | "figs" => &self.figures,
+            "footnotes" | "footnote" | "notes" => &self.footnotes,
+            "references" | "reference" | "ref" | "refs" | "citations" | "citation" | "bibliography" => {
+                &self.references
+            }
+            "xrefs" | "xref" | "crossrefs" | "cross-refs" => &self.xrefs,
             _ => return None,
         })
     }

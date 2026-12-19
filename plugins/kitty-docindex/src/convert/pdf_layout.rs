@@ -255,7 +255,7 @@ const SPAN: u8 = u8::MAX;
 /// enough full lines on both sides set beside each other.
 fn find_gutter(lines: &[&LayoutLine], lo: f64, hi: f64) -> Option<f64> {
     let span = hi - lo;
-    if span <= 0.0 {
+    if !span.is_finite() || span <= 0.0 {
         return None;
     }
     let body: Vec<&&LayoutLine> = lines
@@ -265,6 +265,9 @@ fn find_gutter(lines: &[&LayoutLine], lo: f64, hi: f64) -> Option<f64> {
     if body.len() < 12 {
         return None;
     }
+    // Bound iteration count regardless of page coordinate scale (prevents
+    // infinite loops when a malformed PDF reports a huge MediaBox width).
+    let step = (span / 250.0).max(2.0);
     let mut best: Option<(f64, usize, usize)> = None;
     let mut x = lo + span * 0.25;
     while x <= lo + span * 0.75 {
@@ -282,7 +285,7 @@ fn find_gutter(lines: &[&LayoutLine], lo: f64, hi: f64) -> Option<f64> {
         if better {
             best = Some((x, crossing, score));
         }
-        x += 2.0;
+        x += step;
     }
     let (x, crossing, _) = best?;
     let left: Vec<&&&LayoutLine> = body.iter().filter(|l| l.x1 <= x).collect();
@@ -483,7 +486,6 @@ fn blocks(ordered: &[(&LayoutLine, u8)], spacing: f64, body: f64) -> Vec<Block> 
         let size = line.size.max(p.size).max(1.0);
         let delta = line.baseline - p.baseline;
         let current = out.last_mut().expect("a block exists after the first line");
-        let joined_so_far = current.lines.join(" ");
         // A cell beside the last one (a table row): same line, same block.
         if col == pcol && delta.abs() < size * 0.3 && line.x0 >= p.x1 {
             current
@@ -502,8 +504,9 @@ fn blocks(ordered: &[(&LayoutLine, u8)], spacing: f64, body: f64) -> Vec<Block> 
         }
         let (left, right) = edges.get(&col).copied().unwrap_or((line.x0, line.x1));
         let new_block = if col != pcol || delta <= 0.0 {
-            // A new column (or a jump back up): the text says whether the
-            // paragraph runs on.
+            // A new column (or a jump back up): join only in this rare branch
+            // (avoids O(L^2) allocation on every line).
+            let joined_so_far = current.lines.join(" ");
             ends_sentence(&joined_so_far)
                 || !line.text.chars().next().is_some_and(char::is_lowercase)
         } else {
