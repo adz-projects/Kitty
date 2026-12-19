@@ -179,10 +179,24 @@ binaries still match their source (CI runs it). Full detail in
   `lean_doc_search` read the rest of that extraction without re-parsing the
   source. The id derives from the fingerprint, so an unchanged file keeps its
   handle and an edited one can never be served a stale extraction.
+
+  The file edits (`plugins/kitty-doc/src/tools/fs.rs`, review in
+  `docs/file-tools-review.md`) hold a per-file lock from read to write
+  (`file_lock.rs`), since the engine runs a message's calls at once and
+  same-file edits used to undo each other. They write back in the file's own
+  encoding (UTF-16, a BOM, Windows-1252) and line ending, and return the
+  changed lines with their new numbers. `lean_file_replace_str` needs
+  `old_str` to match one place unless `replace_all`, and a miss names where
+  the text is with other spacing. A missing file's error lists similar names
+  (`envelope::similar_names_hint`). A write or append that the provider's
+  output limit cuts off is kept up to its last whole line when it creates a
+  file or appends, and the model is told to continue with an append;
+  anything else cut off is explained, not run (engine `agent/cut_off.rs`).
 - **`kitty-web`** — same registration pattern. `lean_web_scrape` (which also
   **downloads** a URL that returns a document — pdf, docx, xlsx, csv, txt, md,
   json, xml, yaml — to the chat's own downloads folder and hands back
-  `cached_path`), and
+  `cached_path`, and with `path` saves the whole page's text, or the
+  document, to that file itself instead of returning it), and
   `lean_web_search` / `lean_web_search_read_chunk`: Brave per query when a
   Brave key is configured (off by default; needs the web server on),
   otherwise **Firecrawl's search** (`firecrawl.rs`) with a relevant

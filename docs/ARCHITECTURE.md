@@ -246,7 +246,8 @@ binaries match their source.
   `KITTY_SCRATCHPAD_ENABLED` is set; the engine's `plan` tool
   (`docs/PLAN_AND_COMPACTION.md`) replaces them. `lean_cache_view`, `_delete`
   and `_clear` are off the list: the engine clears a chat's downloads after
-  24 idle hours.
+  24 idle hours. File edits hold a per-file lock (`kitty-doc/src/file_lock.rs`)
+  and keep the file's encoding; see `docs/file-tools-review.md`.
 - **`kitty-web`**: `lean_web_search`, `lean_web_search_read_chunk`,
   `lean_web_scrape`, `lean_web_find_document`. Firecrawl's search with
   Wikipedia by default (key-free, or with the user's Firecrawl key); Brave
@@ -254,7 +255,8 @@ binaries match their source.
   resort (`firecrawl.rs`, `wikipedia.rs`, `relevance.rs`). The scraper reads a JavaScript page's embedded data
   (`embedded.rs`), falls back to its AMP/WordPress/feed version or the Wayback
   Machine (`alternates.rs`), and lists the document files a page links or
-  hides (`discover.rs`).
+  hides (`discover.rs`). Given `path`, `lean_web_scrape` saves the page or
+  document to that file itself (`scrape::web_scrape_to_file`).
 - **`kitty-wasm`**: 3 tools running Python or any WASI module in a wasmtime
   sandbox.
 

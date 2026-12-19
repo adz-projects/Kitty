@@ -74,6 +74,10 @@ bug. 6 were FILE_READ_ERROR, and 24 were identical re-reads within a chat.
 
 ## Recommendations, in order
 
+**Status (2026-12-19):** 1, 2, 3 and 6–10 are built. 4 (save a reply) and 5
+(show a write in progress) are not. For 2, the setup output limit was not
+added; the size guidance and the cut-off handling cover it.
+
 1. **Lock a file for the length of an edit** (accuracy; small). Add a
    process-wide per-path lock in kitty-doc around every read-modify-write:
    `write`, `append`, both replaces, and the Word/Excel writers. Same-file
