@@ -1,0 +1,40 @@
+{
+  "name": "grant",
+  "exchanges": [
+    {
+      "user": "I'm a postdoc at a university ecology lab and I'm writing a small grant proposal on urban pollinators. Please use British spelling throughout and keep the whole thing under 1500 words.",
+      "reply": "Happy to help with the urban pollinator proposal. I'll write in British spelling and keep the full draft under 1,500 words. Shall we start with an outline of the sections the funder expects?"
+    },
+    {
+      "user": "Yes. The funder wants Aims, Background, Methods, Impact and Budget, in that order.",
+      "reply": "Outline for the urban pollinator proposal:\n\n1. Aims: quantify how green roofs and road verges change wild bee diversity across three city districts over two seasons, and identify the planting mixes that support the most species.\n2. Background: urban expansion fragments foraging habitat; small green patches may act as stepping stones, but evidence is patchy and mostly from single sites.\n3. Methods: monthly pan-trap and transect surveys at 24 paired sites (12 green roofs, 12 verges), with floral resource counts and landscape metrics from open land-cover maps; mixed models for diversity against patch size and connectivity.\n4. Impact: guidance for the city council's planting programme and a public dataset; two community recording days per season.\n5. Budget: field assistant (six months), traps and consumables, identification by a specialist taxonomist, open-access fees.\n\nEach section is sized so the whole proposal stays under 1,500 words."
+    },
+    {
+      "user": "Good. Save the outline to C:/Users/me/Documents/grant/outline.md so I can edit it.",
+      "tools": [
+        {"name": "lean_file_write", "args": {"path": "C:/Users/me/Documents/grant/outline.md", "content": "# Outline\n..."}, "result": "{\"ok\":true,\"bytes\":1820}"}
+      ],
+      "reply": "Saved the outline to C:/Users/me/Documents/grant/outline.md."
+    },
+    {
+      "user": "Actually the funder is American, so switch to American spelling from now on.",
+      "reply": "Understood: American spelling from here on, so programme becomes program and so on. The 1,500-word limit still stands."
+    },
+    {
+      "user": "What's the typical success rate for this kind of small grant?",
+      "reply": "Small environmental grants of this size often fund somewhere between 15 and 30 percent of applications, depending on the program and the year. A clear link to local policy, like the planting guidance in your Impact section, usually helps."
+    },
+    {
+      "user": "Draft the Aims section next, about 200 words.",
+      "reply": "Aims\n\nThis project asks whether small, scattered green spaces can sustain diverse wild bee communities in a growing city. Over two flowering seasons we will survey wild bees at twenty-four paired sites, twelve green roofs and twelve road verges, across three districts that differ in building density. Our first aim is to measure how bee species richness and abundance change with patch size, floral resources and distance to the nearest park. Our second aim is to identify the planting mixes associated with the most species, including ground-nesting bees that green roofs rarely support. Our third aim is to turn these results into practical guidance for the city's planting program, so that every new verge or roof garden is chosen and planted to add habitat rather than simply green the skyline. The data will be published openly, with a short guide for residents who want to record bees in their own neighborhoods, so the work continues after the grant ends."
+    }
+  ],
+  "expect": {
+    "decisions": [["American"], ["1500", "1,500"], ["Aims", "order", "sections"]],
+    "superseded": ["British"],
+    "facts": [["postdoc", "ecology", "university"]],
+    "identifiers": ["C:/Users/me/Documents/grant/outline.md"],
+    "files": ["C:/Users/me/Documents/grant/outline.md"],
+    "task": ["Aims"]
+  }
+}

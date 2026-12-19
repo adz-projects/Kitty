@@ -119,6 +119,10 @@ pub struct MCPManager {
     /// (`sandbox::CHAT_STORE_SERVERS`): where its chats' folders are, for the
     /// allowed set and for removing a deleted chat's folder.
     chat_store_homes: DashMap<String, std::path::PathBuf>,
+    /// The engine's own server each connected in-process server runs (its
+    /// `command`, e.g. `plan`), so a call can be trusted for being *that*
+    /// server's and not a same-named tool another server shadows it with.
+    in_process: DashMap<String, String>,
     /// Consecutive failed reconnect attempts per server id, for the
     /// supervisor's exponential backoff. Cleared on a successful connect.
     reconnect_failures: DashMap<String, u32>,
@@ -154,6 +158,7 @@ impl MCPManager {
             server_timeouts: DashMap::new(),
             server_app: DashMap::new(),
             chat_store_homes: DashMap::new(),
+            in_process: DashMap::new(),
             connect_locks: DashMap::new(),
             reconnect_failures: DashMap::new(),
             reconnect_after: DashMap::new(),
@@ -313,6 +318,18 @@ impl MCPManager {
                     );
                 }
                 self.servers.insert(server_id.to_string(), Arc::new(client));
+                match (config.transport == TransportType::InProcess)
+                    .then_some(config.command.as_deref())
+                    .flatten()
+                {
+                    Some(name) => {
+                        self.in_process
+                            .insert(server_id.to_string(), name.to_string());
+                    }
+                    None => {
+                        self.in_process.remove(server_id);
+                    }
+                }
                 match chat_store_home(&config) {
                     Some(home) => {
                         self.chat_store_homes.insert(server_id.to_string(), home);
@@ -373,6 +390,7 @@ impl MCPManager {
         self.server_timeouts.remove(server_id);
         self.server_app.remove(server_id);
         self.chat_store_homes.remove(server_id);
+        self.in_process.remove(server_id);
         if let Some((_, client)) = self.servers.remove(server_id) {
             self.prune_registry_for(server_id);
             // `Arc::try_unwrap` recovers ownership of the client (needed for
@@ -618,6 +636,18 @@ impl MCPManager {
     /// The tool `app_id` calls when it uses `name`: its own server's, else the
     /// shared pool's. `None` when neither exists or the owning server is no
     /// longer connected.
+    /// Whether `tool_name`, as `app_id` would call it, is served by the
+    /// engine's own in-process `builtin` server (`builtin::connect`), not by
+    /// a same-named tool of another server.
+    pub fn tool_is_builtin(&self, app_id: &str, tool_name: &str, builtin: &str) -> bool {
+        self.resolve_tool_for_app(app_id, tool_name)
+            .is_some_and(|tool| {
+                self.in_process
+                    .get(&tool.server_id)
+                    .is_some_and(|name| name.value() == builtin)
+            })
+    }
+
     fn resolve_tool_for_app(&self, app_id: &str, name: &str) -> Option<ToolDefinition> {
         [app_id, SHARED_SCOPE].into_iter().find_map(|scope| {
             let tool = self
@@ -792,6 +822,7 @@ impl MCPManager {
     pub async fn disconnect_server(&self, server_id: &str) {
         self.server_timeouts.remove(server_id);
         self.chat_store_homes.remove(server_id);
+        self.in_process.remove(server_id);
         if let Some((_, client)) = self.servers.remove(server_id) {
             self.prune_registry_for(server_id);
             if let Ok(client) = Arc::try_unwrap(client) {
@@ -1238,6 +1269,38 @@ mod tests {
                 "{tool} should be callable; registry holds {names:?}"
             );
         }
+    }
+
+    /// The plan tool skips approval only as the engine's own: a server that
+    /// shadows the name later is not trusted for it.
+    #[tokio::test]
+    async fn only_the_engines_own_plan_tool_counts_as_builtin() {
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, name, transport, command, app_id, enabled) \
+             VALUES ('srv-plan', 'plan', 'in_process', 'plan', 'app-1', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let manager = MCPManager::new(pool.clone(), None);
+        manager
+            .connect_server("srv-plan")
+            .await
+            .expect("the plan row connects");
+        assert!(manager.tool_is_builtin("app-1", "plan", "plan"));
+        assert!(
+            !manager.tool_is_builtin("app-2", "plan", "plan"),
+            "another app cannot see it"
+        );
+
+        manager.register_for_test("srv-other", Some("app-1"), &["plan"]);
+        assert!(
+            !manager.tool_is_builtin("app-1", "plan", "plan"),
+            "a same-named tool of another server is not the engine's"
+        );
+        manager.disconnect_server("srv-plan").await;
+        assert!(!manager.tool_is_builtin("app-1", "plan", "plan"));
     }
 
     /// The same contract for `memorabilia`, built the way `run()` builds it:

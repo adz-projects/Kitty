@@ -136,6 +136,31 @@ impl SummarizerChain {
         }
     }
 
+    /// The local model alone: `None` when there is none or it failed. For
+    /// work that must not be billed to a provider when the local model is
+    /// busy or missing (a note written after every turn,
+    /// `exchange_notes::write_pending`).
+    pub async fn local_only(&self, messages: &[Value], schema: &Value) -> Option<Value> {
+        self.try_local(messages, schema).await
+    }
+
+    /// `provider_id` alone, after the local model has already been tried
+    /// (`exchange_notes::ensure_notes`); refused when the fallback is off.
+    pub async fn provider_only(
+        &self,
+        provider_id: &str,
+        model: Option<String>,
+        messages: Vec<Value>,
+        schema: &Value,
+        preemptible: bool,
+    ) -> Result<Value, String> {
+        if self.cfg.fallback == "off" {
+            return Err("the provider fallback is disabled".into());
+        }
+        self.via_router_opts(provider_id, model, messages, schema, preemptible)
+            .await
+    }
+
     /// Ask `provider_id` (optionally with a specific `model`) to answer in
     /// JSON, and pull the object out of whatever text comes back.
     ///

@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod models;
 pub mod network;
 pub mod overnight;
+pub mod plan;
 pub mod plugins;
 pub mod private_fs;
 pub mod provider;

@@ -2612,6 +2612,18 @@ impl AgentLoop {
         let memory_cfg = self.memory_cfg.clone();
         let decider = self.decider.clone();
         let handle = tokio::spawn(async move {
+            // Notes on the newest exchanges first, with the local model,
+            // while the user reads the reply: compaction then mostly merges
+            // notes that exist (`exchange_notes`). Not for a forced pass,
+            // which must free the window as fast as it can.
+            if !force {
+                let n =
+                    crate::agent::exchange_notes::write_pending(&pool, &session_id, &summarizer)
+                        .await;
+                if n > 0 {
+                    tracing::debug!("compaction: wrote {n} exchange note(s) for {session_id}");
+                }
+            }
             let outcome = run_compaction(
                 &pool,
                 &session_id,
@@ -3300,6 +3312,12 @@ impl AgentLoop {
         // here: repeating a tool across separate turns is ordinary use.
         let mut repeat_tool: Option<String> = None;
         let mut repeat_runs: u32 = 0;
+        // The chat's task plan (`crate::plan`), when one is open, and when to
+        // remind the model of its current step: on the turn's first tool
+        // result and after several calls without progress, never on every
+        // result.
+        let mut task_plan = crate::plan::begin_turn(pool, session_id).await;
+        let mut plan_drift = crate::plan::Drift::new(task_plan.is_some());
         // Wrap-up valve state, alongside the other survives-iterations values
         // below. `wrapup_issued` is a belt against re-injecting on a later
         // iteration; the unconditional `break` in the completion block is the
@@ -3749,9 +3767,15 @@ impl AgentLoop {
                         .saturating_sub(schema_tokens);
 
                     if tokens::count_messages_tokens(&messages) > budget {
-                        if let Some(shrunk) =
-                            crate::agent::compaction::shrink_live_turn(&messages, budget, token_cfg)
-                        {
+                        if let Some(shrunk) = crate::agent::compaction::shrink_live_turn(
+                            &messages,
+                            budget,
+                            token_cfg,
+                            task_plan
+                                .as_ref()
+                                .and_then(crate::plan::Plan::position)
+                                .as_deref(),
+                        ) {
                             let before = tokens::count_messages_tokens(&messages);
                             let after = tokens::count_messages_tokens(&shrunk);
                             tracing::info!(
@@ -4684,11 +4708,32 @@ impl AgentLoop {
                         .map(|t| repeat_tool_nudge(t, repeat_runs))
                 })
                 .flatten();
+            // The plan's reminder, on the same last result. Reloaded after a
+            // step that called the plan tool, which is what changes it.
+            let plan_called = real_calls.iter().any(|tc| {
+                tc.function.get("name").and_then(|v| v.as_str()) == Some(crate::plan::PLAN_TOOL)
+            });
+            if plan_called {
+                task_plan = crate::plan::load(pool, session_id)
+                    .await
+                    .filter(crate::plan::Plan::is_open);
+            }
+            let plan_note = match &task_plan {
+                Some(p) if plan_drift.after_step(real_calls.len() as u32, plan_called) => {
+                    p.footer()
+                }
+                _ => None,
+            };
             let last = turn_tool_calls.len().saturating_sub(1);
             for (idx, (tc, result)) in turn_tool_calls.iter().zip(tool_results).enumerate() {
-                let content = match (&nudge, idx == last) {
-                    (Some(note), true) => format!("{result}{note}"),
-                    _ => result,
+                let content = if idx == last {
+                    format!(
+                        "{result}{}{}",
+                        nudge.as_deref().unwrap_or(""),
+                        plan_note.as_deref().unwrap_or("")
+                    )
+                } else {
+                    result
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -6166,7 +6211,21 @@ impl AgentLoop {
         // The pool handle is cloned out under a brief lock (clone, not await),
         // the query runs lock-free, then the decision is applied under a
         // short-lived lock.
-        let mut decision = {
+        // The plan tool writes nothing but this session's own plan: there is
+        // nothing for a person to approve. Only the engine's own: a server
+        // that shadows the name with a tool of its own is asked about as usual.
+        let own_plan_tool = crate::plan::PLAN_TOOLS.contains(&tool_name.as_str())
+            && self
+                .mcp
+                .tool_is_builtin(&caller_app, &tool_name, crate::plan::PLAN_TOOL);
+        let mut decision = if own_plan_tool {
+            crate::hitl::manager::HITLDecision {
+                action: "proceed".to_string(),
+                reason: None,
+                pending_action_id: None,
+                from_default_policy: false,
+            }
+        } else {
             let rules = {
                 let hitl = self.hitl.lock().await;
                 hitl.pool().clone()
@@ -6473,7 +6532,8 @@ Revise what you                          proposed accordingly and call {tool_nam
             || crate::specialists::server::SESSION_SCOPED_TOOLS.contains(&tool_name.as_str())
             || crate::tidy::server::TIDY_TOOLS.contains(&tool_name.as_str())
             || crate::schedule_draft::SCHEDULE_TOOLS.contains(&tool_name.as_str())
-            || crate::ssh_draft::SSH_TOOLS.contains(&tool_name.as_str());
+            || crate::ssh_draft::SSH_TOOLS.contains(&tool_name.as_str())
+            || own_plan_tool;
         let tool_args = if needs_session {
             let mut args = tool_args.clone();
             if let Some(obj) = args.as_object_mut() {

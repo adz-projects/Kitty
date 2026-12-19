@@ -5,6 +5,7 @@ use serde_json::Map;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::agent::exchange_notes;
 use crate::agent::summarizer_chain::SummarizerChain;
 use crate::agent::tokens::{count_message_tokens, count_messages_tokens, count_text_tokens};
 use crate::config::{MemoryConfig, SummarizerConfig, TokenManagementConfig};
@@ -24,51 +25,6 @@ const LIST_SLOT_PATHS: &[&str] = &[
 /// draft's 10-item budget for decisions, applied deterministically (never by
 /// asking the summarizer to hold back).
 const DECISION_RATIONALE_CAP: usize = 10;
-
-/// The slot schema. Its limits are in the grammar, not only in prose: a local
-/// model decoding under it (llguidance) cannot exceed them, so a pass cannot
-/// run into the output cap copying a whole draft (LFM3 did, before). For a
-/// provider the schema is shown in the prompt, where the limits read as
-/// instructions. They sit well above what a good pass writes: per pass, not
-/// for the whole memory (`consolidate_slot_if_needed` caps that).
-static MEMORY_SLOTS_SCHEMA: once_cell::sync::Lazy<Value> = once_cell::sync::Lazy::new(|| {
-    let list = |max_items: u64, max_len: u64| {
-        json!({"type": "array", "maxItems": max_items, "items": {"type": "string", "maxLength": max_len}})
-    };
-    json!({
-        "type": "object",
-        "properties": {
-            "active_artifacts": {
-                "type": "object",
-                "maxProperties": 3,
-                "additionalProperties": {"type": "string", "maxLength": 1500},
-                "description": "Named deliverables (drafts, rubrics, specs) as short verbatim excerpts, at most about 250 words each, never a whole document. Key = short name. At most 3."
-            },
-            "decision_rationale": {
-                "type": "array",
-                "maxItems": 10,
-                "items": {"type": "string", "maxLength": 300},
-                "description": "Distinct decisions with their why, not already covered by existing memory. At most 10."
-            },
-            "exact_identifiers": {
-                "type": "object",
-                "properties": {
-                    "files_and_paths": list(12, 200),
-                    "symbols_and_types": list(12, 120)
-                }
-            },
-            "user_facts_and_entities": {
-                "type": "object",
-                "properties": {
-                    "personal_details": list(12, 200),
-                    "named_entities": list(12, 120)
-                }
-            },
-            "current_task_state": {"type": "string", "maxLength": 600}
-        },
-        "required": ["active_artifacts", "decision_rationale", "exact_identifiers", "user_facts_and_entities", "current_task_state"]
-    })
-});
 
 /// Read a (possibly dotted) path out of a slot `Value`, returning `None` for
 /// a missing or malformed segment rather than panicking on a non-object hop.
@@ -311,11 +267,10 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         }
     }
 
-    let mut list_block = |label: &str, items: &[String]| {
+    let list_block = |label: &str, items: &[String]| {
         if items.is_empty() {
             return Vec::new();
         }
-        has_content = true;
         let mut out = vec![format!("## {label}")];
         for it in items {
             out.push(format!("- {it}"));
@@ -326,6 +281,10 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
     lines.extend(list_block(
         "Decision Rationale",
         &path_strings(&slots, "decision_rationale"),
+    ));
+    lines.extend(list_block(
+        "Decisions",
+        &exchange_notes::render_ledger(&slots, "decision"),
     ));
 
     let ident = vec![
@@ -349,6 +308,11 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         }
     }
 
+    lines.extend(list_block(
+        "Files Written",
+        &exchange_notes::render_files(&slots),
+    ));
+
     let facts = vec![
         (
             "personal",
@@ -370,6 +334,15 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         }
     }
 
+    lines.extend(list_block(
+        "About the User",
+        &exchange_notes::render_ledger(&slots, "fact"),
+    ));
+    lines.extend(list_block(
+        "How This Chat Got Here",
+        &exchange_notes::render_timeline(&slots),
+    ));
+
     if let Some(state) = path_value(&slots, "current_task_state").and_then(|v| v.as_str()) {
         if !state.trim().is_empty() {
             has_content = true;
@@ -377,7 +350,7 @@ pub fn render_memory_block(slots: Option<&Value>) -> Option<String> {
         }
     }
 
-    if !has_content {
+    if !has_content && lines.len() <= 1 {
         return None;
     }
 
@@ -452,7 +425,7 @@ const SCRATCHPAD_OPENINGS: &[&str] = &[
     "ok, so",
 ];
 
-fn ground_norm(s: &str) -> String {
+pub(crate) fn ground_norm(s: &str) -> String {
     s.replace('\\', "/")
         .to_lowercase()
         .split_whitespace()
@@ -460,105 +433,11 @@ fn ground_norm(s: &str) -> String {
         .join(" ")
 }
 
-fn is_scratchpad(value: &str) -> bool {
+pub(crate) fn is_scratchpad(value: &str) -> bool {
     let v = value.trim_start().to_lowercase();
     SCRATCHPAD_OPENINGS.iter().any(|p| v.starts_with(p))
         || v.contains("matching the schema")
         || v.contains("we need to produce")
-}
-
-/// Whether an identifier is in the source: verbatim (case, slashes and
-/// spacing aside), or by its last path segment when the model shortened a
-/// path.
-fn identifier_in(item: &str, source: &str) -> bool {
-    let n = ground_norm(item);
-    let n = n.trim_end_matches(['.', ',', ';', ':']);
-    if n.is_empty() || source.contains(n) {
-        return true;
-    }
-    let tail = n.rsplit('/').next().unwrap_or(n);
-    if tail.chars().count() > 3 && source.contains(tail) {
-        return true;
-    }
-    // Reworded around its distinctive parts ("arXiv 2102.09692v1" for an
-    // `arxiv.org/abs/2102.09692v1` link): kept when every distinctive token
-    // (a number, a dotted or underscored name, six characters or more)
-    // occurs in the source.
-    let distinctive: Vec<&str> = n
-        .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == ')')
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|t| {
-            t.chars().count() >= 6
-                && t.chars().any(|c| c.is_ascii_digit() || matches!(c, '.' | '_' | '/' | '-'))
-        })
-        .collect();
-    !distinctive.is_empty() && distinctive.iter().all(|t| source.contains(t))
-}
-
-/// Whether an artifact's text came from the source. Short values pass; a
-/// longer one needs a quarter of its four-word runs to occur there, which a
-/// trimmed excerpt of a real deliverable clears and an invented or
-/// paraphrased one does not.
-fn artifact_in(value: &str, source: &str) -> bool {
-    let words: Vec<&str> = value.split_whitespace().collect();
-    if words.len() < 8 {
-        return true;
-    }
-    let runs: Vec<String> = words.windows(4).map(|w| ground_norm(&w.join(" "))).collect();
-    let found = runs.iter().filter(|r| source.contains(r.as_str())).count();
-    found * 4 >= runs.len()
-}
-
-/// Keep only what the summarizer's source supports, before it is merged
-/// into memory. `source` is what the summarizer was shown: the existing
-/// memory and the new chunk.
-///
-/// - an exact identifier (file, path, symbol) must occur in the source:
-///   one that does not was invented;
-/// - an artifact must be text from the source, not a paraphrase or a
-///   made-up deliverable;
-/// - any value that opens like a scratchpad ("We need to…", "Let's…") is
-///   reasoning that leaked into the JSON, and is dropped.
-///
-/// Facts, entities and decisions are summaries by design and are only
-/// checked for leaked reasoning. Applied to every summarizer, local or
-/// provider.
-pub fn ground_slots(new: &Value, source: &str) -> Value {
-    let mut out = normalize_slots(new);
-    let source = ground_norm(source);
-    let mut dropped = 0usize;
-    for path in LIST_SLOT_PATHS {
-        let is_identifier = path.starts_with("exact_identifiers.");
-        if let Some(Value::Array(items)) = path_mut(&mut out, path) {
-            let before = items.len();
-            items.retain(|v| match v.as_str() {
-                Some(s) => !is_scratchpad(s) && (!is_identifier || identifier_in(s, &source)),
-                None => false,
-            });
-            dropped += before - items.len();
-        }
-    }
-    if let Some(art) = out
-        .get_mut("active_artifacts")
-        .and_then(|v| v.as_object_mut())
-    {
-        let before = art.len();
-        art.retain(|_, v| {
-            v.as_str()
-                .is_some_and(|s| !is_scratchpad(s) && artifact_in(s, &source))
-        });
-        dropped += before - art.len();
-    }
-    if let Some(state) = out.get("current_task_state").and_then(|v| v.as_str()) {
-        if is_scratchpad(state) {
-            out["current_task_state"] = json!("");
-            dropped += 1;
-        }
-    }
-    if dropped > 0 {
-        tracing::debug!(dropped, "compaction: dropped slot items the chunk does not support");
-    }
-    out
 }
 
 /// Bounded, deterministic shrink. `decision_rationale` is hard-capped at 10;
@@ -1081,10 +960,15 @@ const LIVE_SHRINK_PROTECTED_TAIL_GROUPS: usize = 2;
 /// groups whole, leaving a note in their place. `role:"system"` messages, the
 /// first group (the anchored user message), and the last
 /// `LIVE_SHRINK_PROTECTED_TAIL_GROUPS` groups are never touched.
+///
+/// `note`, when given, is added to the elision notice: where the model is in
+/// its plan (`crate::plan::Plan::position`), which is what it most needs once
+/// the steps that showed it are gone.
 pub fn shrink_live_turn(
     messages: &[Value],
     budget_tokens: i32,
     cfg: &TokenManagementConfig,
+    note: Option<&str>,
 ) -> Option<Vec<Value>> {
     if budget_tokens <= 0 || count_messages_tokens(messages) <= budget_tokens {
         return None;
@@ -1160,8 +1044,9 @@ pub fn shrink_live_turn(
                 "role": "system",
                 "content": format!(
                     "[{} earlier steps of this turn were elided to stay within the \
-                     context window. Re-run a tool if you need its output again.]",
-                    dropped.len()
+                     context window. Re-run a tool if you need its output again.{}]",
+                    dropped.len(),
+                    note.map(|n| format!(" {n}")).unwrap_or_default()
                 )
             });
             out[dropped[0]] = notice;
@@ -1270,29 +1155,6 @@ impl CompactionSkip {
         }
     }
 }
-
-/// Guidance for the summarizer model. The actual schema (`MEMORY_SLOTS_SCHEMA`)
-/// constrains the output shape; this prose steers *content* (only new items,
-/// no restatement) and describes what each field is for.
-const SUMMARIZER_INSTRUCTIONS: &str =
-    "You are compacting the history of a conversation between a user and an AI \
-     assistant (research, writing, planning or code). You are given EXISTING \
-     PROJECT MEMORY (already known) and a NEW CHUNK of the conversation. \
-     Extract ONLY items from the new chunk that existing memory does not \
-     already cover: do not repeat existing items or restate the history. \
-     active_artifacts holds up to 3 named deliverables as short verbatim \
-     excerpts (at most about 250 words each), never a whole document; \
-     decision_rationale holds distinct decisions with their why (at most 10, \
-     only new ones); exact_identifiers holds exact file names, paths, URLs and \
-     symbols exactly as written; user_facts_and_entities holds facts about the \
-     user and the named people, works and organizations involved. Set \
-     current_task_state to the immediate focus or next step as of the end of \
-     the new chunk. Write only the JSON values, with no notes to yourself, and \
-     respond with JSON matching the given schema only.";
-
-/// Added to the instructions when the decision model marked key exchanges.
-const KEY_INSTRUCTION: &str = "Lines marked [KEY] carry decisions, requirements, results or \
-     facts the user stated: make sure their substance is kept in memory.";
 
 /// A message's mark from the decision model (`judge_exchanges`), carried on
 /// the message itself until the summarizer prompt is built.
@@ -1486,63 +1348,35 @@ fn render_blocks_as_text(blocks: &[Value]) -> String {
     out
 }
 
-/// Build the prompt for the summarizer to extract memory from a chunk.
-pub fn build_summarizer_prompt(existing_slots: Option<&Value>, chunk: &[Value]) -> Vec<Value> {
-    let existing_block = existing_slots
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "(none yet)".to_string());
-
-    let mut chunk_lines = Vec::new();
-    let mut any_key = false;
-    for msg in chunk {
-        let mark = msg.get(MARK_KEY).and_then(|v| v.as_str());
-        if mark == Some(MARK_DROP) {
-            continue;
+/// Stored rows as the message values compaction works on: rowid, role, text
+/// content (image blocks collapsed to a placeholder), tool calls and the
+/// tool call a result answers.
+pub fn rows_to_values(rows: &[crate::storage::messages::MessageRow]) -> Vec<Value> {
+    let mut values: Vec<Value> = Vec::new();
+    for row in rows {
+        let mut msg = serde_json::Map::new();
+        msg.insert("rowid".to_string(), json!(row.rowid));
+        msg.insert("role".to_string(), json!(row.role));
+        if let Some(ref c) = row.content {
+            // `blocks` rows (image attachments) store base64 payloads —
+            // collapse them to a placeholder or the summarizer prompt
+            // inherits megabytes of base64 (billed at 256 tokens/image).
+            msg.insert(
+                "content".to_string(),
+                json!(stored_content_as_text(c, row.content_format.as_deref())),
+            );
         }
-        let role = msg
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        // Blocks content (image attachments) collapses to a placeholder —
-        // never inline base64 payloads into the summarizer prompt.
-        let content_str = msg
-            .get("content")
-            .map(render_content_as_text)
-            .unwrap_or_default();
-
-        let content_with_tools = if let Some(tc) = msg.get("tool_calls") {
-            format!("{content_str} [tool_calls: {}]", tc)
-        } else {
-            content_str
-        };
-
-        if mark == Some(MARK_KEY_EXCHANGE) {
-            any_key = true;
-            chunk_lines.push(format!("[KEY] {role}: {content_with_tools}"));
-        } else {
-            chunk_lines.push(format!("{role}: {content_with_tools}"));
+        if let Some(ref tc) = row.tool_calls {
+            if let Ok(parsed) = serde_json::from_str(tc) {
+                msg.insert("tool_calls".to_string(), parsed);
+            }
         }
+        if let Some(ref tcid) = row.tool_call_id {
+            msg.insert("tool_call_id".to_string(), json!(tcid));
+        }
+        values.push(Value::Object(msg));
     }
-
-    let instructions = if any_key {
-        format!("{SUMMARIZER_INSTRUCTIONS} {KEY_INSTRUCTION}")
-    } else {
-        SUMMARIZER_INSTRUCTIONS.to_string()
-    };
-    vec![
-        json!({
-            "role": "system",
-            "content": instructions
-        }),
-        json!({
-            "role": "user",
-            "content": format!(
-                "EXISTING PROJECT MEMORY:\n{}\n\nNEW CHUNK:\n{}",
-                existing_block,
-                chunk_lines.join("\n")
-            )
-        }),
-    ]
+    values
 }
 
 /// Full compaction pass for one session. Wraps the actual work
@@ -1693,32 +1527,7 @@ async fn run_compaction_inner(
         return Err(CompactionSkip::NothingToFold);
     }
 
-    // Convert to Value format
-    let mut values: Vec<Value> = Vec::new();
-    for row in &rows {
-        let mut msg = serde_json::Map::new();
-        msg.insert("rowid".to_string(), json!(row.rowid));
-        msg.insert("role".to_string(), json!(row.role));
-        if let Some(ref c) = row.content {
-            // `blocks` rows (image attachments) store base64 payloads —
-            // collapse them to a placeholder or the summarizer prompt
-            // inherits megabytes of base64 (billed at 256 tokens/image).
-            msg.insert(
-                "content".to_string(),
-                json!(stored_content_as_text(c, row.content_format.as_deref())),
-            );
-        }
-        if let Some(ref tc) = row.tool_calls {
-            if let Ok(parsed) = serde_json::from_str(tc) {
-                msg.insert("tool_calls".to_string(), parsed);
-            }
-        }
-        if let Some(ref tcid) = row.tool_call_id {
-            msg.insert("tool_call_id".to_string(), json!(tcid));
-        }
-        values.push(Value::Object(msg));
-    }
-
+    let values = rows_to_values(&rows);
     // Remove system messages
     let values: Vec<Value> = values
         .into_iter()
@@ -1838,26 +1647,19 @@ async fn run_compaction_inner(
         }
     }
 
-    // How much conversation one summarizer request may carry.
+    // How much conversation one notes request may carry.
     //
-    // Nothing used to bound this. The fold chunk grew until the *remaining*
-    // history was under low-water, then went out in a single request together
-    // with the whole existing memory-slot JSON — and on every platform but
-    // Windows that request goes to the session's own chat model
-    // (`SummarizerChain::via_router`). So the prompt sent to relieve a full
-    // context window was routinely larger than the window itself: it 400'd, the
-    // error was logged and swallowed, and the user was told to send their
-    // message again, forever.
-    //
-    // The budget is the window less the instructions, the existing slots, the
-    // reply and a margin. Anything that does not fit is folded by a later pass
-    // below rather than dropped.
+    // A provider writes the notes several exchanges at a time
+    // (`exchange_notes::batch_prompt`); the local model writes them one
+    // exchange at a time, so its requests are small whatever the chunk. The
+    // budget is the window less the instructions, the schema, the reply and
+    // a margin. Anything that does not fit is folded by a later pass below
+    // rather than dropped.
     let fold_budget = {
-        let overhead =
-            count_messages_tokens(&build_summarizer_prompt(existing_slots.as_ref(), &[]));
+        let overhead = count_messages_tokens(&exchange_notes::batch_prompt(&[]))
+            + count_text_tokens(&exchange_notes::batch_schema(1).to_string()) * 2;
         // With a local summarizer (Windows), chunks are sized to its own
-        // window, which is usually smaller than the chat model's: sized to
-        // the chat model's, a chunk never fit and the local leg was skipped.
+        // window, which is usually smaller than the chat model's.
         let window = summarizer
             .local_window()
             .map_or(context_length, |w| w.min(context_length));
@@ -1866,48 +1668,42 @@ async fn run_compaction_inner(
             .saturating_sub(SUMMARIZER_REPLY_RESERVE)
             .saturating_sub(SUMMARIZER_PROMPT_MARGIN);
         // A window too small to hold even the overhead still gets a usable
-        // floor: a chunk this size may overflow, but refusing to compact at all
-        // guarantees the session stays broken, and one exchange is folded per
-        // pass regardless (see the `is_empty` guard in the chunk loop).
+        // floor: one exchange is folded per pass regardless (see the
+        // `is_empty` guard in the chunk loop).
         budget.max(1024) as i64
     };
-
-    // Split the fold region into window-sized chunks, oldest first, stopping
-    // once enough has been folded to bring the rest under low-water.
-    let mut chunks: Vec<Vec<Value>> = Vec::new();
-    let mut current: Vec<Value> = Vec::new();
+    // Split the fold region into window-sized chunks of whole exchanges,
+    // oldest first, stopping once enough has been folded to bring the rest
+    // under low-water. Each exchange carries whether the decision model
+    // called it filler.
+    let mut chunks: Vec<Vec<(Vec<Value>, bool)>> = Vec::new();
+    let mut current: Vec<(Vec<Value>, bool)> = Vec::new();
     let mut current_tokens: i64 = 0;
     let mut remaining_tokens = foldable_tokens;
-
-    // Exchanges are moved into chunks, not copied again.
     for (i, exchange) in candidate_exchanges.into_iter().enumerate() {
         let exchange_tokens: i64 = exchange
             .iter()
             .map(|v| token_of(v.get("rowid").and_then(|r| r.as_i64()).unwrap_or(0)))
             .sum();
-        // A dropped exchange rides along so the watermark passes it, but adds
-        // nothing to the prompt, so it costs the chunk nothing.
+        // A dropped exchange rides along so the watermark passes it, but
+        // gets no note, so it costs the chunk nothing.
         if dropped[i] {
-            current.extend(exchange);
+            current.push((exchange, true));
             remaining_tokens -= exchange_tokens;
             if remaining_tokens <= low_water as i64 {
                 break;
             }
             continue;
         }
-
-        // Start a new chunk when this exchange would overflow the current one.
-        // Never on an empty chunk: a single exchange larger than the whole
-        // budget still has to go somewhere, and one oversized request that may
-        // fail beats an infinite loop that certainly does nothing.
+        // Never a new chunk on an empty one: a single exchange larger than
+        // the whole budget still has to go somewhere.
         if !current.is_empty() && current_tokens + exchange_tokens > fold_budget {
             chunks.push(std::mem::take(&mut current));
             current_tokens = 0;
         }
-        current.extend(exchange);
+        current.push((exchange, false));
         current_tokens += exchange_tokens;
         remaining_tokens -= exchange_tokens;
-
         if remaining_tokens <= low_water as i64 {
             break;
         }
@@ -1922,73 +1718,67 @@ async fn run_compaction_inner(
     // successful pass, so whatever is left is folded by the next compaction
     // rather than lost.
     chunks.truncate(MAX_FOLD_PASSES);
-
-    // Each successful chunk is committed at once: an aborted pass keeps what
-    // it already paid for, and the next pass starts after it instead of
-    // summarizing the same chunks again.
+    // Each chunk is committed at once: an aborted pass keeps what it already
+    // paid for, and the next pass starts after it.
     let mut merged = existing_slots.clone().unwrap_or_else(|| json!({}));
     let mut watermark = compacted_through;
     // The owning app's choice of summarizer, read once per compaction.
     let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
+    let user_rowids = exchange_notes::turn_numbers(pool, session_id).await;
+    let plan = crate::plan::load(pool, session_id).await;
     let mut folded_rows = 0usize;
     let mut tokens_folded: i64 = 0;
     let mut last_error: Option<String> = None;
-
     for chunk in &chunks {
-        // A chunk of nothing but dropped filler has nothing to summarize; it
-        // is folded past without a summarizer call.
-        let all_dropped = chunk
-            .iter()
-            .all(|m| m.get(MARK_KEY).and_then(|v| v.as_str()) == Some(MARK_DROP));
-        if !all_dropped {
-            let masked = apply_tool_mask(chunk, reserve_floor, token_cfg);
-            let prompt = build_summarizer_prompt(Some(&merged), &masked);
-            // What the reply is checked against (`ground_slots`): the
-            // existing memory and the chunk, as the summarizer saw them.
-            let source = prompt
-                .get(1)
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string();
-            match summarizer
-                // A forced pass (the chat overflowed) never yields its slot:
-                // it is what lets the chat's next message fit.
-                .structured_chat_summarize(
-                    &choice,
-                    provider_id,
-                    provider_model.clone(),
-                    prompt,
-                    &MEMORY_SLOTS_SCHEMA,
-                    !force,
-                )
-                .await
-            {
-                Ok(new_slots) => {
-                    let new_slots = ground_slots(&new_slots, &source);
-                    merged = consolidate_slot_if_needed(
-                        merge_memory_slots(Some(&merged), &new_slots),
-                        summarizer_cfg.max_slot_items,
-                        memory_cfg.artifacts_max_tokens,
-                    );
-                }
-                Err(e) => {
-                    // Never fail the turn or corrupt state on a bad summarizer
-                    // pass. Earlier chunks are already committed: partial
-                    // progress is what lets a session that only just
-                    // overflowed recover on the next turn instead of getting
-                    // stuck at exactly the same point every time.
-                    tracing::warn!(
-                        "compaction: summarizer call failed for session {session_id}: {e}"
-                    );
-                    last_error = Some(e.to_string());
-                    break;
-                }
+        let exchanges: Vec<&[Value]> = chunk.iter().map(|(e, _)| e.as_slice()).collect();
+        let skip: Vec<bool> = chunk.iter().map(|(_, d)| *d).collect();
+        // Never fails for a model's sake: a note no model wrote is built by
+        // code. It stops only when a call yielded to a chat, and a forced
+        // pass (the chat overflowed) never yields.
+        let notes = match exchange_notes::ensure_notes(
+            pool,
+            session_id,
+            summarizer,
+            &choice,
+            provider_id,
+            provider_model.clone(),
+            &exchanges,
+            &skip,
+            !force,
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!("compaction: notes for session {session_id} yielded: {e}");
+                last_error = Some(e);
+                break;
             }
-        }
+        };
+        let folded: Vec<exchange_notes::Folded<'_>> = exchanges
+            .iter()
+            .zip(notes)
+            .filter_map(|(rows, note)| {
+                let first = rows.first()?.get("rowid")?.as_i64()?;
+                Some(exchange_notes::Folded {
+                    turn: exchange_notes::turn_of(&user_rowids, first),
+                    note: note?,
+                    rows,
+                })
+            })
+            .collect();
+        merged = normalize_slots(&merged);
+        merged = exchange_notes::fold(merged, &folded);
+        exchange_notes::set_task_state(&mut merged, plan.as_ref(), folded.last());
+        merged = consolidate_slot_if_needed(
+            merged,
+            summarizer_cfg.max_slot_items,
+            memory_cfg.artifacts_max_tokens,
+        );
 
         let Some(new_watermark) = chunk
             .last()
+            .and_then(|(e, _)| e.last())
             .and_then(|v| v.get("rowid").and_then(|r| r.as_i64()))
         else {
             continue;
@@ -2021,11 +1811,13 @@ async fn run_compaction_inner(
             }
         }
         watermark = new_watermark;
-        folded_rows += chunk.len();
-        tokens_folded += chunk
-            .iter()
-            .map(|v| token_of(v.get("rowid").and_then(|r| r.as_i64()).unwrap_or(0)))
-            .sum::<i64>();
+        for (rows, _) in chunk {
+            folded_rows += rows.len();
+            tokens_folded += rows
+                .iter()
+                .map(|v| token_of(v.get("rowid").and_then(|r| r.as_i64()).unwrap_or(0)))
+                .sum::<i64>();
+        }
     }
 
     if folded_rows == 0 {
@@ -2063,20 +1855,9 @@ mod tests {
         let mut unrated = ex("hm", "yes");
         assert!(!mark_exchange(&mut unrated, None, 0.65, 0.15));
 
-        let chunk: Vec<Value> = [filler, unsure, key, unrated].concat();
-        let prompt = build_summarizer_prompt(None, &chunk);
-        let body = prompt[1]["content"].as_str().unwrap();
-        assert!(!body.contains("thanks!"));
-        assert!(body.contains("user: ok"));
-        assert!(body.contains("[KEY] user: Use Postgres 16"));
-        assert!(prompt[0]["content"].as_str().unwrap().contains("[KEY]"));
-    }
-
-    #[test]
-    fn an_unjudged_prompt_is_unchanged() {
-        let chunk = ex("hello", "hi");
-        let prompt = build_summarizer_prompt(None, &chunk);
-        assert_eq!(prompt[0]["content"], SUMMARIZER_INSTRUCTIONS);
+        assert_eq!(key[0][MARK_KEY], MARK_KEY_EXCHANGE);
+        assert_eq!(filler[0][MARK_KEY], MARK_DROP);
+        assert!(unsure[0].get(MARK_KEY).is_none());
     }
 
     #[test]
@@ -2427,49 +2208,6 @@ mod tests {
     }
 
     #[test]
-    fn grounding_drops_invented_identifiers_and_leaked_reasoning() {
-        let source = "NEW CHUNK:\nuser: write it to C:\\Users\\me\\Downloads\\ai_bibliography_1890-1929.md \
-                      and see https://sf-encyclopedia.com/entry/robots\nassistant: Stage 1 of the \
-                      bibliography covers 1890 to 1910 with eight entries for the 1890s and seven for the 1900s.";
-        let new = json!({
-            "active_artifacts": {
-                "stage 1": "Stage 1 of the bibliography covers 1890 to 1910 with eight entries for the 1890s",
-                "invented": "A completely different deliverable that nobody in this conversation ever wrote down anywhere",
-                "leak": "Let's parse the chunk and produce JSON matching the schema."
-            },
-            "decision_rationale": ["Start at 1890 because the user asked", "We need to produce JSON now"],
-            "exact_identifiers": {
-                "files_and_paths": [
-                    "c:/users/me/downloads/ai_bibliography_1890-1929.md",
-                    "ai_bibliography_1890-1929.md",
-                    "https://sf-encyclopedia.com/entry/robots",
-                    "D:/made/up/notes.md"
-                ],
-                "symbols_and_types": []
-            },
-            "user_facts_and_entities": {"personal_details": [], "named_entities": ["Gustave Le Rouge"]},
-            "current_task_state": "Let me think about the next decade."
-        });
-        let g = ground_slots(&new, source);
-        let art = g["active_artifacts"].as_object().unwrap();
-        assert!(art.contains_key("stage 1"), "{g}");
-        assert!(!art.contains_key("invented") && !art.contains_key("leak"), "{g}");
-        assert_eq!(g["decision_rationale"], json!(["Start at 1890 because the user asked"]));
-        let paths = path_strings(&g, "exact_identifiers.files_and_paths");
-        assert_eq!(paths.len(), 3, "{paths:?}");
-        assert!(!paths.iter().any(|p| p.contains("made/up")));
-        // Entities are summaries: kept unchecked.
-        assert_eq!(g["user_facts_and_entities"]["named_entities"], json!(["Gustave Le Rouge"]));
-        assert_eq!(g["current_task_state"], "");
-
-        // A reworded identifier is kept by its distinctive parts.
-        let src = ground_norm("see https://arxiv.org/abs/2102.09692v1 for the method");
-        assert!(identifier_in("arXiv 2102.09692v1", &src));
-        assert!(!identifier_in("arXiv 2999.00001v1", &src));
-        assert!(!identifier_in("a paper about forcing functions", &src));
-    }
-
-    #[test]
     fn test_consolidate_slot_if_needed() {
         let mut slots = serde_json::Map::new();
         slots.insert(
@@ -2660,7 +2398,7 @@ mod tests {
         let before = count_messages_tokens(&messages);
         let budget = before / 4;
 
-        let shrunk = shrink_live_turn(&messages, budget, &cfg).expect("must shrink");
+        let shrunk = shrink_live_turn(&messages, budget, &cfg, None).expect("must shrink");
         let after = count_messages_tokens(&shrunk);
         assert!(after < before, "expected a reduction, {before} -> {after}");
         assert!(
@@ -2689,7 +2427,7 @@ mod tests {
         }
         for divisor in [2, 4, 8, 20] {
             let budget = count_messages_tokens(&messages) / divisor;
-            let Some(shrunk) = shrink_live_turn(&messages, budget, &cfg) else {
+            let Some(shrunk) = shrink_live_turn(&messages, budget, &cfg, None) else {
                 continue;
             };
             let issued: HashSet<String> = shrunk
@@ -2709,6 +2447,28 @@ mod tests {
         }
     }
 
+    /// When steps are dropped, the notice says where the model is in its
+    /// plan: the steps that showed it are the ones that went.
+    #[test]
+    fn the_elision_notice_names_the_plan_step() {
+        let cfg = TokenManagementConfig::default();
+        let mut messages = vec![json!({"role": "user", "content": "start"})];
+        for i in 0..8 {
+            messages.push(json!({"role": "assistant", "content": "w ".repeat(3000),
+                "tool_calls": [{"id": format!("call{i}"), "type": "function"}]}));
+            messages
+                .push(json!({"role": "tool", "content": "ok", "tool_call_id": format!("call{i}")}));
+        }
+        let budget = count_messages_tokens(&messages) / 4;
+        let note = "You are on step 4 of 7 of your plan: Draft the summary.";
+        let shrunk = shrink_live_turn(&messages, budget, &cfg, Some(note)).expect("must shrink");
+        let notice = shrunk
+            .iter()
+            .find_map(|m| m["content"].as_str().filter(|c| c.contains("were elided")))
+            .expect("a notice");
+        assert!(notice.ends_with(&format!(" {note}]")), "{notice}");
+    }
+
     /// A turn that already fits must be left exactly alone — the shrink is a
     /// last resort, not a routine pass, and `None` is what tells the caller
     /// nothing happened.
@@ -2719,9 +2479,9 @@ mod tests {
             json!({"role": "user", "content": "hello"}),
             json!({"role": "assistant", "content": "hi"}),
         ];
-        assert!(shrink_live_turn(&messages, 100_000, &cfg).is_none());
+        assert!(shrink_live_turn(&messages, 100_000, &cfg, None).is_none());
         // Nothing eligible (too few groups) is also `None`, not a panic.
-        assert!(shrink_live_turn(&messages, 1, &cfg).is_none());
+        assert!(shrink_live_turn(&messages, 1, &cfg, None).is_none());
     }
 
     #[test]
@@ -2789,17 +2549,15 @@ mod tests {
     /// Non-text blocks must collapse to a `[N image(s) attached]`
     /// placeholder in both the array and stored-string forms.
     #[test]
-    fn test_build_summarizer_prompt_collapses_image_blocks() {
+    fn the_notes_prompt_collapses_image_blocks() {
         let base64_payload = "QUJD".repeat(1000);
-        let chunk = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe this"},
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{base64_payload}")}},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-            ]
-        })];
-        let prompt = build_summarizer_prompt(None, &chunk);
+        let content = json!([
+            {"type": "text", "text": "describe this"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{base64_payload}")}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]);
+        let rows = vec![json!({"role": "user", "content": render_content_as_text(&content)})];
+        let prompt = exchange_notes::note_prompt(&rows);
         let text = prompt[1]["content"].as_str().unwrap();
         assert!(text.contains("describe this"));
         assert!(text.contains("[2 image(s) attached]"));

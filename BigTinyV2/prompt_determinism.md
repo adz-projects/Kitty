@@ -67,7 +67,10 @@ change to the prompt has to respect.
 ## What still breaks it (known)
 
 - **Compaction** rewrites the memory block and moves the live tail's start —
-  unavoidable, and the reason compaction counts as a cold moment.
+  unavoidable, and the reason compaction counts as a cold moment. Its notes
+  are written outside the prompt (`agent/exchange_notes.rs`), and the task
+  plan's reminder is a footer stored on a tool result (`plan/`), so neither
+  changes a byte already sent.
 - **Masking** of old tool results is keyed to a reserve floor that moves as
   the tail grows, so older messages are occasionally re-masked.
 - **Wrap-up** sends the last call with no tools, and the **step nudge**

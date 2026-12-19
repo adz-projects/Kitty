@@ -86,6 +86,16 @@ pauses, whatever stored rules, allow patterns, the app's automatic approval or
 a delegate's `tool_allow` say, and waits up to 24 hours instead of the usual
 hour. A delegate cannot answer one: it refuses as for any approval.
 
+**Task plans.** An app that registers the in-process `plan` server
+(`transport: "in_process"`, command `plan`) gives its chats the `plan` tool:
+`{action: "set"|"done"|"revise"|"drop", steps?, step?}`. It never pauses for
+approval. The plan is stored in the session's `task_plan` metadata key, and
+the engine adds `[Plan i/n: step]` to a tool result at a turn's first tool
+step and after 4 calls without progress. Compaction stores one note per
+exchange (`exchange_notes`) and adds *Decisions*, *Files Written*, *About
+the User* and *How This Chat Got Here* to the memory block
+(`docs/PLAN_AND_COMPACTION.md` in Kitty).
+
 **Reasoning effort.** A session's `thinking_effort` metadata key (a string,
 set through `PATCH /api/chat/{id}/config`) is translated per provider dialect
 on every turn. `""` or absent: no effort sent, the model's own default.

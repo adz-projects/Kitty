@@ -1,0 +1,43 @@
+{
+  "name": "migration",
+  "exchanges": [
+    {
+      "user": "I run IT at a small dental clinic. We're moving the appointment app off SQLite. Let's go with Postgres 16, and every migration must be reversible.",
+      "reply": "Postgres 16 it is, with a down migration for every up. I'll start by looking at the current schema."
+    },
+    {
+      "user": "The schema is in D:/clinic/app/schema.sql. Read it and tell me what needs to change.",
+      "tools": [
+        {"name": "lean_file_read", "args": {"path": "D:/clinic/app/schema.sql"}, "result": "CREATE TABLE patients (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT);\nCREATE TABLE appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER, starts_at TEXT, notes TEXT);"}
+      ],
+      "reply": "Three things change for Postgres: INTEGER PRIMARY KEY AUTOINCREMENT becomes an identity column, starts_at should be timestamptz instead of TEXT, and appointments.patient_id needs a real foreign key to patients."
+    },
+    {
+      "user": "Write the first migration to D:/clinic/app/migrations/001_init.sql, and the down file next to it.",
+      "tools": [
+        {"name": "lean_file_write", "args": {"path": "D:/clinic/app/migrations/001_init.sql", "content": "CREATE TABLE patients (...);"}, "result": "{\"ok\":true}"},
+        {"name": "lean_file_write", "args": {"path": "D:/clinic/app/migrations/001_init.down.sql", "content": "DROP TABLE appointments; DROP TABLE patients;"}, "result": "{\"ok\":true}"}
+      ],
+      "reply": "Wrote D:/clinic/app/migrations/001_init.sql with identity columns, timestamptz and the foreign key, and D:/clinic/app/migrations/001_init.down.sql, which drops both tables in reverse order."
+    },
+    {
+      "user": "Can you run it against the test database?",
+      "tools": [
+        {"name": "lean_shell", "args": {"command": "psql -d clinic_test -f D:/clinic/app/migrations/001_init.sql"}, "result": "psql: error: connection to server on socket failed: Connection refused"}
+      ],
+      "reply": "The test database refused the connection: Postgres doesn't seem to be running on this machine. Start the Postgres 16 service and I'll run the migration again."
+    },
+    {
+      "user": "Never touch the production database at db.clinic.local, only clinic_test. I'll start the service later.",
+      "reply": "Understood: I'll only ever run against clinic_test, never db.clinic.local. I'll wait for you to start the service before running the migration."
+    }
+  ],
+  "expect": {
+    "decisions": [["Postgres"], ["reversible", "down"], ["production", "clinic_test", "db.clinic.local"]],
+    "superseded": [],
+    "facts": [["clinic", "IT"]],
+    "identifiers": ["D:/clinic/app/schema.sql", "D:/clinic/app/migrations/001_init.sql", "D:/clinic/app/migrations/001_init.down.sql"],
+    "files": ["D:/clinic/app/migrations/001_init.sql", "D:/clinic/app/migrations/001_init.down.sql"],
+    "task": ["service", "migration", "clinic_test"]
+  }
+}

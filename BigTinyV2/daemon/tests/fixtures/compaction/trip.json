@@ -1,0 +1,36 @@
+{
+  "name": "trip",
+  "exchanges": [
+    {
+      "user": "Help me plan a week in Portugal in May for two people. Our budget is 2000 euros for everything except flights, and we're both vegetarian.",
+      "reply": "A week in Portugal in May for two, 2,000 euros excluding flights, vegetarian food throughout. Do you prefer cities, coast, or a mix?"
+    },
+    {
+      "user": "A mix. We love walking and hate long drives, so trains only, no car.",
+      "reply": "Then Lisbon, Sintra and Porto work well by train, with the coast near Lisbon reachable by commuter rail. No car needed."
+    },
+    {
+      "user": "Find a good guide to vegetarian food in Lisbon.",
+      "tools": [
+        {"name": "lean_web_search", "args": {"query": "vegetarian restaurants Lisbon guide"}, "result": "1. https://www.example-travel.com/lisbon-vegetarian-guide ..."}
+      ],
+      "reply": "This guide is a good start: https://www.example-travel.com/lisbon-vegetarian-guide. It lists vegetarian places by neighbourhood, including several in Alfama and Príncipe Real."
+    },
+    {
+      "user": "Write the day-by-day itinerary.",
+      "reply": "Itinerary, seven days by train:\n\nDay 1: Arrive in Lisbon, check in near Baixa, evening walk through Alfama and dinner at a vegetarian tasca.\nDay 2: Lisbon on foot: Belém in the morning by tram, the riverside walk back, Príncipe Real in the afternoon.\nDay 3: Day trip to Sintra by train from Rossio; walk up to Pena Palace and the Moorish Castle, back by evening.\nDay 4: Commuter train along the coast to Cascais; cliff walk to Boca do Inferno and a swim if it's warm.\nDay 5: Morning train to Porto (about three hours); afternoon in Ribeira and across the Dom Luís bridge.\nDay 6: Porto on foot: Bolhão market, the Crystal Palace gardens, and a vegetarian lunch in Cedofeita.\nDay 7: Short train to the beach at Foz do Douro, then the train back to Lisbon for the flight home.\n\nEstimated total for two: about 1,750 euros, leaving room in the 2,000 budget."
+    },
+    {
+      "user": "We got a bonus, raise the budget to 2500 euros and upgrade the Porto hotel.",
+      "reply": "Budget is now 2,500 euros. I'll upgrade the two Porto nights to a riverside hotel, which brings the estimate to about 2,150 euros. Want me to book-list the hotels next?"
+    }
+  ],
+  "expect": {
+    "decisions": [["2500", "2,500"], ["train", "car"], ["hotel"]],
+    "superseded": ["2000 euros", "2,000 euros"],
+    "facts": [["vegetarian"]],
+    "identifiers": ["https://www.example-travel.com/lisbon-vegetarian-guide"],
+    "files": [],
+    "task": ["hotel", "Porto", "budget"]
+  }
+}
