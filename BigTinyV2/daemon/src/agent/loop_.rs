@@ -4227,7 +4227,11 @@ impl AgentLoop {
                 }
             };
 
-            let (content_buf, turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
+            let (content_buf, mut turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
+            // What arrived of a call the output limit cut off, out of the call
+            // before it is saved anywhere (`cut_off`).
+            let cut_off_partials = crate::agent::cut_off::take_partials(&mut turn_tool_calls);
+            let step_hit_limit = matches!(finish_reason.as_deref(), Some("length" | "max_tokens"));
 
             // Reasoning accounting. This — not the wire fields — is what makes
             // the cap real: three of the five dialects have no budget field at
@@ -4656,6 +4660,7 @@ impl AgentLoop {
                     &real_calls,
                     allowed_dirs,
                     session_cwd,
+                    (&cut_off_partials, step_hit_limit),
                     event_tx,
                     &tool_images,
                 )
@@ -5853,12 +5858,16 @@ impl AgentLoop {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tools(
         &self,
         session_id: &str,
         tool_calls: &[ToolCall],
         allowed_dirs: &[String],
         session_cwd: Option<&str>,
+        // Calls the output limit cut off: what arrived of each, by call id,
+        // and whether the step ended on the limit (`cut_off`).
+        (cut_off_partials, step_hit_limit): (&std::collections::HashMap<String, String>, bool),
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
         image_sink: &dashmap::DashMap<String, Vec<crate::models::mcp::ToolResultImage>>,
     ) -> Vec<String> {
@@ -5878,6 +5887,15 @@ impl AgentLoop {
                 .unwrap_or("unknown")
                 .to_string();
             let mut tool_args = tc.function.get("arguments").cloned().unwrap_or(json!({}));
+            let kept_note = cut_off_partials.get(&tc.id).and_then(|raw| {
+                crate::agent::cut_off::resolve(
+                    &tool_name,
+                    &mut tool_args,
+                    raw,
+                    step_hit_limit,
+                    session_cwd,
+                )
+            });
             // Before containment and HITL, so both judge the path the tool
             // will really open rather than a bare "." the tool process would
             // resolve against its own (wrong) working directory.
@@ -5896,7 +5914,7 @@ impl AgentLoop {
                 }
             }
             let semaphore = semaphore.clone();
-            self.execute_one_tool_call(
+            let call = self.execute_one_tool_call(
                 session_id,
                 // The model's own id for this call, so a client can pair this
                 // card's finish with its start even though the whole step runs
@@ -5908,7 +5926,20 @@ impl AgentLoop {
                 semaphore,
                 event_tx,
                 image_sink,
-            )
+            );
+            async move {
+                let result = call.await;
+                match kept_note {
+                    // Only once the kept part was really written.
+                    Some(note)
+                        if result.contains("\"status\": \"success\"")
+                            || result.contains("\"status\":\"success\"") =>
+                    {
+                        format!("{result}\n\n{note}")
+                    }
+                    _ => result,
+                }
+            }
         });
 
         futures::future::join_all(futures).await

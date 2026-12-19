@@ -1046,8 +1046,10 @@ impl AnthropicSSEStream {
                                     "tool call {:?} had unparseable streamed input: {e}",
                                     entry.name
                                 );
+                                // As in `openai_compat`: what arrived goes along.
                                 serde_json::json!({
-                                    "__error": format!("malformed tool input: {e}")
+                                    "__error": format!("malformed tool input: {e}"),
+                                    crate::agent::cut_off::PARTIAL_KEY: entry.input_json.clone(),
                                 })
                             }
                         }

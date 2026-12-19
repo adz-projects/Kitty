@@ -96,6 +96,15 @@ exchange (`exchange_notes`) and adds *Decisions*, *Files Written*, *About
 the User* and *How This Chat Got Here* to the memory block
 (`docs/PLAN_AND_COMPACTION.md` in Kitty).
 
+**Tool calls cut off by the output limit.** When a reply reaches the
+provider's output limit while a tool call's arguments are still arriving, the
+call does not run on the half that arrived. The model is told it hit the
+limit and to send less per call. Kitty's `lean_file_write` to a new file and
+`lean_file_append` are the exception: what arrived, up to its last whole line,
+is written through the usual checks, and the result says where it stops so
+the model continues with an append (`agent/cut_off.rs`). The half-sent text
+is never stored with the call.
+
 **Reasoning effort.** A session's `thinking_effort` metadata key (a string,
 set through `PATCH /api/chat/{id}/config`) is translated per provider dialect
 on every turn. `""` or absent: no effort sent, the model's own default.

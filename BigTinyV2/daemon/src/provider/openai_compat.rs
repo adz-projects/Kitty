@@ -1026,7 +1026,13 @@ impl OpenAISSEStream {
                                 "tool call {:?} had unparseable streamed arguments: {e}",
                                 buf.name
                             );
-                            serde_json::json!({ "__error": format!("malformed tool arguments: {e}") })
+                            // What did arrive goes along, for a call cut off by the
+                            // output limit (`agent::cut_off`); the loop takes it
+                            // out before the call is saved.
+                            serde_json::json!({
+                                "__error": format!("malformed tool arguments: {e}"),
+                                crate::agent::cut_off::PARTIAL_KEY: buf.arguments.clone(),
+                            })
                         }
                     }
                 };
@@ -1665,6 +1671,24 @@ mod sse_tests {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0].function["name"], "read_file");
         assert_eq!(calls[1].function["name"], "write_file");
+    }
+
+    /// A call cut off by the output limit keeps what arrived, for the loop
+    /// to save or explain (`agent::cut_off`).
+    #[tokio::test]
+    async fn a_cut_off_call_carries_what_arrived() {
+        let chunks = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lean_file_write","arguments":"{\"path\":\"a.md\",\"content\":\"one\\ntw"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ];
+        let calls = drain_tool_calls(&chunks).await;
+        let args = &calls[0].function["arguments"];
+        assert!(args["__error"].as_str().unwrap().contains("EOF"), "{args}");
+        assert_eq!(
+            args[crate::agent::cut_off::PARTIAL_KEY],
+            "{\"path\":\"a.md\",\"content\":\"one\\ntw"
+        );
     }
 
     /// A call that never got a name is not dispatchable — sending a tool named
