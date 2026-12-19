@@ -150,6 +150,7 @@ rand = "0.8"
 # definitions of the same event.
 bigtiny2-protocol = { path = "../protocol" }
 kitty-tools = { path = "../../plugins/kitty-tools" }
+shell-policy = { path = "../../plugins/shell-policy" }
 kitty-web = { path = "../../plugins/kitty-web" }
 kitty-wasm = { path = "../../plugins/kitty-wasm" }
 # Behavioral memory engine, linked in-process (see docs/adaptive-pathway-v2.md).

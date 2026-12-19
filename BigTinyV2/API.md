@@ -511,13 +511,30 @@ merely hiding tools.
 ## Automatic approval (2.5.0)
 
 `GET /api/apps/me/approval-policy` → `{policy | null}`. `PUT` `{auto_allow,
-shell_sensitive_pattern?}` (400 on a pattern that does not compile); `DELETE`
+shell_sensitive_pattern?, shell_read_scope?, protected_paths?}` (400 on a
+pattern that does not compile); `DELETE`
 removes it. With `auto_allow`, a tool call that would otherwise pause under the
 default `always_ask` policy (no stored rule, no pattern decided it, not
 escalated by containment) runs without pausing when every path it names is
 inside the session's allowed folders, its shell command does not match
 `shell_sensitive_pattern`, and the app's decision-model shell screen (if on)
 does not flag it. Anything else pauses as before.
+
+`lean_shell` is judged per call (`shell-policy`): a read is one command from
+the system's read list, anything else a write. A write outside the session's
+folders, a read outside them while `shell_read_scope` is `"chat"` (the
+default; `"anywhere"` lets reads look anywhere), and anything reaching a
+protected folder pause with the reason in the pause event's `content`, even
+under an "always allow" rule; none is refused outright. Protected folders are
+the engine's data folder, every chat's tool folders but the session's own,
+`~/.ssh`, `~/.gnupg`, `~/.aws` and the app's `protected_paths`. A missing
+`cwd` is the session's working folder. A run whose `tool_allow` names
+`lean_shell_ro` gets `lean_shell` for reads only: a write is refused, and a
+call by the old name runs as `lean_shell`. A `timeout_secs` argument (at most
+300) sets the call's timeout, plus 10 s.
+
+`GET /api/chat/{id}/allowed_dirs` also returns `chat_stores`: the chat's own
+folders under the app's tool servers, readable without asking.
 
 ## Memory learning model (2.9.0)
 

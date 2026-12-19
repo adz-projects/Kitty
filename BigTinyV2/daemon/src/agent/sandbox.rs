@@ -260,10 +260,8 @@ pub fn extract_candidate_paths(args: &Value) -> Vec<String> {
         "input_path",
         "filename",
         "filepath",
-        // A working directory is a path like any other, and `lean_shell_ro`
-        // requires one precisely so its calls are checkable here — `lean_shell`
-        // takes no directory at all, which is why containment finds nothing to
-        // check on it and falls open.
+        // A working directory is a path like any other. (`lean_shell`'s own
+        // `cwd` is judged by `agent::shell_scope`, which fills it in.)
         "cwd",
         "working_dir",
     ] {
@@ -451,6 +449,13 @@ const PATH_ARG_KEYS: [&str; 2] = ["path", "cwd"];
 /// tool that takes none would fail its schema validation.
 const OPTIONAL_PATH_TOOLS: [&str; 1] = ["lean_analyze_workspace"];
 
+/// Tools whose `cwd` is optional and defaults to the session's working
+/// folder: the shell, which otherwise runs in the tool process's own folder
+/// (Kitty's launch folder), so `dir` listed the wrong place and a relative
+/// write landed outside the chat's folder unseen. With `cwd` filled in, the
+/// shell's judgement (`agent::shell_scope`) has a folder to check too.
+const OPTIONAL_CWD_TOOLS: [&str; 2] = ["lean_shell", "lean_shell_ro"];
+
 /// Rewrite a relative `path` argument to be relative to the *session's*
 /// working directory, returning whether anything changed.
 ///
@@ -528,6 +533,18 @@ pub fn qualify_relative_path_args(tool_name: &str, args: &mut Value, cwd: &str) 
     if OPTIONAL_PATH_TOOLS.contains(&tool_name) && !obj.get("path").is_some_and(|v| v.is_string()) {
         obj.insert(
             "path".to_string(),
+            Value::String(cwd.replace('\\', "/").trim_end_matches('/').to_string()),
+        );
+        changed = true;
+    }
+    if OPTIONAL_CWD_TOOLS.contains(&tool_name)
+        && !obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty())
+    {
+        obj.insert(
+            "cwd".to_string(),
             Value::String(cwd.replace('\\', "/").trim_end_matches('/').to_string()),
         );
         changed = true;
@@ -1187,11 +1204,9 @@ mod tests {
         assert!(!qualify_relative_path_args("lean_file_read", &mut args, ""));
     }
 
-    /// `lean_shell_ro` requires a `cwd` for exactly one reason: so that this
-    /// function sees it. If `cwd` were not a recognised key the call would carry
-    /// no path candidates at all, `check_containment` would fall open, and the
-    /// read-only shell would be running wherever it liked — which is the hole
-    /// `lean_shell` has and this tool exists to avoid.
+    /// A `cwd` argument is a path like any other: without it as a recognised
+    /// key, a tool run in a folder would carry no path candidates at all and
+    /// `check_containment` would fall open.
     #[test]
     fn test_a_cwd_argument_is_containment_checked() {
         let allowed = vec!["/home/user/project".to_string()];

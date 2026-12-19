@@ -13,6 +13,10 @@
 //! - the decision model's shell screen, when the app has it on, does not flag
 //!   the command.
 //!
+//! `lean_shell` is judged by `agent::shell_scope` instead of the path check:
+//! the policy also says where the shell's reads may look
+//! ([`ShellReadScope`]) and names the app's own protected folders.
+//!
 //! Only a call nothing else has decided about (no stored rule, no matching
 //! pattern) is eligible, so a user's "reject" rule or a containment escalation
 //! still stands. Anything not allowed here pauses exactly as before, and the
@@ -26,7 +30,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 /// An app's policy document, as stored and as PUT.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalPolicyConfig {
     /// Approve eligible calls without pausing.
     #[serde(default)]
@@ -35,6 +39,25 @@ pub struct ApprovalPolicyConfig {
     /// means the command needs a person.
     #[serde(default)]
     pub shell_sensitive_pattern: Option<String>,
+    /// Where `lean_shell`'s read commands may look without asking.
+    #[serde(default)]
+    pub shell_read_scope: ShellReadScope,
+    /// Folders the shell always asks about, on top of the engine's own
+    /// (its data folder, other chats' tool folders, `~/.ssh` and the like):
+    /// Kitty sends its settings folder.
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+}
+
+/// Where the shell's read commands may look without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellReadScope {
+    /// The chat's folders, its attached files and its own tool folder.
+    #[default]
+    Chat,
+    /// Anywhere the user can read, except the protected places.
+    Anywhere,
 }
 
 /// A loaded policy.
@@ -64,11 +87,23 @@ impl ApprovalPolicy {
 
     /// Whether the rule allows this call without the decision model's view:
     /// `Some(command)` when a shell command still needs the screen.
-    pub fn allows<'a>(&self, args: &'a Value, allowed_dirs: &[String]) -> Option<Option<&'a str>> {
+    ///
+    /// `shell` is `lean_shell`'s judgement, which replaces the path check for
+    /// it (`agent::shell_scope`): a command it would ask about is not allowed.
+    pub fn allows<'a>(
+        &self,
+        args: &'a Value,
+        allowed_dirs: &[String],
+        shell: Option<&shell_policy::Judgement>,
+    ) -> Option<Option<&'a str>> {
         if !self.config.auto_allow {
             return None;
         }
-        if !crate::agent::sandbox::check_containment(args, allowed_dirs, false) {
+        let inside = match shell {
+            Some(j) => !j.needs_person(),
+            None => crate::agent::sandbox::check_containment(args, allowed_dirs, false),
+        };
+        if !inside {
             return None;
         }
         match Self::command(args) {
@@ -159,6 +194,7 @@ mod tests {
         ApprovalPolicy::new(ApprovalPolicyConfig {
             auto_allow: true,
             shell_sensitive_pattern: Some(r"(?i)\b(ssh|del)\b".into()),
+            ..Default::default()
         })
         .unwrap()
     }
@@ -167,16 +203,22 @@ mod tests {
     fn a_path_inside_the_folders_is_allowed_and_one_outside_is_not() {
         let dirs = vec!["C:/chats/c1".to_string()];
         let p = policy();
-        assert_eq!(p.allows(&json!({"path": "C:/chats/c1/a.md"}), &dirs), Some(None));
-        assert_eq!(p.allows(&json!({"path": "C:/Windows/x"}), &dirs), None);
+        assert_eq!(
+            p.allows(&json!({"path": "C:/chats/c1/a.md"}), &dirs, None),
+            Some(None)
+        );
+        assert_eq!(
+            p.allows(&json!({"path": "C:/Windows/x"}), &dirs, None),
+            None
+        );
     }
 
     #[test]
     fn a_sensitive_command_needs_a_person_and_others_go_to_the_screen() {
         let p = policy();
-        assert_eq!(p.allows(&json!({"command": "ssh box"}), &[]), None);
+        assert_eq!(p.allows(&json!({"command": "ssh box"}), &[], None), None);
         assert_eq!(
-            p.allows(&json!({"command": "git status"}), &[]),
+            p.allows(&json!({"command": "git status"}), &[], None),
             Some(Some("git status"))
         );
     }
@@ -185,10 +227,10 @@ mod tests {
     fn auto_allow_off_allows_nothing() {
         let p = ApprovalPolicy::new(ApprovalPolicyConfig {
             auto_allow: false,
-            shell_sensitive_pattern: None,
+            ..Default::default()
         })
         .unwrap();
-        assert_eq!(p.allows(&json!({"path": "a"}), &[]), None);
+        assert_eq!(p.allows(&json!({"path": "a"}), &[], None), None);
     }
 
     #[tokio::test]
@@ -200,6 +242,7 @@ mod tests {
         let bad = ApprovalPolicyConfig {
             auto_allow: true,
             shell_sensitive_pattern: Some("(".into()),
+            ..Default::default()
         };
         assert!(h.set("kitty", Some(bad)).await.is_err());
         h.set("kitty", Some(policy().config)).await.unwrap();

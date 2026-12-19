@@ -10,13 +10,12 @@
 //! not fail loudly, it just returns a thinner answer.
 //!
 //! That last test is why there is no drafter, editor or file-writer here.
-//! Writing tools are excluded deliberately, not by oversight -- and `lean_shell`
-//! goes with them: `agent::loop_::is_write_tool` classifies it write-capable,
-//! correctly, because nothing can establish that a given shell command is
-//! read-only. A "read-only shell" for the locator would have been denied by
-//! containment on its first call, producing a specialist that looked like it
-//! worked. `no_builtin_can_write` below is what keeps that from being quietly
-//! undone.
+//! Writing tools are excluded deliberately, not by oversight -- and so is the
+//! whole of `lean_shell`. The locator is allowed `lean_shell_ro` instead: the
+//! shell for reads only, which the engine enforces per call by refusing any
+//! command that does not pass as a read (`agent::shell_scope`).
+//! `no_builtin_can_write` below is what keeps a write tool from being quietly
+//! added.
 
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -150,7 +149,10 @@ shape asks for — no preamble, no restating the request, no commentary around i
 /// 2: the researcher can read what `lean_web_scrape` downloads (the PDF,
 ///    Word, Excel and text readers, and the extract-once cache), and is told
 ///    how (API 3).
-pub const BUILTIN_VERSION: i64 = 2;
+/// 3: the locator searches with the shell's read commands as its
+///    description lists them for the OS, not `grep`, `find` and `ls`, which
+///    Windows does not have.
+pub const BUILTIN_VERSION: i64 = 3;
 
 pub fn researcher() -> Specialist {
     builtin(
@@ -270,17 +272,15 @@ pub fn locator() -> Specialist {
          to know which files or sections are relevant before reading anything. Returns paths and \
          anchors only, never file contents — read them yourself once you know where to look.",
         "You find where things are; you do not report what they say. Search with \
-         lean_shell_ro (grep, find, ls) and the workspace analysis tools before \
-         opening anything, and open a file only far \
+         lean_shell, using the read commands its description lists for this system, and the \
+         workspace analysis tools before opening anything, and open a file only far \
          enough to confirm a hit is real. Return locations with a one-line reason \
          each. Never paste file contents into your \
          answer — the caller will read what it needs from the locations you give it, and copying \
          content here defeats the point of asking you.",
-        // `lean_shell_ro` because the prompt above sends the locator to it
-        // first: without it in the list the advertised tool was filtered out
-        // and every call to it refused, so the locator lost its fastest way to
-        // find anything. Read-only by construction, and absent on Android,
-        // where the remaining tools still do the job.
+        // `lean_shell_ro`: `lean_shell` for reads only (`agent::shell_scope`),
+        // because the prompt above sends the locator to it first. Absent on
+        // Android, where the remaining tools still do the job.
         &[
             "lean_shell_ro",
             "lean_analyze_workspace",

@@ -3,6 +3,7 @@ pub mod approval_policy;
 pub mod compaction;
 pub mod context;
 pub mod cut_off;
+pub mod shell_scope;
 pub mod exchange_notes;
 pub mod learning_model;
 pub mod summarizer_model;

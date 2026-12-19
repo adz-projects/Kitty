@@ -1282,6 +1282,13 @@ pub async fn allowed_dirs(
         "cwd": metadata.get("cwd").and_then(|v| v.as_str()),
         "working_dirs": list("working_dirs"),
         "attached_paths": list("attached_paths"),
+        // The chat's own folders under the app's tool servers (downloads,
+        // saved searches): readable without asking, so an app judging a
+        // shell command itself needs them too.
+        "chat_stores": state.mcp.chat_store_dirs(
+            &identity.app_id,
+            &crate::agent::sandbox::tool_scope(&metadata, &id),
+        ),
     }))
     .into_response()
 }

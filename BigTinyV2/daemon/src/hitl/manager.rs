@@ -344,6 +344,18 @@ impl HITLManager {
         )
     }
 
+    /// [`force_approval`](Self::force_approval) with the reason the person is
+    /// shown: what a shell command reaches, in words (`agent::shell_scope`).
+    pub fn force_approval_because(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        args: &Value,
+        reason: &str,
+    ) -> HITLDecision {
+        self.create_pending(session_id, tool_name, args, reason)
+    }
+
     fn create_pending(
         &mut self,
         session_id: &str,

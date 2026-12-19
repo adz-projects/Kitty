@@ -187,10 +187,9 @@ fn sanitize_boolean_subschemas(schema: &mut Value) {
 /// to approval. Read/analysis tools (`lean_file_read`, `lean_excel_*`,
 /// `lean_pdf_*`, `lean_analyze_workspace`, …) deliberately stay out of this —
 /// an out-of-dir *read* is still worth surfacing to the user, not silently
-/// blocked. `lean_shell` is the boundary case: only a command containing an
-/// absolute path outside the allowed set is caught (`extract_shell_paths`'s
-/// regex), so relative/cwd-relative writes pass through as before — a
-/// documented limitation of path extraction, not a hole we can close here.
+/// blocked. `lean_shell` is listed, but not judged here: its paths are found
+/// in command text, so it is judged per call by `agent::shell_scope` and asks
+/// rather than being refused.
 const WRITE_TOOL_NAMES: &[&str] = &[
     "lean_file_write",
     "lean_file_append",
@@ -1772,6 +1771,13 @@ pub struct AgentLoop {
     /// Whether a tool call that would need human approval is refused outright
     /// instead of pausing for one. Set per session; see `run_inner`.
     hitl_auto_reject: bool,
+    /// The run's allow-list names `lean_shell_ro` but not `lean_shell`: the
+    /// shell is offered for reads only (`agent::shell_scope`). Set per turn
+    /// in `run_inner`, like `tool_allow`.
+    shell_reads_only: bool,
+    /// Where this session's shell commands may go without asking
+    /// (`agent::shell_scope::session_scope`). Set per turn in `run_inner`.
+    shell_scope: Option<shell_policy::Scope>,
     /// How this turn's model calls queue for the provider. Interactive by
     /// default; a detached run (job, schedule, specialist) sets `Background` so
     /// a user waiting on a chat message never sits behind a batch.
@@ -1953,6 +1959,8 @@ impl AgentLoop {
             tool_allow: None,
             specialists_off: false,
             hitl_auto_reject: false,
+            shell_reads_only: false,
+            shell_scope: None,
             priority: crate::provider::queue::Priority::Interactive,
             app_events: None,
             hitl_timeout: HITL_APPROVAL_TIMEOUT,
@@ -1979,14 +1987,20 @@ impl AgentLoop {
     /// its paths are inside the session's folders, its command is not one
     /// the app calls sensitive, and the decision model's shell screen (when
     /// the app has it on) does not flag it.
-    async fn auto_approved(&self, caller_app: &str, args: &Value, allowed_dirs: &[String]) -> bool {
+    async fn auto_approved(
+        &self,
+        caller_app: &str,
+        args: &Value,
+        allowed_dirs: &[String],
+        shell: Option<&shell_policy::Judgement>,
+    ) -> bool {
         let Some(policies) = &self.approval_policies else {
             return false;
         };
         let Some(policy) = policies.for_app(caller_app).await else {
             return false;
         };
-        match policy.allows(args, allowed_dirs) {
+        match policy.allows(args, allowed_dirs, shell) {
             None => false,
             Some(None) => true,
             Some(Some(command)) => match &self.decider {
@@ -2090,12 +2104,33 @@ impl AgentLoop {
         // The chat's own folder under Kitty's tool servers, and nothing that
         // other chats share (`sandbox::CHAT_STORE_SERVERS`).
         let chat_scope = crate::agent::sandbox::tool_scope(&metadata, session_id);
-        let chat_stores = match self.app_scope(session_id).await.0 {
-            Some(app_id) => self.mcp.chat_store_dirs(&app_id, &chat_scope),
+        let owner = self.app_scope(session_id).await.0;
+        let chat_stores = match owner.as_deref() {
+            Some(app_id) => self.mcp.chat_store_dirs(app_id, &chat_scope),
             None => Vec::new(),
         };
         self.chat_scopes.insert(session_id.to_string(), chat_scope);
         let allowed_dirs = allowed_dirs_for_session(&metadata, &chat_stores);
+        // The shell's scope: the same folders split by what they allow, the
+        // app's read setting and protected folders, and the engine's own.
+        let (read_anywhere, protected_extra) = match (owner.as_deref(), &self.approval_policies) {
+            (Some(app_id), Some(policies)) => match policies.for_app(app_id).await {
+                Some(p) => (
+                    p.config.shell_read_scope
+                        == crate::agent::approval_policy::ShellReadScope::Anywhere,
+                    p.config.protected_paths.clone(),
+                ),
+                None => (false, Vec::new()),
+            },
+            _ => (false, Vec::new()),
+        };
+        self.shell_scope = Some(crate::agent::shell_scope::session_scope(
+            &metadata,
+            &chat_stores,
+            read_anywhere,
+            &protected_extra,
+            &self.cache_dir,
+        ));
         // Hand the same set to the bundled stdio tool servers.
         //
         // Those enforce a boundary of their own as defense-in-depth, and it is
@@ -2151,6 +2186,11 @@ impl AgentLoop {
         // deliberately: the filter is what makes the restriction cheap (a
         // narrower prompt), the check is what makes it true.
         self.tool_allow = parse_tool_allow(&metadata);
+        // `lean_shell_ro` in the list is the shell for reads only.
+        self.shell_reads_only = self
+            .tool_allow
+            .as_mut()
+            .is_some_and(crate::agent::shell_scope::normalize_allow);
         // A detached run — a specialist, a job, a scheduled turn — has no user
         // attached to answer an approval prompt. The bounded wait below is an
         // hour, which is not a hang but is indistinguishable from one to a
@@ -5978,6 +6018,13 @@ impl AgentLoop {
         // drains them into a synthesized user turn after the fan-out (item 5).
         image_sink: &dashmap::DashMap<String, Vec<crate::models::mcp::ToolResultImage>>,
     ) -> String {
+        // The old read-only shell's name: run as `lean_shell`, for reads only.
+        let reads_only_alias = tool_name == crate::agent::shell_scope::SHELL_READ_GRANT;
+        let tool_name = if reads_only_alias {
+            crate::agent::shell_scope::SHELL_TOOL.to_string()
+        } else {
+            tool_name
+        };
         let _ = event_tx.send(SSEEvent {
             event_type: SSEEventType::ToolStart,
             tool_name: Some(tool_name.clone()),
@@ -6141,6 +6188,33 @@ impl AgentLoop {
             return err;
         }
 
+        // `lean_shell` is judged per call instead of by name (`agent::
+        // shell_scope`): a read or a write, and whether it reaches anywhere a
+        // person must agree to.
+        let shell_judgement = (tool_name == crate::agent::shell_scope::SHELL_TOOL).then(|| {
+            let empty = shell_policy::Scope::default();
+            crate::agent::shell_scope::judge(
+                &tool_args,
+                self.shell_scope.as_ref().unwrap_or(&empty),
+            )
+        });
+        if let Some(j) = &shell_judgement {
+            if (self.shell_reads_only || reads_only_alias) && crate::agent::shell_scope::is_write(j)
+            {
+                let err = crate::agent::shell_scope::reads_only_refusal(j);
+                let _ = event_tx.send(SSEEvent {
+                    event_type: SSEEventType::ToolFinish,
+                    tool_name: Some(tool_name),
+                    tool_result: Some(err.clone()),
+                    tool_call_id: Some(tool_call_id.clone()),
+                    session_id: Some(session_id.to_string()),
+                    is_error: Some(true),
+                    ..Default::default()
+                });
+                return err;
+            }
+        }
+
         // Hard-deny a *write-class* tool that resolves to a path outside the
         // session's allowed directories — checked unconditionally, BEFORE the
         // HITL decision below. It only needs tool_name/args/allowed_dirs,
@@ -6154,7 +6228,10 @@ impl AgentLoop {
         // a pending action, which a post-hoc deny then orphaned in the
         // pending-approvals API for ~1h with no HitlPause ever emitted. This
         // is a policy violation, not an ask-the-human question.
+        // Not `lean_shell`: its paths are guessed from text, so outside the
+        // folders it asks (below) rather than being refused.
         if is_write_tool(&tool_name)
+            && shell_judgement.is_none()
             && !check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
         {
             // Name the directories. The old message said only that the path
@@ -6269,7 +6346,24 @@ impl AgentLoop {
         };
 
         let mut escalated_by_containment = false;
-        if (decision.action == "proceed" || decision.action == "always_allow")
+        if let Some(reason) = shell_judgement.as_ref().and_then(|j| j.reason()) {
+            // Whatever a rule or the default said, short of a rejection: a
+            // person sees why, and nothing approves it on their behalf.
+            if decision.action != "rejected" {
+                escalated_by_containment = true;
+                let mut hitl = self.hitl.lock().await;
+                if let Some(old) = decision.pending_action_id.as_deref() {
+                    hitl.remove_pending(old);
+                }
+                decision = hitl.force_approval_because(
+                    session_id,
+                    &tool_name,
+                    &tool_args,
+                    &format!("needs your say-so: {reason}"),
+                );
+            }
+        } else if shell_judgement.is_none()
+            && (decision.action == "proceed" || decision.action == "always_allow")
             && (!check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
                 || module_outside(&tool_name, &tool_args, allowed_dirs))
         {
@@ -6350,7 +6444,14 @@ impl AgentLoop {
             && decision.from_default_policy
             && !escalated_by_containment
             && !module_outside(&tool_name, &tool_args, allowed_dirs)
-            && self.auto_approved(&caller_app, &tool_args, allowed_dirs).await;
+            && self
+                .auto_approved(
+                    &caller_app,
+                    &tool_args,
+                    allowed_dirs,
+                    shell_judgement.as_ref(),
+                )
+                .await;
         if auto_approved {
             if let Some(action_id) = decision.pending_action_id.as_deref() {
                 let mut hitl = self.hitl.lock().await;
@@ -6377,8 +6478,18 @@ impl AgentLoop {
                     let mut hitl = self.hitl.lock().await;
                     hitl.remove_pending(&action_id);
                 }
+                let why = if escalated_by_containment {
+                    decision
+                        .reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let err = format!(
-                    "Tool {tool_name} requires human approval, which is unavailable in an                      unattended run. It was not executed; report this in your answer."
+                    "Tool {tool_name} requires human approval{why}, which is unavailable in an \
+                     unattended run. It was not executed; report this in your answer."
                 );
                 let _ = event_tx.send(SSEEvent {
                     event_type: SSEEventType::ToolFinish,
@@ -6584,7 +6695,18 @@ Revise what you                          proposed accordingly and call {tool_nam
         // name only another app has resolves to nothing.
         let result = self
             .mcp
-            .execute_tool_for_app(&caller_app, &tool_name, &tool_args, None, Some(&chat_scope))
+            .execute_tool_for_app(
+                &caller_app,
+                &tool_name,
+                &tool_args,
+                // A shell command may ask for longer than the server's limit.
+                if tool_name == crate::agent::shell_scope::SHELL_TOOL {
+                    crate::agent::shell_scope::call_timeout(&tool_args)
+                } else {
+                    None
+                },
+                Some(&chat_scope),
+            )
             .await;
 
         let output = if result.is_error {

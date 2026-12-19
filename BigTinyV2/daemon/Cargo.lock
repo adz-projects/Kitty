@@ -381,6 +381,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "shell-policy",
  "sqlx",
  "tempfile",
  "thiserror 2.0.19",
@@ -2595,6 +2596,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "shell-policy",
  "tokio",
  "zip 8.6.0",
 ]
@@ -4617,6 +4619,10 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
+
+[[package]]
+name = "shell-policy"
+version = "1.0.0"
 
 [[package]]
 name = "shlex"
