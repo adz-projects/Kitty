@@ -16,6 +16,7 @@ pub mod doc_store;
 pub mod docx;
 pub mod envelope;
 pub mod extract;
+pub mod file_lock;
 pub mod markdown;
 pub mod office;
 pub mod paths;

@@ -80,8 +80,16 @@ pub fn error_response(
     let cleared = (code.contains("NOT_FOUND") || code.contains("MISSING"))
         .then(|| detail.and_then(cleared_download_hint))
         .flatten();
+    // A missing file whose folder holds similar names: list them, which
+    // saves the folder listing a model would otherwise make next.
+    let similar = || {
+        (code.contains("NOT_FOUND") && !code.contains("TARGET_NOT_FOUND"))
+            .then(|| detail.and_then(|d| similar_names_hint(std::path::Path::new(d))))
+            .flatten()
+    };
     let resolved_hint: Option<String> = cleared
         .or_else(|| hint.map(|h| h.to_string()))
+        .or_else(similar)
         .or_else(|| auto_hint(code));
     if let Some(h) = resolved_hint {
         if !h.is_empty() {
@@ -134,6 +142,95 @@ fn cleared_download_hint(path: &str) -> Option<String> {
     })
 }
 
+/// Most similar names a missing-file hint lists.
+const SIMILAR_NAMES: usize = 5;
+/// A folder past this many entries is not searched for similar names.
+const SIMILAR_SCAN_CAP: usize = 2000;
+
+/// For a path that does not exist, the names in its folder that look like
+/// what was meant, as a hint: "Similar names there: …". When the folder
+/// itself is missing, the folder above is searched for the missing folder's
+/// name instead. `None` when nothing is close, or the path exists.
+pub fn similar_names_hint(path: &std::path::Path) -> Option<String> {
+    if path.as_os_str().is_empty() || path.exists() {
+        return None;
+    }
+    // The nearest folder that exists, and the name wanted inside it.
+    let mut wanted = path.file_name()?.to_string_lossy().into_owned();
+    let mut dir = path.parent()?;
+    for _ in 0..3 {
+        if dir.is_dir() {
+            break;
+        }
+        wanted = dir.file_name()?.to_string_lossy().into_owned();
+        dir = dir.parent()?;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let want = wanted.to_lowercase();
+    let mut scored: Vec<(f64, String)> = entries
+        .flatten()
+        .take(SIMILAR_SCAN_CAP)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let score = name_similarity(&want, &name.to_lowercase());
+            (score >= 0.5).then(|| (score, e.path().to_string_lossy().into_owned()))
+        })
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let names: Vec<String> = scored
+        .into_iter()
+        .take(SIMILAR_NAMES)
+        .map(|(_, p)| p)
+        .collect();
+    Some(format!(
+        "Nothing has that name. Similar names there: {}.",
+        names.join(", ")
+    ))
+}
+
+/// How alike two lower-cased file names are, 0 to 1: edit distance over the
+/// longer name, raised when one name contains the other (`report.md` for
+/// `final report.md`) or the stems match across extensions.
+fn name_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let stem = |s: &str| {
+        s.rsplit_once('.')
+            .map_or(s.to_string(), |(st, _)| st.to_string())
+    };
+    if !stem(a).is_empty() && stem(a) == stem(b) {
+        return 0.9;
+    }
+    let (ca, cb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let longest = ca.len().max(cb.len()).max(1);
+    let mut row: Vec<usize> = (0..=cb.len()).collect();
+    for (i, x) in ca.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, y) in cb.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = if x == y {
+                prev
+            } else {
+                1 + prev.min(row[j]).min(row[j + 1])
+            };
+            prev = cur;
+        }
+    }
+    let by_edits = 1.0 - row[cb.len()] as f64 / longest as f64;
+    let shorter = ca.len().min(cb.len());
+    let contains = shorter >= 4 && (a.contains(b) || b.contains(a));
+    if contains {
+        by_edits.max(0.7)
+    } else {
+        by_edits
+    }
+}
+
 fn auto_hint(code: &str) -> Option<String> {
     if code.contains("NOT_FOUND") || code.contains("MISSING") {
         Some(
@@ -161,6 +258,43 @@ fn auto_hint(code: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_file_names_similar_files_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("kd-similar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        for f in [
+            "Quarterly Report.md",
+            "quarterly-report.docx",
+            "budget.xlsx",
+        ] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let hint = |p: std::path::PathBuf| {
+            let out = error_response(
+                "FILE_NOT_FOUND",
+                "Path does not exist",
+                Some(&p.to_string_lossy()),
+                None,
+            );
+            serde_json::from_str::<Value>(&out).unwrap()["hint"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let h = hint(dir.join("quartely report.md"));
+        assert!(
+            h.contains("Quarterly Report.md") && !h.contains("budget"),
+            "{h}"
+        );
+        // A missing folder: the folder above is searched for its name.
+        let h = hint(dir.join("note").join("a.txt"));
+        assert!(h.contains("notes"), "{h}");
+        // Nothing alike: the usual hint.
+        assert!(hint(dir.join("zzz.txt")).contains("Verify path spelling"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn a_cleared_download_names_the_url_to_fetch_again() {

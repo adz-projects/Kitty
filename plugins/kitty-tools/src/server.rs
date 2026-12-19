@@ -203,7 +203,8 @@ pub struct AnalyzeWorkspaceRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReadRequest {
-    /// Absolute path of the file to read.
+    /// Path of the file to read. A relative path is taken from the chat's
+    /// folder.
     pub path: String,
     /// First line to return, 1-indexed. Omit to start at the beginning.
     pub start_line: Option<i64>,
@@ -221,52 +222,72 @@ pub struct ReadImageRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileWriteRequest {
-    /// Absolute path to write. Parent directories must already exist; the
-    /// file is created if missing and REPLACED ENTIRELY if it exists.
+    /// Path of the file to write. A relative path is taken from the chat's
+    /// folder, and missing folders are created. The file is created if
+    /// missing and REPLACED ENTIRELY if it exists.
     pub path: String,
-    /// The complete new contents of the file.
+    /// The complete new contents of the file, at most about 20,000
+    /// characters; for a longer file, the first part (then add the rest with
+    /// lean_file_append).
     ///
     /// Write each finished piece of work as you finish it rather than holding
     /// results in your reply and saving everything at the end. Work that only
     /// exists in the conversation is lost if the task is interrupted; work on
     /// disk is not.
     pub content: String,
-    /// Report what would be written without writing it. Defaults to false.
+    /// Kept for callers that send it, not offered: used once in 146 real
+    /// calls, it cost every turn its description.
+    #[serde(default)]
+    #[schemars(skip)]
     pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileAppendRequest {
-    /// Absolute path of an EXISTING file to append to. Appending to a file
-    /// that does not exist is an error — create it with `lean_file_write`
-    /// first, then append to it.
+    /// Path of an EXISTING file to append to (a relative path is taken from
+    /// the chat's folder). Appending to a file that does not exist is an
+    /// error — create it with `lean_file_write` first, then append to it.
     pub path: String,
-    /// Text to add at the end of the file. Include your own leading newline
-    /// if you want the addition to start on a new line.
+    /// Text to add at the end of the file, at most about 20,000 characters
+    /// a call. Include your own leading newline if you want the addition to
+    /// start on a new line.
     ///
     /// This is the tool for a running log: append each step's outcome as you
     /// go, so an interrupted task leaves a record of what was already done.
     pub content: String,
-    /// Report what would be appended without appending it. Defaults to false.
+    /// Kept for callers that send it, not offered: used once in 146 real
+    /// calls, it cost every turn its description.
+    #[serde(default)]
+    #[schemars(skip)]
     pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReplaceStrRequest {
-    /// Absolute path of the file to edit.
+    /// Path of the file to edit. A relative path is taken from the chat's
+    /// folder.
     pub path: String,
-    /// Exact text to find, including whitespace and indentation. Must match
-    /// the file byte for byte.
+    /// Exact text to find, including whitespace and indentation, as
+    /// lean_file_read shows it but without its "N: " line numbers. It must
+    /// match one place in the file: include a line or two around it if the
+    /// text alone appears more than once.
     pub old_str: String,
-    /// Text to put in its place. Every occurrence of `old_str` is replaced.
+    /// Text to put in place of `old_str`, with the same indentation.
     pub new_str: String,
-    /// Report what would change without changing it. Defaults to false.
+    /// Replace every place `old_str` matches, instead of requiring exactly
+    /// one. Defaults to false.
+    pub replace_all: Option<bool>,
+    /// Kept for callers that send it, not offered: used once in 146 real
+    /// calls, it cost every turn its description.
+    #[serde(default)]
+    #[schemars(skip)]
     pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReplaceLinesRequest {
-    /// Absolute path of the file to edit.
+    /// Path of the file to edit. A relative path is taken from the chat's
+    /// folder.
     pub path: String,
     /// First line to replace, 1-indexed and inclusive.
     pub start_line: i64,
@@ -275,7 +296,10 @@ pub struct FileReplaceLinesRequest {
     pub end_line: i64,
     /// Replacement text for that line range.
     pub new_content: String,
-    /// Report what would change without changing it. Defaults to false.
+    /// Kept for callers that send it, not offered: used once in 146 real
+    /// calls, it cost every turn its description.
+    #[serde(default)]
+    #[schemars(skip)]
     pub dry_run: Option<bool>,
 }
 
@@ -1250,7 +1274,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_write",
-        description = "Creates a text file, or replaces one entirely, with the content given. To change part of a file, use lean_file_replace_str or lean_file_replace_lines."
+        description = "Creates a text file, or replaces one entirely, with the content given; missing folders are created. One call holds at most about 20,000 characters: write a longer file in parts, the first with this tool and each next one with lean_file_append. To change part of a file, use lean_file_replace_str or lean_file_replace_lines."
     )]
     pub async fn file_write(&self, Parameters(req): Parameters<FileWriteRequest>) -> String {
         offload(move || {
@@ -1263,7 +1287,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_append",
-        description = "Adds text to the end of an existing text file, such as a running log."
+        description = "Adds text to the end of an existing text file: a running log, or the next part of a long file begun with lean_file_write. Keep one call under about 20,000 characters."
     )]
     pub async fn file_append(&self, Parameters(req): Parameters<FileAppendRequest>) -> String {
         offload(move || {
@@ -1276,7 +1300,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_str",
-        description = "Edits a file by replacing exact text: every occurrence of old_str becomes new_str. The usual way to change part of a file."
+        description = "Edits a file by replacing exact text: old_str must match one place in the file (or pass replace_all to change every match). The usual way to change part of a file; the result shows the edited lines as they now read."
     )]
     pub async fn file_replace_str(
         &self,
@@ -1288,6 +1312,7 @@ impl KittyToolsServer {
                     &req.path,
                     &req.old_str,
                     &req.new_str,
+                    req.replace_all.unwrap_or(false),
                     req.dry_run.unwrap_or(false),
                 )
             })
@@ -1297,7 +1322,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_lines",
-        description = "Edits a file by replacing a range of lines, numbered as lean_file_read shows them, with new text."
+        description = "Edits a file by replacing a range of lines, numbered as lean_file_read shows them, with new text. The result shows the new lines with their new numbers, for the next edit."
     )]
     pub async fn file_replace_lines(
         &self,

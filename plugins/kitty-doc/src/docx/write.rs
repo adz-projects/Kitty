@@ -112,6 +112,8 @@ pub fn write_document_with_options(
     language: &str,
     options: &WriteOptions,
 ) -> Result<WriteResult, DocxError> {
+    // An append reads the document and writes it back: one writer at a time.
+    let _guard = crate::file_lock::lock(path);
     match mode {
         WriteMode::Create => create(path, doc_text, title, language, options),
         WriteMode::Append => append(path, doc_text, title, language, options),
