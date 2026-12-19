@@ -250,6 +250,7 @@ const REGISTERED_BUILTINS: &[&str] = &[
     "tidy",
     "schedule",
     "ssh",
+    "plan",
     "kitty-wasm",
     "kitty-tools",
     "kitty-web",
@@ -546,6 +547,28 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             env: HashMap::new(),
             headers: HashMap::new(),
             timeout_s: Some(60),
+            enabled: true,
+        },
+    )
+    .await;
+
+    // `plan` is the task plan (`BigTinyV2/daemon/src/plan/`): one tool the
+    // model writes its steps with and marks them done, and the engine reminds
+    // it of the current step when it drifts. In-process, always on, and
+    // never asks for approval (it writes only the chat's own plan).
+    upsert_builtin(
+        &client,
+        &mut report,
+        "plan",
+        &McpServerSpec {
+            name: "plan".to_string(),
+            transport: "in_process".to_string(),
+            command: Some("plan".to_string()),
+            args: vec![],
+            url: None,
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            timeout_s: Some(30),
             enabled: true,
         },
     )
@@ -1030,7 +1053,7 @@ mod tests {
     /// the daemon crate on desktop — it talks to it over HTTP. The Android
     /// target does link it, and asserts against the real thing below, so this
     /// mirror cannot rot silently in both places at once.
-    const DAEMON_BUILTIN_SERVERS: [&str; 9] = [
+    const DAEMON_BUILTIN_SERVERS: [&str; 10] = [
         "kitty-tools",
         "kitty-web",
         "kitty-wasm",
@@ -1040,6 +1063,7 @@ mod tests {
         "tidy",
         "schedule",
         "ssh",
+        "plan",
     ];
 
     #[test]

@@ -5643,3 +5643,38 @@ button.link {
   justify-content: flex-end;
   flex-wrap: wrap;
 }
+
+/* The task plan's checklist (`PlanChecklist`), shown only when Settings →
+   General → "Show task plans" is on. */
+.plan-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  margin: 6px 0;
+  font-size: 0.9em;
+}
+.plan-card-title {
+  margin-bottom: 4px;
+}
+.plan-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.plan-step {
+  display: flex;
+  gap: 6px;
+  color: var(--text-muted);
+}
+.plan-step.current {
+  color: var(--text);
+  font-weight: 600;
+}
+.plan-step.done span:last-child {
+  text-decoration: line-through;
+}
+.plan-mark {
+  width: 1em;
+  flex: none;
+  color: var(--accent);
+}

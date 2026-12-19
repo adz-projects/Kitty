@@ -1,4 +1,4 @@
-import { memo, useMemo, type MouseEvent } from 'react';
+import { memo, useContext, useMemo, type MouseEvent } from 'react';
 import {
   isVisualizationToolCall,
   stripInternalMarkers,
@@ -15,6 +15,8 @@ import { MessageAttachmentChips } from './MessageAttachmentChips';
 import { VisualizationCard } from './VisualizationCard';
 import { MarkdownBlocks } from './MarkdownBlocks';
 import { OutputCards } from './OutputCards';
+import { PlanChecklist, PlanContext } from './PlanChecklist';
+import { isPlanToolCall } from '@/lib/plan';
 
 /** Taps on these do their own thing and must not also toggle the message's
     actions: links, buttons (code-block copy, the Thinking toggle, the actions
@@ -29,7 +31,7 @@ export function messageHasThinkingBox(message: Message): boolean {
     message.reasoning ||
     message.draftText ||
     message.memoryRecall ||
-    message.toolCalls.some((c) => !isVisualizationToolCall(c))
+    message.toolCalls.some((c) => !isVisualizationToolCall(c) && !isPlanToolCall(c))
   );
 }
 
@@ -53,6 +55,9 @@ export const MessageItem = memo(function MessageItem({
   progressStage?: ProgressStage | null;
 }) {
   const toggleReveal = useMobileUiStore((s) => s.toggleRevealMessage);
+  // The task plan's calls never render as tool cards: a checklist when the
+  // setting is on, nothing when it is off.
+  const plan = useContext(PlanContext)?.get(message.id);
 
   // Two fresh arrays per render, and this component is the one that genuinely
   // does re-render every animation frame — it is the streaming message. Keyed
@@ -62,7 +67,9 @@ export const MessageItem = memo(function MessageItem({
   const { vizCalls, otherToolCalls } = useMemo(
     () => ({
       vizCalls: message.toolCalls.filter(isVisualizationToolCall),
-      otherToolCalls: message.toolCalls.filter((c) => !isVisualizationToolCall(c)),
+      otherToolCalls: message.toolCalls.filter(
+        (c) => !isVisualizationToolCall(c) && !isPlanToolCall(c)
+      ),
     }),
     [message.toolCalls]
   );
@@ -129,6 +136,7 @@ export const MessageItem = memo(function MessageItem({
           progressStage={progressStage}
         />
       )}
+      {plan && <PlanChecklist plan={plan} />}
       {vizCalls.map((call) => (
         <VisualizationCard key={call.id} call={call} />
       ))}

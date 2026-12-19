@@ -35,6 +35,9 @@ export interface Config {
   /** `imported` or `dismissed` once the V1 data offer has been answered. */
   v1_import_state?: string | null;
   show_artifacts: boolean;
+  /** Show the model's task plan as a checklist in the chat (off: its calls
+      are hidden). */
+  show_task_plans?: boolean;
   /** Whether the in-process behavioral-memory (pathway) engine, linked
       directly into the BigTiny daemon, is active for this install. */
   adaptive_pathway_enabled: boolean;

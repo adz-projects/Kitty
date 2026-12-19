@@ -284,6 +284,19 @@ export function General() {
         </>
       )}
 
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={draft.show_task_plans ?? false}
+          onChange={(e) => update({ show_task_plans: e.target.checked })}
+        />
+        <span>Show task plans in the chat</span>
+      </label>
+      <small className="muted">
+        On a task of several steps the model may write itself a plan and tick the steps off; Kitty
+        keeps it on track either way. On, the plan shows as a checklist under the reply.
+      </small>
+
       <div className="row">
         <button className="primary" onClick={() => void saveAndOfferMove()}>
           Save

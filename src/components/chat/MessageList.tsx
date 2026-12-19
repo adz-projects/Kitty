@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { MessageItem, messageHasThinkingBox } from './MessageItem';
 import { ThinkingIndicator, type ProgressStage } from './ThinkingIndicator';
@@ -6,6 +6,29 @@ import type { Message } from '@/stores/chatStore';
 import { useFindStore } from '@/stores/findStore';
 import { isAndroid } from '@/lib/platform';
 import { KittyIcon } from '@/components/icons/KittyIcon';
+import { ipc, onConfigChanged } from '@/lib/ipc';
+import { planViews } from '@/lib/plan';
+import { PlanContext } from './PlanChecklist';
+
+/** Settings → General → "Show task plans", kept current. */
+function useShowTaskPlans(): boolean {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    let live = true;
+    const load = () =>
+      void ipc
+        .getConfig()
+        .then((c) => live && setShow(Boolean(c.show_task_plans)))
+        .catch(() => {});
+    load();
+    const un = onConfigChanged(load);
+    return () => {
+      live = false;
+      void un.then((f) => f());
+    };
+  }, []);
+  return show;
+}
 
 // Below this many messages we render plainly (the well-tested path); beyond it
 // we virtualize so a 500+ message session scrolls smoothly (Phase 8).
@@ -58,10 +81,17 @@ export function MessageList({
   // While the find bar is open every message is rendered, so every match is
   // in the page to be found and scrolled to (`FindBar`).
   const finding = useFindStore((s) => s.open);
-  if (messages.length > VIRTUALIZE_THRESHOLD && !finding) {
-    return <VirtualList messages={messages} stage={stage} carry={carry} />;
-  }
-  return <PlainList messages={messages} empty={empty} stage={stage} carry={carry} />;
+  const showPlans = useShowTaskPlans();
+  const plans = useMemo(() => (showPlans ? planViews(messages) : null), [showPlans, messages]);
+  return (
+    <PlanContext.Provider value={plans}>
+      {messages.length > VIRTUALIZE_THRESHOLD && !finding ? (
+        <VirtualList messages={messages} stage={stage} carry={carry} />
+      ) : (
+        <PlainList messages={messages} empty={empty} stage={stage} carry={carry} />
+      )}
+    </PlanContext.Provider>
+  );
 }
 
 /** Snapshot current scrollTop before unmount and restore it on mount, so the

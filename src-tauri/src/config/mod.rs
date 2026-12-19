@@ -125,6 +125,10 @@ pub struct Config {
     pub session_folders: HashMap<String, String>,
     /// Whether the main window's artifacts pane is shown (Round-3 item 6).
     pub show_artifacts: bool,
+    /// Whether the model's task plan (the engine's `plan` tool) shows as a
+    /// checklist in the chat. Off by default: its calls are then hidden.
+    #[serde(default)]
+    pub show_task_plans: bool,
     /// Per-session reasoning-effort choice. Maps a session id → the wire value
     /// (`"off"`, `"on"`, or one of its model's levels) last chosen for it.
     /// Persisted so resuming a session keeps its effort; re-checked against
@@ -504,6 +508,7 @@ impl Default for Config {
             folders: Vec::new(),
             session_folders: HashMap::new(),
             show_artifacts: true,
+            show_task_plans: false,
             session_efforts: HashMap::new(),
             model_efforts: HashMap::new(),
             effort_caps: HashMap::new(),
