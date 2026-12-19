@@ -240,7 +240,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
 impl KittyWasmServer {
     #[tool(
         name = "execute_math_python",
-        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The chat's folder is open to the code (at /work, which is also the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Files written to the folder's outputs/ subfolder appear in the chat's outputs. The standard library is available; there is no network. Small data can also go in the code itself or in `variables`."
+        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The chat's folder is open to the code (at /work, which is also the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Only the files the user asked for go in the folder's outputs/ subfolder, which the user sees as deliverables; scripts, notes and test files go in work/. The standard library is available; there is no network. Small data can also go in the code itself or in `variables`."
     )]
     pub async fn execute_math_python(
         &self,

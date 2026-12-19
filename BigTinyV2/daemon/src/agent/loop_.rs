@@ -4754,6 +4754,7 @@ impl AgentLoop {
                     real_notes.push(note);
                 }
             }
+            let step_started = std::time::SystemTime::now();
             let real_results = if real_calls.is_empty() {
                 Vec::new()
             } else {
@@ -4831,11 +4832,32 @@ impl AgentLoop {
                 }
                 _ => None,
             };
+            // A Word or Excel file saved this step that will not open
+            // cleanly or has formulas in error (`office_notes`).
+            let office_note = if real_calls.iter().any(|tc| {
+                tc.function
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(crate::agent::office_notes::may_write)
+            }) && self.mcp.has_tool(
+                &self.app_scope(session_id).await.0.unwrap_or_default(),
+                crate::agent::office_notes::CHECK_TOOL,
+            ) {
+                let mut roots: Vec<std::path::PathBuf> =
+                    allowed_dirs.iter().map(std::path::PathBuf::from).collect();
+                if let Some(cwd) = session_cwd {
+                    roots.insert(0, std::path::PathBuf::from(cwd));
+                }
+                crate::agent::office_notes::after_step(roots, step_started).await
+            } else {
+                None
+            };
             let last = turn_tool_calls.len().saturating_sub(1);
             for (idx, (tc, result)) in turn_tool_calls.iter().zip(tool_results).enumerate() {
                 let content = if idx == last {
                     format!(
-                        "{result}{}{}",
+                        "{result}{}{}{}",
+                        office_note.as_deref().unwrap_or(""),
                         nudge.as_deref().unwrap_or(""),
                         plan_note.as_deref().unwrap_or("")
                     )

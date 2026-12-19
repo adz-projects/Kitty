@@ -155,9 +155,9 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **18 tools on desktop, 17 on
+  `bigtiny::mcp::ensure_builtin_servers`). **19 tools on desktop, 18 on
   Android** (no `lean_shell` there): workspace, 5 file, 3
-  Word, 2 Excel, 2 PDF, image reading, the download list (`lean_cache_list`:
+  Word, 2 Excel, 2 PDF, the office check, image reading, the download list (`lean_cache_list`:
   each download's path and source URL), 2 document-handle, shell — on by
   default, since they are what makes small models usable as agents — plus
   **4** visualization tools (table, SVG diagram, chart, Mermaid) behind their
@@ -187,6 +187,21 @@ binaries still match their source (CI runs it). Full detail in
   specialist allowed `lean_shell_ro` gets the shell's reads only, and a
   call by that old name runs as one. `timeout_secs` is 30 by default, 300
   at most.
+
+  **`lean_office_check(path, cells?)`** runs **`plugins/office-check/`**, a
+  library the engine links too: whether a .docx/.xlsx will open in Word or
+  Excel or need repair (rules taken from what Word and Excel actually
+  refused, one fault at a time; it agreed with them on all 111 benchmark
+  files), formulas Excel cannot parse, the formulas that end in an error
+  after recalculating (IronCalc, fed a sanitized copy because its importer
+  prints to stdout), recalculated values for `cells`, and a page estimate
+  (Word's count within a page for most documents; a PDF's is exact). After
+  a step whose tools could write, the engine checks the Word and Excel
+  files changed during it in the chat's folders and adds a note to the
+  step's last result naming each broken one (`agent/office_notes.rs`; only
+  for an app that has the tool). Scripts and test files belong in `work/`:
+  the write, shell and Python descriptions say so, and a script or probe
+  saved in `outputs/` gets a note saying so.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by

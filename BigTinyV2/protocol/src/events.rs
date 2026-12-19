@@ -208,8 +208,21 @@ impl Default for SSEEvent {
 }
 
 /// Serialize an SSEEvent to SSE wire format: `data: {json}\n\n`.
+///
+/// A `ToolFinish` also carries its `is_error` as `tool_failed`, the name the
+/// evaluation harness has always read (it saw every call as a success, since
+/// no engine sent that key). Additive: `is_error` stays for clients.
 pub fn serialize_sse(event: &SSEEvent) -> String {
-    let payload = serde_json::to_string(event).expect("SSEEvent is always serializable");
+    let payload = match (event.event_type == SSEEventType::ToolFinish, event.is_error) {
+        (true, Some(failed)) => {
+            let mut value = serde_json::to_value(event).expect("SSEEvent is always serializable");
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("tool_failed".into(), serde_json::Value::Bool(failed));
+            }
+            value.to_string()
+        }
+        _ => serde_json::to_string(event).expect("SSEEvent is always serializable"),
+    };
     format!("data: {payload}\n\n")
 }
 
@@ -222,6 +235,23 @@ mod tests {
         let e = SSEEvent::content("hello");
         assert_eq!(e.event_type, SSEEventType::LlmDelta);
         assert_eq!(e.content, Some("hello".into()));
+    }
+
+    #[test]
+    fn a_tool_finish_carries_its_failure_as_tool_failed_too() {
+        let e = SSEEvent {
+            event_type: SSEEventType::ToolFinish,
+            is_error: Some(true),
+            ..Default::default()
+        };
+        let s = serialize_sse(&e);
+        let v: serde_json::Value =
+            serde_json::from_str(s.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(v["tool_failed"], true);
+        assert_eq!(v["is_error"], true);
+        let back: SSEEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back.is_error, Some(true));
+        assert!(!serialize_sse(&SSEEvent::content("x")).contains("tool_failed"));
     }
 
     #[test]

@@ -107,6 +107,15 @@ pub struct WordWriteDocRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct OfficeCheckRequest {
+    /// Path to the .docx, .xlsx, .xlsm or .pdf file to check.
+    pub path: String,
+    /// Workbooks only: cells or small ranges to report the recalculated
+    /// value of, e.g. ["Summary!B5", "Calc!A1:C4"].
+    pub cells: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExcelInspectRequest {
     /// Path to the .xlsx (or .xls/.ods) spreadsheet file.
     pub path: String,
@@ -636,8 +645,8 @@ pub const SCRATCHPAD_TOOLS: [&str; 4] = [
 ];
 
 impl KittyToolsServer {
-    /// Assembles the router from three pieces: the 17 always-on `lean_*`
-    /// local-machine tools (21 with the scratchpad's 4, which only a
+    /// Assembles the router from three pieces: the 18 always-on `lean_*`
+    /// local-machine tools (22 with the scratchpad's 4, which only a
     /// configuration that asks for them keeps; the 3 retired cache tools are
     /// never offered); `lean_shell`, included on every platform except
     /// Android (see `shell_tool_router`'s doc comment), its description
@@ -1150,6 +1159,19 @@ impl KittyToolsServer {
     }
 
     #[tool(
+        name = "lean_office_check",
+        description = "Checks a Word or Excel file you made the way Word and Excel will meet it: whether it opens or needs repair (and why), every formula that ends in an error after recalculating, formulas Excel cannot parse, and a document's estimated page count (a PDF's exact one). Pass `cells` to read recalculated values. Run it before handing over a .docx or .xlsx."
+    )]
+    pub async fn office_check(&self, Parameters(req): Parameters<OfficeCheckRequest>) -> String {
+        offload(move || {
+            guarded(move || {
+                tools::office::office_check(&req.path, req.cells.as_deref().unwrap_or(&[]))
+            })
+        })
+        .await
+    }
+
+    #[tool(
         name = "lean_excel_inspect",
         description = "Returns a spreadsheet's sheets with their sizes and header rows (.xlsx, .xls, .ods). Call it before lean_excel_read_rows."
     )]
@@ -1289,7 +1311,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_write",
-        description = "Creates a text file, or replaces one entirely, with the content given; missing folders are created. One call holds at most about 20,000 characters: write a longer file in parts, the first with this tool and each next one with lean_file_append. To change part of a file, use lean_file_replace_str or lean_file_replace_lines."
+        description = "Creates a text file, or replaces one entirely, with the content given; missing folders are created. One call holds at most about 20,000 characters: write a longer file in parts, the first with this tool and each next one with lean_file_append. To change part of a file, use lean_file_replace_str or lean_file_replace_lines. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
     )]
     pub async fn file_write(&self, Parameters(req): Parameters<FileWriteRequest>) -> String {
         offload(move || {

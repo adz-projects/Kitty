@@ -239,8 +239,10 @@ they run in-process (`transport: "in_process"`), configured through an explicit
 builds them and the engine, and `--verify-manifest` checks the committed
 binaries match their source.
 
-- **`kitty-tools`**: 18 tools on desktop, 17 on Android (no `lean_shell`)
-  — workspace, files, Word, Excel, PDF, the download list, the shell,
+- **`kitty-tools`**: 19 tools on desktop, 18 on Android (no `lean_shell`)
+  — workspace, files, Word, Excel, PDF, the office check
+  (`plugins/office-check/`, also linked by the engine's
+  `agent/office_notes.rs`), the download list, the shell,
   document handles, image reading — plus 4 visualization tools (table, SVG,
   chart, Mermaid) behind their own toggle. The scratchpad tools are off unless
   `KITTY_SCRATCHPAD_ENABLED` is set; the engine's `plan` tool

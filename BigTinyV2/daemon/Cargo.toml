@@ -151,6 +151,8 @@ rand = "0.8"
 bigtiny2-protocol = { path = "../protocol" }
 kitty-tools = { path = "../../plugins/kitty-tools" }
 shell-policy = { path = "../../plugins/shell-policy" }
+# Checks a Word or Excel file a tool call saved (`agent/office_notes.rs`).
+office-check = { path = "../../plugins/office-check" }
 kitty-web = { path = "../../plugins/kitty-web" }
 kitty-wasm = { path = "../../plugins/kitty-wasm" }
 # Behavioral memory engine, linked in-process (see docs/adaptive-pathway-v2.md).

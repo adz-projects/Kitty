@@ -1,0 +1,24 @@
+[package]
+name = "office-check"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Checks a Word or Excel file the way the user will meet it: whether Excel or Word will refuse or repair it, which formulas evaluate to errors, and roughly how many pages a document runs to. Pure Rust; linked by kitty-tools and kitty-wasm."
+
+# Standalone package, like shell-policy and kitty-doc: not a workspace member.
+
+[lib]
+name = "office_check"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+quick-xml = "0.41"
+# Formula evaluation (MIT/Apache-2.0). Loads an .xlsx and recalculates it, so
+# a formula that only errors once computed is found before the user opens it.
+ironcalc = "0.9.1"
+
+[dev-dependencies]
+tempfile = "3"

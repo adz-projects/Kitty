@@ -175,7 +175,8 @@ fn description_for(os: shell_policy::Os, path: Option<&str>) -> String {
          its output, cut short if long. These commands only read, and need no approval while \
          they stay in the chat's folders: {reads_text}. Use one of them on its own, without \
          {joins}. Anything else counts as a change and asks first when it reaches outside the \
-         chat's folders. To download a URL, use lean_web_scrape with path.{extra}"
+         chat's folders. To download a URL, use lean_web_scrape with path. Save scripts and test \
+         files in work/, not outputs/, which holds only what the user asked for.{extra}"
     )
 }
 

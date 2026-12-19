@@ -30,6 +30,7 @@ What Kitty relies on, added in 2.1.0 unless noted:
 | `GET /api/hitl/rules`, `DELETE /api/hitl/rules/{id}`; `args_pattern` on `/approve` | Scoped "always allow", listed and revocable |
 | session metadata `hitl_timeout_secs` | A scheduled run's approval is denied after 10 minutes, and the run records `denied_by_timeout` |
 | `ToolFinish.is_error`; structured `ModelFailover` | Real tool errors; failover notices |
+| `ToolFinish.tool_failed` (the same value as `is_error`, added by `serialize_sse`) | The evaluation harness's failure flag |
 | `messages.reasoning`, `.provider_id`, `.model` | Reasoning and the answering model survive resume, fork and export |
 | provider `config.supports_tools` | Tool capability per card |
 | schedules v2: `kind` `once`/`interval`/`cron`, `run_at`, `interval_secs`, `first_run_at`, `provider_id`, `model`, `hitl_timeout_secs`, `system_prompt`, `cwd`, `last_*`; async `run`; `GET /{id}/runs`; start-up catch-up | Engine-run scheduled tasks |

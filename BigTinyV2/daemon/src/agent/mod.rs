@@ -11,6 +11,7 @@ pub(crate) mod json_extract;
 pub mod loop_;
 pub mod memorabilia_harvest;
 pub mod memory;
+pub mod office_notes;
 pub mod orchestrator;
 pub mod reasoning_models;
 pub mod sandbox;

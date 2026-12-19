@@ -905,9 +905,41 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
         // all, which left "save as you go" with no reinforcement anywhere the
         // model actually looks. A long revision task that batches its writes
         // to the end loses everything if it is interrupted.
-        Some("File saved. Save each piece of work as you finish it — don't batch writes to the end of a long task."),
+        Some(&match working_file_in_outputs(&resolved) {
+            Some(note) => format!("File saved. {note}"),
+            None => "File saved. Save each piece of work as you finish it — don't batch writes to the end of a long task.".to_string(),
+        }),
         false,
         None,
+    )
+}
+
+/// A note when a working file — a script, a probe or test file — was saved
+/// in an `outputs/` folder, which Kitty shows the user as the chat's
+/// deliverables. In the A/B benchmark models put their build scripts there
+/// although the system prompt said not to; the tool result is where they look.
+fn working_file_in_outputs(path: &std::path::Path) -> Option<&'static str> {
+    let in_outputs = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.eq_ignore_ascii_case("outputs"));
+    if !in_outputs {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let script = matches!(
+        ext.as_str(),
+        "ps1" | "psm1" | "py" | "bat" | "cmd" | "sh" | "vbs" | "js" | "log" | "tmp"
+    );
+    let scratch = ["_", "test_", "tmp", "temp_", "debug"]
+        .iter()
+        .any(|w| stem.starts_with(w))
+        || ["probe", "scratch"].iter().any(|w| stem.contains(w));
+    (script || scratch).then_some(
+        "This is in outputs/, which the user sees as the finished deliverables. Unless the user \
+         asked for this file, save working files like it in work/ instead, and remove this copy \
+         when you are done with it.",
     )
 }
 
@@ -1713,5 +1745,32 @@ delta
         assert!(v["metadata"].get("line_range_ignored").is_none());
 
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod working_file_tests {
+    use super::working_file_in_outputs;
+    use std::path::Path;
+
+    #[test]
+    fn scripts_and_probes_in_outputs_get_a_note() {
+        for p in [
+            "C:/chat/outputs/build_report.ps1",
+            "C:/chat/outputs/_probe.docx",
+            "C:/chat/outputs/test_probe2.docx",
+            "/chat/outputs/make.py",
+        ] {
+            assert!(working_file_in_outputs(Path::new(p)).is_some(), "{p}");
+        }
+        for p in [
+            "C:/chat/outputs/Quarterly Report.docx",
+            "C:/chat/outputs/summary.md",
+            "C:/chat/outputs/latest_figures.xlsx",
+            "C:/chat/work/build_report.ps1",
+            "C:/chat/build.py",
+        ] {
+            assert!(working_file_in_outputs(Path::new(p)).is_none(), "{p}");
+        }
     }
 }
