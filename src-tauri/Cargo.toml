@@ -53,6 +53,9 @@ bigtiny2-protocol = { path = "../BigTinyV2/protocol" }
 # Reads an attached file's text for a cartridge run (`bigtiny::cartridges`):
 # a stage has no tools to open it. Page rendering is Bacon's alone.
 kitty-doc = { path = "../plugins/kitty-doc", default-features = false }
+# Whether a shell command only reads and where it reaches, as the engine
+# judges it: Kitty's own check of a shell call before it answers one.
+shell-policy = { path = "../plugins/shell-policy" }
 # The always-allow scope's argument pattern and the approval policy's
 # security-sensitive command list (`approvals.rs`).
 regex = "1"

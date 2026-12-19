@@ -210,6 +210,124 @@ pub fn decide(args: &Value, dirs: Option<&[String]>) -> Decision {
     Decision::Allow
 }
 
+/// The shell tool, and its old read-only name.
+pub(crate) const SHELL_TOOLS: [&str; 2] = ["lean_shell", "lean_shell_ro"];
+
+/// Folders a shell command never reaches without asking, beyond the ones
+/// `shell-policy` and the engine add (the engine's data, other chats' tool
+/// folders, `~/.ssh` and the like): Kitty's own settings folder. Sent to the
+/// engine with the approval policy, and used by [`judge_shell`].
+pub(crate) fn kitty_protected_paths() -> Vec<String> {
+    crate::config::config_dir()
+        .ok()
+        .map(|d| d.to_string_lossy().replace('\\', "/"))
+        .into_iter()
+        .collect()
+}
+
+/// A shell call judged against the chat's folders as the engine judges it
+/// (`shell-policy`, the engine's `agent::shell_scope`). `grants` is
+/// `GET /api/chat/{id}/allowed_dirs`.
+pub(crate) fn judge_shell(
+    args: &Value,
+    grants: &Value,
+    read_anywhere: bool,
+    protected_extra: &[String],
+) -> shell_policy::Judgement {
+    let text = |k: &str| {
+        grants
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let list = |k: &str| -> Vec<String> {
+        grants
+            .get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut write: Vec<String> = Vec::new();
+    write.extend(text("chat_dir"));
+    write.extend(text("cwd"));
+    write.extend(list("working_dirs"));
+    let stores = list("chat_stores");
+    let mut read_extra = stores.clone();
+    read_extra.extend(list("attached_paths"));
+    let home = ["USERPROFILE", "HOME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .map(|h| h.replace('\\', "/"));
+    let mut protected: Vec<String> = protected_extra.to_vec();
+    // Other chats' tool folders: the folder that holds this chat's.
+    for store in &stores {
+        if let Some(parent) = Path::new(store).parent() {
+            protected.push(parent.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    if let Some(h) = home.as_deref() {
+        protected.extend(shell_policy::default_protected(h));
+    }
+    let mut exempt = stores;
+    exempt.extend(text("chat_dir"));
+    let scope = shell_policy::Scope {
+        write,
+        read_extra,
+        read_anywhere,
+        protected,
+        exempt,
+        home,
+    };
+    let os = shell_policy::Os::current();
+    let unix_find = os == shell_policy::Os::Windows
+        && shell_policy::unix_find_first(std::env::var("PATH").ok().as_deref());
+    shell_policy::judge(
+        args.get("command").and_then(Value::as_str).unwrap_or(""),
+        args.get("cwd").and_then(Value::as_str),
+        &scope,
+        os,
+        unix_find,
+    )
+}
+
+/// [`decide`] for a shell call: where the command reaches, then whether it
+/// is security-sensitive. `grants` is `None` when the chat's folders could
+/// not be read.
+pub fn decide_shell(
+    args: &Value,
+    grants: Option<&Value>,
+    read_anywhere: bool,
+    protected_extra: &[String],
+) -> Decision {
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+    let Some(grants) = grants else {
+        return Decision::Prompt {
+            warning: "Kitty could not read this chat's folders, so it cannot tell where this \
+                      command reaches."
+                .to_string(),
+        };
+    };
+    if let Some(reason) = judge_shell(args, grants, read_anywhere, protected_extra).reason() {
+        return Decision::Prompt {
+            warning: format!("\"{command}\" needs your say-so: {reason}."),
+        };
+    }
+    if security_sensitive(command) {
+        return Decision::Prompt {
+            warning: format!(
+                "\"{command}\" looks security-sensitive and needs your say-so before it runs."
+            ),
+        };
+    }
+    Decision::Allow
+}
+
 /// What "Always allow" would cover for this call (decision #8): the tool,
 /// narrowed to the command's first two words for a shell command, so allowing
 /// `git status` does not also allow `git push`.
@@ -266,6 +384,10 @@ pub struct PendingApproval {
     pub warning: Option<String>,
     /// What "Always allow" would cover.
     pub always_scope: AlwaysScope,
+    /// Whether "Always allow" is offered: not for a shell command that
+    /// reaches outside the chat's folders, which the engine asks about every
+    /// time, so a rule would not stop the asking.
+    pub can_always_allow: bool,
     /// A scheduled run's approval, which is denied on its own after a while
     /// if nobody answers (decision #7).
     pub scheduled: bool,
@@ -275,6 +397,91 @@ pub struct PendingApproval {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    fn grants() -> Value {
+        json!({
+            "chat_dir": "C:/Chats/one",
+            "cwd": "C:/Chats/one",
+            "working_dirs": [],
+            "attached_paths": ["D:/Docs/report.pdf"],
+            "chat_stores": ["C:/Home/.cache/kitty-chats/one"],
+        })
+    }
+
+    fn shell(command: &str, cwd: &str) -> Value {
+        json!({"command": command, "cwd": cwd})
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_read_in_the_chat_runs_and_one_outside_follows_the_setting() {
+        let inside = shell("dir /b", "C:/Chats/one");
+        assert_eq!(
+            decide_shell(&inside, Some(&grants()), false, &[]),
+            Decision::Allow
+        );
+        let outside = shell("dir /b", "C:/Windows");
+        assert!(matches!(
+            decide_shell(&outside, Some(&grants()), false, &[]),
+            Decision::Prompt { warning } if warning.contains("reads outside")
+        ));
+        assert_eq!(
+            decide_shell(&outside, Some(&grants()), true, &[]),
+            Decision::Allow
+        );
+        // The chat's own tool folder and attached files are readable.
+        let store = shell(
+            "type C:/Home/.cache/kitty-chats/one/page.md",
+            "C:/Chats/one",
+        );
+        assert_eq!(
+            decide_shell(&store, Some(&grants()), false, &[]),
+            Decision::Allow
+        );
+        let attached = shell("type D:/Docs/report.pdf", "C:/Chats/one");
+        assert_eq!(
+            decide_shell(&attached, Some(&grants()), false, &[]),
+            Decision::Allow
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_write_outside_and_a_protected_read_ask_even_reading_anywhere() {
+        let write = shell("copy notes.txt D:/Docs/notes.txt", "C:/Chats/one");
+        assert!(matches!(
+            decide_shell(&write, Some(&grants()), true, &[]),
+            Decision::Prompt { warning } if warning.contains("may change files")
+        ));
+        let other_chat = shell(
+            "type C:/Home/.cache/kitty-chats/two/page.md",
+            "C:/Chats/one",
+        );
+        assert!(matches!(
+            decide_shell(&other_chat, Some(&grants()), true, &[]),
+            Decision::Prompt { warning } if warning.contains("protected")
+        ));
+        let settings = shell("type C:/Kitty/config.json", "C:/Chats/one");
+        assert!(matches!(
+            decide_shell(&settings, Some(&grants()), true, &["C:/Kitty".into()]),
+            Decision::Prompt { .. }
+        ));
+        // A write inside the chat's folder runs.
+        let local = shell("copy a.txt b.txt", "C:/Chats/one");
+        assert_eq!(
+            decide_shell(&local, Some(&grants()), false, &[]),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn a_shell_call_without_the_chat_s_folders_asks() {
+        assert!(matches!(
+            decide_shell(&shell("dir", "C:/Chats/one"), None, true, &[]),
+            Decision::Prompt { .. }
+        ));
+    }
 
     fn dirs(d: &[&str]) -> Vec<String> {
         d.iter().map(|s| s.to_string()).collect()

@@ -119,6 +119,15 @@ async fn commit(
         crate::lifecycle::engine_restart::schedule(&app);
     }
 
+    // Where the shell's reads may look is part of the approval policy the
+    // engine applies itself: send it again at once.
+    if previous.shell_read_scope != config.shell_read_scope {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::lifecycle::app_events::apply_approval_policy(&app2).await;
+        });
+    }
+
     // `set_config` itself stays available on every platform — only the
     // re-registration is desktop-only, since Android has no OS-wide shortcut
     // to register (docs/ANDROID.md D23). The hotkey config fields still

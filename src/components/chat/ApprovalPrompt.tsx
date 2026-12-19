@@ -96,14 +96,16 @@ function ToolApprovalPrompt({ approval, inline }: { approval: PendingApproval; i
         >
           Approve
         </button>
-        <button
-          disabled={busy}
-          onKeyDown={noEnter}
-          onClick={() => pick('always_allow')}
-          title="Stop asking for this. You can revoke it in Settings → Tool permissions."
-        >
-          Always allow {approval.always_scope.label}
-        </button>
+        {approval.can_always_allow !== false && (
+          <button
+            disabled={busy}
+            onKeyDown={noEnter}
+            onClick={() => pick('always_allow')}
+            title="Stop asking for this. You can revoke it in Settings → Tool permissions."
+          >
+            Always allow {approval.always_scope.label}
+          </button>
+        )}
         <button disabled={busy} onKeyDown={noEnter} onClick={() => pick('reject')}>
           Deny
         </button>

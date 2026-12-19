@@ -203,9 +203,20 @@ pub(crate) async fn apply_approval_policy(app: &AppHandle) {
     let Ok(client) = crate::bigtiny::client::ensure_client(app) else {
         return;
     };
+    let read_scope = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .unwrap()
+        .shell_read_scope;
     let body = json!({
         "auto_allow": true,
         "shell_sensitive_pattern": approvals::SECURITY_SENSITIVE_PATTERN,
+        // Where `lean_shell`'s reads may look without asking, and the
+        // folders it never reaches without asking (the engine's own are
+        // added there).
+        "shell_read_scope": read_scope,
+        "protected_paths": approvals::kitty_protected_paths(),
     });
     if let Err(e) = client.put_json("/api/apps/me/approval-policy", &body).await {
         tracing::debug!("approval policy not applied (older engine?): {e}");
@@ -280,9 +291,28 @@ async fn on_pause(
             None => return,
             Some(warning) => Decision::Prompt { warning },
         }
+    } else if approvals::SHELL_TOOLS.contains(&tool_name.as_str()) {
+        approvals::decide_shell(
+            &tool_args,
+            session.grants.as_ref(),
+            read_anywhere(app),
+            &approvals::kitty_protected_paths(),
+        )
     } else {
         approvals::decide(&tool_args, session.dirs.as_deref())
     };
+    // An "Always allow" rule cannot stop the engine asking about a shell
+    // command that reaches outside the chat's folders, so it is not offered.
+    let can_always_allow = !(approvals::SHELL_TOOLS.contains(&tool_name.as_str())
+        && session.grants.as_ref().is_some_and(|g| {
+            approvals::judge_shell(
+                &tool_args,
+                g,
+                read_anywhere(app),
+                &approvals::kitty_protected_paths(),
+            )
+            .needs_person()
+        }));
     // A shell command Kitty would allow on its own gets a second opinion from
     // the decision model, when there is one. Escalation only: a flagged
     // command goes to a person; anything else is decided as before.
@@ -306,6 +336,7 @@ async fn on_pause(
 
     let pending = PendingApproval {
         always_scope: approvals::always_scope(&tool_name, &tool_args),
+        can_always_allow,
         action_id: action_id.clone(),
         session_id: session_id.clone(),
         tool_name: tool_name.clone(),
@@ -321,6 +352,17 @@ async fn on_pause(
     crate::notifications::refresh_tray(app);
     let _ = app.emit("approval://needed", &pending);
     bring_to_attention(app, &pending);
+}
+
+/// Whether the user lets the shell's reads look anywhere (Settings → Tool
+/// permissions).
+fn read_anywhere(app: &AppHandle) -> bool {
+    app.state::<AppState>()
+        .config
+        .lock()
+        .unwrap()
+        .shell_read_scope
+        == crate::config::ShellReadScope::Anywhere
 }
 
 /// The decision model's shell screen (`/api/apps/me/decider/screen-command`):
@@ -576,6 +618,9 @@ struct SessionView {
     /// Everything it may touch: its folders and attached files. `None` when
     /// they could not be read, which makes any path-naming call ask.
     dirs: Option<Vec<String>>,
+    /// The same, as the engine sent it (with the chat's own tool folders),
+    /// for judging a shell command.
+    grants: Option<Value>,
     /// A scheduled run's session.
     scheduled: bool,
 }
@@ -605,14 +650,18 @@ async fn session_view(app: &AppHandle, session_id: &str) -> SessionView {
         crate::bigtiny::sessions::allowed_dirs(app, session_id),
         scheduled_lookup
     );
-    let dirs = match dirs {
-        Ok(v) => Some(grant_dirs(&v)),
+    let grants = match dirs {
+        Ok(v) => Some(v),
         Err(e) => {
             tracing::warn!("could not read {session_id}'s folders for an approval: {e}");
             None
         }
     };
-    SessionView { dirs, scheduled }
+    SessionView {
+        dirs: grants.as_ref().map(grant_dirs),
+        grants,
+        scheduled,
+    }
 }
 
 /// `GET /api/chat/{id}/allowed_dirs` flattened: chat folder, working folder,

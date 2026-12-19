@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
-import type { AllowRule } from '@/lib/types';
+import type { AllowRule, ShellReadScope } from '@/lib/types';
 
 const COMMAND_PATTERN = /^"command":"(.*)\(\?:"\|\\s\|\\\\\[nt\]\)$/;
 
@@ -25,6 +25,26 @@ export function ruleScope(rule: Pick<AllowRule, 'tool_name' | 'args_pattern'>): 
 export function ToolPermissions() {
   const [rules, setRules] = useState<AllowRule[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readScope, setReadScope] = useState<ShellReadScope>('chat');
+
+  useEffect(() => {
+    ipc
+      .getConfig()
+      .then((c) => setReadScope(c.shell_read_scope ?? 'chat'))
+      .catch(() => {});
+  }, []);
+
+  const chooseReadScope = async (scope: ShellReadScope) => {
+    const before = readScope;
+    setReadScope(scope);
+    setError(null);
+    try {
+      await ipc.patchConfig({ shell_read_scope: scope });
+    } catch (e) {
+      setReadScope(before);
+      setError(String(e));
+    }
+  };
 
   const load = () =>
     ipc
@@ -57,6 +77,38 @@ export function ToolPermissions() {
         first.
       </p>
       {error && <p className="error">{error}</p>}
+      <div className="settings-subhead">
+        <h2>Shell reads</h2>
+        <p className="muted">
+          Commands that only look (listing, reading and searching files) run without asking where
+          they are allowed to look. Anything that changes files outside this chat&apos;s folders
+          always asks, and so does anything in a protected folder: your SSH and cloud keys,
+          Kitty&apos;s settings and other chats&apos; files.
+        </p>
+      </div>
+      <div className="mem-setting-list">
+        <label className="check">
+          <input
+            type="radio"
+            name="shell-read-scope"
+            checked={readScope === 'chat'}
+            onChange={() => void chooseReadScope('chat')}
+          />
+          <span>In this chat&apos;s folders and attached files; anywhere else asks</span>
+        </label>
+        <label className="check">
+          <input
+            type="radio"
+            name="shell-read-scope"
+            checked={readScope === 'anywhere'}
+            onChange={() => void chooseReadScope('anywhere')}
+          />
+          <span>Anywhere I can read, except protected folders</span>
+        </label>
+      </div>
+      <div className="settings-subhead">
+        <h2>Always allowed</h2>
+      </div>
       {rules === null && !error && <p className="muted">Loading…</p>}
       {rules?.length === 0 && <p className="muted">Nothing is always allowed.</p>}
       <div className="provider-list">

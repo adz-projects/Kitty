@@ -38,6 +38,9 @@ export interface Config {
   /** Show the model's task plan as a checklist in the chat (off: its calls
       are hidden). */
   show_task_plans?: boolean;
+  /** Where the shell's read commands may look without asking: this chat's
+      folders, or anywhere the user can read (protected folders excepted). */
+  shell_read_scope?: ShellReadScope;
   /** Whether the in-process behavioral-memory (pathway) engine, linked
       directly into the BigTiny daemon, is active for this install. */
   adaptive_pathway_enabled: boolean;
@@ -704,6 +707,9 @@ export interface ChatNoticeEvent {
   model?: string | null;
 }
 
+/** Mirrors `config::ShellReadScope`. */
+export type ShellReadScope = 'chat' | 'anywhere';
+
 /** An approval waiting on a person. Mirrors `approvals::PendingApproval`. */
 export interface PendingApproval {
   action_id: string;
@@ -714,6 +720,9 @@ export interface PendingApproval {
   warning: string | null;
   /** What "Always allow" would cover. */
   always_scope: { args_pattern: string | null; label: string };
+  /** Whether "Always allow" is offered: not for a shell command reaching
+      outside the chat's folders, which the engine asks about every time. */
+  can_always_allow?: boolean;
   /** A scheduled run's approval, denied on its own if left unanswered. */
   scheduled: boolean;
 }

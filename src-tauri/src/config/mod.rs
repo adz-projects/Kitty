@@ -129,6 +129,12 @@ pub struct Config {
     /// checklist in the chat. Off by default: its calls are then hidden.
     #[serde(default)]
     pub show_task_plans: bool,
+    /// Where `lean_shell`'s read commands may look without asking: this
+    /// chat's folders (the default) or anywhere the user can read, the
+    /// protected folders excepted. Sent to the engine with the approval
+    /// policy (`lifecycle::app_events::apply_approval_policy`).
+    #[serde(default)]
+    pub shell_read_scope: ShellReadScope,
     /// Per-session reasoning-effort choice. Maps a session id → the wire value
     /// (`"off"`, `"on"`, or one of its model's levels) last chosen for it.
     /// Persisted so resuming a session keeps its effort; re-checked against
@@ -509,6 +515,7 @@ impl Default for Config {
             session_folders: HashMap::new(),
             show_artifacts: true,
             show_task_plans: false,
+            shell_read_scope: ShellReadScope::Chat,
             session_efforts: HashMap::new(),
             model_efforts: HashMap::new(),
             effort_caps: HashMap::new(),
@@ -687,6 +694,17 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("config parse error: {0}")]
     Parse(#[from] serde_json::Error),
+}
+
+/// Where the shell's read commands may look without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellReadScope {
+    /// The chat's folders, its attached files and its own tool folder.
+    #[default]
+    Chat,
+    /// Anywhere the user can read, except the protected folders.
+    Anywhere,
 }
 
 /// `%APPDATA%/Kitty/` (created if missing). One-time migration: if this dir
