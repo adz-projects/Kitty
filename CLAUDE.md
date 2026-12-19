@@ -155,12 +155,14 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **26 tools on desktop, 24 on
+  `bigtiny::mcp::ensure_builtin_servers`). **22 tools on desktop, 20 on
   Android** (no `lean_shell` / `lean_shell_ro` there): workspace, 5 file, 3
-  Word, 2 Excel, 2 PDF, image reading, 4 scratchpad, 4 cache, 2 document-handle,
-  shell — on by default, since they are what makes small models usable as
-  agents — plus **4** visualization tools (table, SVG diagram, chart, Mermaid)
-  behind their own Settings toggle.
+  Word, 2 Excel, 2 PDF, image reading, 4 cache, 2 document-handle, shell — on
+  by default, since they are what makes small models usable as agents — plus
+  **4** visualization tools (table, SVG diagram, chart, Mermaid) behind their
+  own Settings toggle. The 4 scratchpad tools are off the list (their code
+  stays, behind `KITTY_SCRATCHPAD_ENABLED`): the engine's task plan does
+  their job.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
@@ -314,6 +316,17 @@ engine-managed) and why mixing them is a bug.
   candidate's first and last exchange (`read_chats`) only after the user
   allows it there, which the engine enforces. Approving deletes the checked
   chats permanently, then the tidy chat itself.
+- **Task plans and compaction** (engine `BigTinyV2/daemon/src/plan/`,
+  `agent/exchange_notes.rs`; `lib/plan.ts`, `PlanChecklist`; design
+  `docs/PLAN_AND_COMPACTION.md`). The engine's `plan` tool lets a model
+  write its steps and tick them off; the current step is a ~60-character
+  footer on a tool result only at a turn's first tool step or after 4 calls
+  without progress, never in the prompt head. Kitty hides the plan's calls
+  unless Settings → General → "Show task plans" is on. Compaction no longer
+  asks the summarizer to rewrite the memory: it writes one small, quoted note
+  per exchange (locally right after a turn, or in batches with a provider
+  model), code checks the quotes and builds identifiers, files written,
+  dedup and the timeline, and the plan supplies the task state.
 - **Scheduling in chat** (`bigtiny/schedule.rs`, `commands/schedule.rs`,
   `lib/schedule.ts`, `SchedulePrompt`; engine
   `BigTinyV2/daemon/src/schedule_draft/`). A message starting

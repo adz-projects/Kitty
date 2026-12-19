@@ -149,7 +149,7 @@ folder of that chat's own, under the plugin home the engine gives each app:
 <plugin home>/.cache/kitty-chats/<chat>/
     downloads/    lean_web_scrape's cached files; the cache tools; Python's /cache
     searches/     lean_web_search's saved result sets
-    scratchpad/   the scratchpad tools' file
+    scratchpad/   the scratchpad tools' file (off unless KITTY_SCRATCHPAD_ENABLED)
 ```
 
 `<chat>` is the session's `tool_scope` metadata, else its own id: a
