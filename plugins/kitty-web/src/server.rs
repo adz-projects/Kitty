@@ -72,6 +72,12 @@ pub struct WebScrapeRequest {
     /// losing small parts of the content. Off by default, since reference
     /// pages lose short definitions that way.
     pub favor_precision: Option<bool>,
+    /// Save the whole page's text to this file (a relative path is taken
+    /// from the chat's folder), or for a document link the document itself,
+    /// instead of returning it. The reply then gives the file, its size and
+    /// its opening lines; query, offset and max_chars do not apply. Use it to
+    /// keep a page, rather than copying the page's text into a file.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -201,9 +207,19 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates."
+        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates. To keep a page or document as a file, pass path: it is saved there directly, which is faster and exact."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
+        if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
+            return guarded_async(scrape::web_scrape_to_file(
+                &req.url,
+                path,
+                req.output_format.as_deref().unwrap_or("markdown"),
+                req.include_links.unwrap_or(false),
+                req.favor_precision.unwrap_or(false),
+            ))
+            .await;
+        }
         guarded_async(scrape::web_scrape(
             &req.url,
             req.query.as_deref(),

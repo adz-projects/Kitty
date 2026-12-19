@@ -1845,9 +1845,202 @@ pub fn render_scrape_result(
     )
 }
 
+/// Lines of a saved page its result shows.
+const SAVED_PREVIEW_LINES: usize = 15;
+const SAVED_PREVIEW_CHARS: usize = 1500;
+
+/// `lean_web_scrape` with `path`: the whole page, or the document a link
+/// leads to, saved to `path` by this process rather than returned for the
+/// model to copy into a file. Retyping a scraped page through
+/// `lean_file_write` was what 17 of 43 long writes in Kitty's chats did:
+/// minutes of generation each, and an inexact copy. The result is short: the
+/// file, its size and its opening lines.
+///
+/// `path` is absolute by the time it arrives: the engine makes a relative
+/// one absolute against the chat's folder, and checks it like any other path
+/// argument (a save outside the chat's folders asks first).
+pub async fn web_scrape_to_file(
+    url: &str,
+    path: &str,
+    output_format: &str,
+    include_links: bool,
+    favor_precision: bool,
+) -> String {
+    let target = std::path::Path::new(path.trim());
+    if !target.is_absolute() {
+        return error_response(
+            "INVALID_ARGUMENT",
+            "path must be a full path to save the page to.",
+            Some(path),
+            Some("Give the file's full path, inside the chat's folder."),
+        );
+    }
+    let out = web_scrape(
+        url,
+        None,
+        output_format,
+        0,
+        Some(usize::MAX),
+        include_links,
+        favor_precision,
+    )
+    .await;
+    save_scrape_result(&out, target)
+}
+
+/// Save what a scrape returned to `target`: a page's text with a `Source:`
+/// line, or a downloaded document's own bytes. A failed scrape is returned as
+/// it was.
+fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(out) else {
+        return out.to_string();
+    };
+    if v["status"] != "success" {
+        return out.to_string();
+    }
+    let shown = target.to_string_lossy().into_owned();
+    if let Some(parent) = target.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return error_response(
+                "SAVE_FAILED",
+                "Could not create the folder to save into.",
+                Some(&e.to_string()),
+                None,
+            );
+        }
+    }
+    let url = v["metadata"]["final_url"]
+        .as_str()
+        .or_else(|| v["metadata"]["url"].as_str())
+        .or_else(|| v["data"]["url"].as_str())
+        .unwrap_or("")
+        .to_string();
+    // A document: its file, as downloaded.
+    if let Some(cached) = v["data"]["cached_path"].as_str() {
+        return match std::fs::copy(cached, target) {
+            Ok(bytes) => success_response(
+                json!({
+                    "path": shown,
+                    "url": url,
+                    "file_type": v["data"]["file_type"],
+                    "bytes": bytes,
+                    "cached_path": cached,
+                }),
+                Some(&format!(
+                    "Downloaded {url} and saved it to {shown}. Open it with the reader for its type."
+                )),
+                false,
+                None,
+            ),
+            Err(e) => error_response(
+                "SAVE_FAILED",
+                "Could not save the downloaded file.",
+                Some(&e.to_string()),
+                Some(&format!("It is still in the download cache at {cached}.")),
+            ),
+        };
+    }
+    let Some(text) = v["data"].as_str() else {
+        return out.to_string();
+    };
+    let body = format!("Source: {url}\n\n{text}\n");
+    if let Err(e) = std::fs::write(target, body.as_bytes()) {
+        return error_response(
+            "SAVE_FAILED",
+            "Could not write the page to the file.",
+            Some(&e.to_string()),
+            None,
+        );
+    }
+    let mut preview: String = text
+        .lines()
+        .take(SAVED_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if preview.chars().count() > SAVED_PREVIEW_CHARS {
+        preview = preview
+            .chars()
+            .take(SAVED_PREVIEW_CHARS)
+            .collect::<String>()
+            + "…";
+    }
+    let mut data = json!({
+        "path": shown,
+        "url": url,
+        "chars": body.chars().count(),
+        "lines": body.lines().count(),
+        "beginning": preview,
+    });
+    if let Some(title) = v["metadata"]["title"].as_str().filter(|t| !t.is_empty()) {
+        data["title"] = json!(title);
+    }
+    let mut message = format!(
+        "Saved the page's text to {shown} ({} characters). Read it with lean_file_read.",
+        body.chars().count()
+    );
+    // Say so when the text came from an archived copy, or another stand-in.
+    if let Some(m) = v["message"].as_str().filter(|m| !m.is_empty()) {
+        message = format!("{m} {message}");
+    }
+    success_response(data, Some(&message), false, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_page_is_written_with_its_source_and_previewed() {
+        let dir = std::env::temp_dir().join(format!("kw-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("pages").join("article.md");
+        let page = success_response(
+            json!("# Heading\n\nThe body text."),
+            None,
+            false,
+            Some(
+                json!({"url": "https://x.test/a", "final_url": "https://x.test/a/", "title": "Heading"}),
+            ),
+        );
+        let out: Value = serde_json::from_str(&save_scrape_result(&page, &target)).unwrap();
+        assert_eq!(out["status"], "success", "{out}");
+        assert_eq!(out["data"]["title"], "Heading");
+        assert!(out["data"]["beginning"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Heading"));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "Source: https://x.test/a/\n\n# Heading\n\nThe body text.\n"
+        );
+
+        // A document: its bytes, copied from the download cache.
+        let cached = dir.join("cached.pdf");
+        std::fs::write(&cached, b"%PDF-1.7 x").unwrap();
+        let doc = success_response(
+            json!({"cached_path": cached.to_string_lossy(), "url": "https://x.test/r.pdf", "file_type": "pdf"}),
+            None,
+            false,
+            None,
+        );
+        let target = dir.join("report.pdf");
+        let out: Value = serde_json::from_str(&save_scrape_result(&doc, &target)).unwrap();
+        assert_eq!(out["data"]["bytes"], 10);
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7 x");
+
+        // A failed scrape is passed back untouched, and nothing is written.
+        let failed = error_response("SCRAPE_EMPTY", "nothing", None, None);
+        assert_eq!(save_scrape_result(&failed, &dir.join("x.md")), failed);
+        assert!(!dir.join("x.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_relative_save_path_is_refused() {
+        let out =
+            web_scrape_to_file("https://x.test", "notes/a.md", "markdown", false, false).await;
+        assert!(out.contains("INVALID_ARGUMENT"), "{out}");
+    }
 
     #[test]
     fn the_page_check_sees_title_and_visible_text_only() {
