@@ -1,5 +1,11 @@
 //! `lean_shell` — Rust port of `lean_mcp.py`'s `shell` tool.
 //!
+//! One tool for looking and changing. The engine judges each call
+//! (`shell-policy`, `agent::shell_scope` in the daemon): a read is one
+//! command from this system's read list, which the description names
+//! ([`description`]); anything else is a change. It runs in `cwd`, which the
+//! engine fills in with the chat's folder.
+//!
 //! Three Windows traps the base plan calls out explicitly:
 //! 1. `Command::arg` applies MSVC argv quoting and mangles anything with a
 //!    `"` in it — the command string must go through `raw_arg` so it reaches
@@ -50,6 +56,9 @@ use serde_json::json;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest a call may ask for (`timeout_secs`). The engine gives such a
+/// call this long plus a margin, so the message below is the one seen.
+const SHELL_MAX_TIMEOUT_SECS: i64 = 300;
 const SHELL_MAX_LINES: usize = 100;
 const SHELL_KEEP_HEAD: usize = 30;
 const SHELL_KEEP_TAIL: usize = 30;
@@ -103,19 +112,61 @@ where
     (buf, truncated)
 }
 
-pub async fn shell(command: &str, dry_run: bool) -> String {
-    shell_impl(command, dry_run, SHELL_TIMEOUT, None).await.0
+/// Run `command` in `cwd` (the process's own folder when `None`), for up to
+/// `timeout_secs` (30 when `None`, at most 300).
+pub async fn shell(
+    command: &str,
+    cwd: Option<&str>,
+    timeout_secs: Option<i64>,
+    dry_run: bool,
+) -> String {
+    let timeout = timeout_secs
+        .map(|s| Duration::from_secs(s.clamp(1, SHELL_MAX_TIMEOUT_SECS) as u64))
+        .unwrap_or(SHELL_TIMEOUT);
+    if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+        if !std::path::Path::new(dir).is_dir() {
+            return error_response(
+                "PATH_NOT_FOUND",
+                "The folder to run in does not exist",
+                Some(dir),
+                Some("Leave cwd out to run in the chat's folder."),
+            );
+        }
+    }
+    shell_impl(command, dry_run, timeout, cwd).await.0
 }
 
-/// Run a command in an explicit working directory.
-///
-/// `lean_shell` itself has no `cwd` argument and inherits the plugin process's
-/// directory, which is exactly why the daemon's containment check finds no path
-/// to check and falls open on it. `lean_shell_ro` requires one — see that
-/// module — and this is the seam it runs through, so both share one
-/// implementation of the timeout, tree-kill and output caps.
-pub(crate) async fn shell_in(command: &str, cwd: Option<&str>) -> String {
-    shell_impl(command, false, SHELL_TIMEOUT, cwd).await.0
+/// The tool's description, written for this system: its shell, the read
+/// commands it has (`shell_policy::available_read_programs`), and what counts
+/// as a change. Computed once per process, so it is the same on every turn
+/// and the prompt cache holds.
+pub fn description() -> String {
+    use shell_policy::Os;
+    let os = Os::current();
+    let path = std::env::var("PATH").ok();
+    let reads = shell_policy::available_read_programs(os, path.as_deref());
+    let mut reads_text = reads.join(", ");
+    if os == Os::Windows
+        && reads.contains(&"find")
+        && !shell_policy::unix_find_first(path.as_deref())
+    {
+        reads_text = reads_text.replace("find", "find (Windows' text search)");
+    }
+    let (shell, joins, extra) = match os {
+        Os::Windows => (
+            "cmd",
+            "&, |, <, >, ^ or %",
+            " PowerShell: powershell -NoProfile -Command \"...\".",
+        ),
+        Os::Unix => ("sh", ";, &, |, <, >, $, ` or parentheses", ""),
+    };
+    format!(
+        "Runs a command in {shell}, in the chat's folder unless cwd says otherwise, and returns \
+         its output, cut short if long. These commands only read, and need no approval while \
+         they stay in the chat's folders: {reads_text}. Use one of them on its own, without \
+         {joins}. Anything else counts as a change and asks first when it reaches outside the \
+         chat's folders. To download a URL, use lean_web_scrape with path.{extra}"
+    )
 }
 
 /// Runs a command with an explicit timeout (so tests don't wait 30s) and
@@ -241,9 +292,14 @@ async fn shell_impl(
             (
                 error_response(
                     "SHELL_TIMEOUT",
-                    "Command timed out after 30s",
+                    &format!("Command timed out after {}s", timeout.as_secs()),
                     None,
-                    Some("Try a faster approach, increase timeout, or break work into smaller commands."),
+                    Some(if timeout.as_secs() < SHELL_MAX_TIMEOUT_SECS as u64 {
+                        "Pass timeout_secs (up to 300) for a longer run, or split the work into \
+                         smaller commands."
+                    } else {
+                        "It ran for the longest allowed. Split the work into smaller commands."
+                    }),
                 ),
                 pid,
             )
@@ -340,7 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_does_not_execute() {
-        let s = shell("echo should-not-run", true).await;
+        let s = shell("echo should-not-run", None, None, true).await;
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["status"], "success");
         assert!(v["message"].as_str().unwrap().contains("DRY RUN"));
@@ -348,7 +404,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_and_captures_stdout() {
-        let s = shell("echo hello-kitty", false).await;
+        let s = shell("echo hello-kitty", None, None, false).await;
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["status"], "success");
         assert!(v["data"].as_str().unwrap().contains("hello-kitty"));
@@ -356,10 +412,46 @@ mod tests {
 
     #[tokio::test]
     async fn nonzero_exit_reports_shell_nonzero() {
-        let s = shell("exit 3", false).await;
+        let s = shell("exit 3", None, None, false).await;
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["status"], "error");
         assert_eq!(v["error_code"], "SHELL_NONZERO");
+    }
+
+    #[tokio::test]
+    async fn it_runs_in_the_folder_it_is_given() {
+        let dir = std::env::temp_dir().join(format!("kt-shell-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker-file.txt"), "x").unwrap();
+        #[cfg(windows)]
+        let cmd = "dir /b";
+        #[cfg(not(windows))]
+        let cmd = "ls";
+        let s = shell(cmd, Some(&dir.to_string_lossy()), None, false).await;
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert!(
+            v["data"].as_str().unwrap().contains("marker-file.txt"),
+            "{v}"
+        );
+        let missing = dir.join("nope");
+        let s = shell(cmd, Some(&missing.to_string_lossy()), None, false).await;
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["error_code"], "PATH_NOT_FOUND");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_description_names_this_system_s_read_commands() {
+        let d = description();
+        #[cfg(windows)]
+        assert!(
+            d.contains("cmd") && d.contains("dir, type") && d.contains("findstr"),
+            "{d}"
+        );
+        #[cfg(not(windows))]
+        assert!(d.contains("sh") && d.contains("ls"), "{d}");
+        assert!(d.contains("lean_web_scrape with path"));
+        assert!(!d.contains("lean_shell_ro"));
     }
 
     #[test]

@@ -1050,6 +1050,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "shell-policy",
  "tokio",
  "zip 8.6.0",
 ]
@@ -1825,6 +1826,10 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest",
 ]
+
+[[package]]
+name = "shell-policy"
+version = "1.0.0"
 
 [[package]]
 name = "shlex"

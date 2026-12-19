@@ -25,6 +25,7 @@ path = "src/main.rs"
 # paths; behavior is unchanged.
 # No default features: the PDF page renderer is Bacon-only.
 kitty-doc = { path = "../kitty-doc", default-features = false }
+shell-policy = { path = "../shell-policy" }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "process", "time"] }
 rmcp = { version = "=2.2.0", features = ["server", "transport-io", "macros"] }

@@ -152,19 +152,28 @@ pub struct PdfReadOutlineRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShellRequest {
-    /// The shell command to run (executed via `cmd /c`).
+    /// The command to run, as you would type it in the shell.
     pub command: String,
-    /// Preview without executing.
+    /// The folder to run it in. Omit for the chat's folder; a relative path
+    /// is taken from there.
+    pub cwd: Option<String>,
+    /// Hand-written schema for the same reason as `max_depth` below.
+    #[serde(default)]
+    #[schemars(schema_with = "timeout_secs_schema")]
+    pub timeout_secs: Option<i64>,
+    /// Kept for old callers; not offered to the model.
+    #[serde(default)]
+    #[schemars(skip)]
     pub dry_run: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ShellRoRequest {
-    /// One read-only command. No chaining, redirection or substitution.
-    pub command: String,
-    /// The directory to run it in. Required — it is what lets the daemon check
-    /// this call against the session's allowed directories.
-    pub cwd: String,
+fn timeout_secs_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["integer", "null"],
+        "minimum": 1,
+        "maximum": 300,
+        "description": "Seconds the command may run, up to 300. Omit for 30; pass more for a build, an install or a long script."
+    })
 }
 
 fn max_depth_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -630,9 +639,10 @@ impl KittyToolsServer {
     /// Assembles the router from three pieces: the 17 always-on `lean_*`
     /// local-machine tools (21 with the scratchpad's 4, which only a
     /// configuration that asks for them keeps; the 3 retired cache tools are
-    /// never offered); `lean_shell` and
-    /// `lean_shell_ro`, included on every platform except Android (see
-    /// `shell_tool_router`'s doc comment); and the 4 visualization tools,
+    /// never offered); `lean_shell`, included on every platform except
+    /// Android (see `shell_tool_router`'s doc comment), its description
+    /// written for this system (`tools::shell::description`); and the 4
+    /// visualization tools,
     /// included only when the configuration enables them. Web search lives in
     /// `kitty-web`.
     /// Per the base plan: "remove tools from the router at startup rather
@@ -653,6 +663,11 @@ impl KittyToolsServer {
         #[cfg(not(target_os = "android"))]
         {
             router += Self::shell_tool_router();
+            // The read commands this system has, so the model is offered
+            // what will work here and nothing that won't.
+            if let Some(route) = router.map.get_mut("lean_shell") {
+                route.attr.description = Some(tools::shell::description().into());
+            }
         }
         if config.viz_enabled {
             router += Self::viz_tool_router();
@@ -1427,20 +1442,20 @@ impl KittyToolsServer {
 // this is a registration decision, not a build one.
 #[tool_router(router = shell_tool_router)]
 impl KittyToolsServer {
+    // The description is replaced at start-up with one written for the
+    // system (`tools::shell::description`); this one is its fallback.
     #[tool(
         name = "lean_shell",
-        description = "Runs a shell command (cmd on Windows) and returns its output, cut short if long. Use it to run programs or make changes no other tool covers; to look around, lean_shell_ro and the file tools are enough."
+        description = "Runs a command in the shell, in the chat's folder unless cwd says otherwise, and returns its output, cut short if long."
     )]
     pub async fn shell(&self, Parameters(req): Parameters<ShellRequest>) -> String {
-        tools::shell::shell(&req.command, req.dry_run.unwrap_or(false)).await
-    }
-
-    #[tool(
-        name = "lean_shell_ro",
-        description = "Runs one read-only command in the folder `cwd` and returns its output, for finding and inspecting files: ls, dir, find, cat, type, head, tail, wc, grep, findstr, rg, stat, file, du or tree. Paths must be relative and stay inside cwd. Chaining, redirection, substitution and find's -delete and -exec are refused."
-    )]
-    pub async fn shell_ro(&self, Parameters(req): Parameters<ShellRoRequest>) -> String {
-        tools::shell_ro::shell_ro(&req.command, &req.cwd).await
+        tools::shell::shell(
+            &req.command,
+            req.cwd.as_deref(),
+            req.timeout_secs,
+            req.dry_run.unwrap_or(false),
+        )
+        .await
     }
 }
 
