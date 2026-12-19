@@ -464,10 +464,12 @@ async fn a_delegate_inherits_the_parents_filesystem_grants() {
     assert_eq!(meta["chat_dir"], "/home/user/chat");
     assert_eq!(meta["working_dirs"][1], "/home/user/other");
     assert_eq!(meta["attached_paths"][0], "/home/user/docs/report.pdf");
+    // It files downloads in the parent's chat folder.
+    assert_eq!(meta["tool_scope"], "granted");
 
     // ...and nothing more: the delegate must not be able to reach anywhere its
     // parent could not.
-    let dirs = bigtiny2::agent::sandbox::allowed_dirs_for_session(&meta, "/data");
+    let dirs = bigtiny2::agent::sandbox::allowed_dirs_for_session(&meta, &[]);
     assert!(!bigtiny2::agent::sandbox::path_within_any(
         &dirs,
         "/home/user/somewhere-else/secret.txt"

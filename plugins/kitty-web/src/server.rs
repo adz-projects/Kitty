@@ -247,8 +247,14 @@ impl ServerHandler for KittyWebServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        // The chat the engine filed this call under, out of the arguments
+        // and into the call's configuration.
+        let mut request = request;
+        let config = self
+            .config
+            .for_chat(crate::config::take_chat(&mut request.arguments));
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        crate::config::scope(self.config.clone(), self.tool_router.call(tcc)).await
+        crate::config::scope(config, self.tool_router.call(tcc)).await
     }
 }
 

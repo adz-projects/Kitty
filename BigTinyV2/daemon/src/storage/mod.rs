@@ -1077,6 +1077,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chat_folder_is_in_use_while_a_session_works_in_it() {
+        let pool = get_test_pool().await;
+        sessions::create_session(&pool, "root", "Root")
+            .await
+            .unwrap();
+        sessions::create_session(&pool, "branch", "Branch")
+            .await
+            .unwrap();
+        sessions::update_session_config(&pool, "branch", r#"{"tool_scope":"root"}"#)
+            .await
+            .unwrap();
+        sessions::create_session(&pool, "odd", "Odd").await.unwrap();
+        sessions::update_session_config(&pool, "odd", "not json")
+            .await
+            .unwrap();
+
+        assert!(sessions::tool_scope_in_use(&pool, "root").await.unwrap());
+        sessions::delete_session(&pool, "root").await.unwrap();
+        assert!(
+            sessions::tool_scope_in_use(&pool, "root").await.unwrap(),
+            "the branch still works in it"
+        );
+        sessions::delete_session(&pool, "branch").await.unwrap();
+        assert!(!sessions::tool_scope_in_use(&pool, "root").await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_delete_session_cascades_execution_history() {
         // Migration 012 added ON DELETE CASCADE to `execution_history.session_id`
         // — deleting a session that has execution-history rows used to raise

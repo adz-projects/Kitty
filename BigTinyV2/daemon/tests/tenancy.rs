@@ -1994,7 +1994,7 @@ async fn another_apps_tool_is_reported_as_unknown_not_refused() {
 
     let result = state
         .mcp
-        .execute_tool_for_app(APP_A, "b_only", &json!({}), None)
+        .execute_tool_for_app(APP_A, "b_only", &json!({}), None, None)
         .await;
 
     assert!(result.is_error);
@@ -2018,7 +2018,7 @@ async fn a_tool_from_a_disconnected_server_is_visible_to_nobody() {
     assert!(state.mcp.list_tools_for_app(APP_A).is_empty());
     let result = state
         .mcp
-        .execute_tool_for_app(APP_A, "orphan_tool", &json!({}), None)
+        .execute_tool_for_app(APP_A, "orphan_tool", &json!({}), None, None)
         .await;
     assert!(result.is_error);
 }

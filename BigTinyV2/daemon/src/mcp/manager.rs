@@ -115,6 +115,10 @@ pub struct MCPManager {
     /// Fail-closed is right for the one map that decides whether app A may
     /// call app B's tools.
     server_app: DashMap<String, Option<String>>,
+    /// The plugin home of each connected server that keeps files per chat
+    /// (`sandbox::CHAT_STORE_SERVERS`): where its chats' folders are, for the
+    /// allowed set and for removing a deleted chat's folder.
+    chat_store_homes: DashMap<String, std::path::PathBuf>,
     /// Consecutive failed reconnect attempts per server id, for the
     /// supervisor's exponential backoff. Cleared on a successful connect.
     reconnect_failures: DashMap<String, u32>,
@@ -149,6 +153,7 @@ impl MCPManager {
             tool_registry: DashMap::new(),
             server_timeouts: DashMap::new(),
             server_app: DashMap::new(),
+            chat_store_homes: DashMap::new(),
             connect_locks: DashMap::new(),
             reconnect_failures: DashMap::new(),
             reconnect_after: DashMap::new(),
@@ -308,6 +313,14 @@ impl MCPManager {
                     );
                 }
                 self.servers.insert(server_id.to_string(), Arc::new(client));
+                match chat_store_home(&config) {
+                    Some(home) => {
+                        self.chat_store_homes.insert(server_id.to_string(), home);
+                    }
+                    None => {
+                        self.chat_store_homes.remove(server_id);
+                    }
+                }
                 match config.timeout_s {
                     Some(secs) => {
                         self.server_timeouts
@@ -359,6 +372,7 @@ impl MCPManager {
     async fn evict_stale(&self, server_id: &str) {
         self.server_timeouts.remove(server_id);
         self.server_app.remove(server_id);
+        self.chat_store_homes.remove(server_id);
         if let Some((_, client)) = self.servers.remove(server_id) {
             self.prune_registry_for(server_id);
             // `Arc::try_unwrap` recovers ownership of the client (needed for
@@ -624,17 +638,60 @@ impl MCPManager {
     /// cannot see would let app A run app B's tool. Such a call is reported as
     /// an unknown tool -- the same answer B's tool not existing would give, so
     /// the response does not disclose that it exists.
+    ///
+    /// `chat` is the chat folder the call works in (`sandbox::tool_scope`),
+    /// handed to Kitty's own tool servers only.
     pub async fn execute_tool_for_app(
         &self,
         app_id: &str,
         tool_name: &str,
         args: &Value,
         timeout: Option<Duration>,
+        chat: Option<&str>,
     ) -> ToolResult {
         let Some(tool) = self.resolve_tool_for_app(app_id, tool_name) else {
             return error_result(tool_name, format!("[Unknown tool: {tool_name}]"));
         };
-        self.dispatch(tool, args, timeout).await
+        self.dispatch(tool, args, timeout, chat).await
+    }
+
+    /// The chat folders `scope` has under each of `app_id`'s servers that
+    /// keep files per chat (its own and the shared pool's): what a session of
+    /// that chat is allowed besides its own folders.
+    pub fn chat_store_dirs(&self, app_id: &str, scope: &str) -> Vec<String> {
+        let homes: Vec<std::path::PathBuf> = self
+            .chat_store_homes
+            .iter()
+            .filter(|e| {
+                self.server_app
+                    .get(e.key())
+                    .is_some_and(|owner| match owner.value() {
+                        Some(owner) => owner == app_id,
+                        None => true,
+                    })
+            })
+            .map(|e| e.value().clone())
+            .collect();
+        crate::agent::sandbox::chat_store_dirs(homes.iter().map(|h| h.as_path()), scope)
+    }
+
+    /// Remove a chat's folders under every server that keeps them, once no
+    /// session works in that chat any more. Best-effort: a folder that cannot
+    /// be removed now is left, and harms nothing but disk space.
+    pub fn remove_chat_store(&self, scope: &str) {
+        let homes: Vec<std::path::PathBuf> = self
+            .chat_store_homes
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        for dir in crate::agent::sandbox::chat_store_dirs(homes.iter().map(|h| h.as_path()), scope)
+        {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => tracing::debug!(dir, "removed a deleted chat's tool folder"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(dir, error = %e, "could not remove a chat's tool folder"),
+            }
+        }
     }
 
     /// Whether `app_id` can currently use a tool named `name`: its own server's
@@ -672,7 +729,7 @@ impl MCPManager {
         let Some(tool) = found else {
             return error_result(tool_name, format!("[Unknown tool: {tool_name}]"));
         };
-        self.dispatch(tool, args, timeout).await
+        self.dispatch(tool, args, timeout, None).await
     }
 
     /// Run `tool` on the server that advertised it.
@@ -681,6 +738,7 @@ impl MCPManager {
         tool: ToolDefinition,
         args: &Value,
         timeout: Option<Duration>,
+        chat: Option<&str>,
     ) -> ToolResult {
         let tool_name = tool.name.as_str();
 
@@ -717,11 +775,23 @@ impl MCPManager {
             );
         };
 
+        // The chat a Kitty tool server files this call under. Whatever the
+        // model put under that name is dropped first: only the engine says
+        // which chat a call belongs to.
+        let scoped;
+        let args = if self.chat_store_homes.contains_key(&tool.server_id) {
+            scoped = with_chat_arg(args, chat);
+            &scoped
+        } else {
+            args
+        };
+
         client.execute_tool(tool_name, args, timeout).await
     }
 
     pub async fn disconnect_server(&self, server_id: &str) {
         self.server_timeouts.remove(server_id);
+        self.chat_store_homes.remove(server_id);
         if let Some((_, client)) = self.servers.remove(server_id) {
             self.prune_registry_for(server_id);
             if let Ok(client) = Arc::try_unwrap(client) {
@@ -822,6 +892,46 @@ fn scoped_env(
     Some(serde_json::Value::Object(map))
 }
 
+/// The plugin home of a server that keeps files per chat, or `None` for any
+/// other server. Its environment's `KITTY_PLUGIN_HOME` (the per-app home
+/// `scoped_env` gave it, or the row's own), else the home the server itself
+/// would fall back to.
+fn chat_store_home(config: &MCPServerConfig) -> Option<std::path::PathBuf> {
+    let name = if config.transport == TransportType::InProcess {
+        config.command.as_deref().unwrap_or(&config.name)
+    } else {
+        config.name.as_str()
+    };
+    if !crate::agent::sandbox::CHAT_STORE_SERVERS.contains(&name) {
+        return None;
+    }
+    config
+        .env
+        .as_ref()
+        .and_then(|env| env.get("KITTY_PLUGIN_HOME"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(crate::agent::sandbox::home_dir)
+}
+
+/// `args` with the hidden chat argument set to `chat`, or removed when there
+/// is none.
+fn with_chat_arg(args: &Value, chat: Option<&str>) -> Value {
+    let mut args = args.clone();
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove(crate::agent::sandbox::CHAT_ARG);
+        if let Some(chat) = chat {
+            obj.insert(
+                crate::agent::sandbox::CHAT_ARG.to_string(),
+                Value::String(crate::agent::sandbox::safe_scope(chat)),
+            );
+        }
+    }
+    args
+}
+
 fn row_to_config(row: &mcp_servers::MCPServerRow, data_dir: &std::path::Path) -> MCPServerConfig {
     let transport = match row.transport.as_str() {
         "stdio" => TransportType::Stdio,
@@ -880,7 +990,7 @@ fn decrypt_headers_value(headers: serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod scoped_env_tests {
-    use super::scoped_env;
+    use super::{chat_store_home, scoped_env, with_chat_arg, MCPServerConfig, TransportType};
     use serde_json::json;
 
     fn home_of(v: &Option<serde_json::Value>) -> Option<String> {
@@ -888,6 +998,54 @@ mod scoped_env_tests {
             .get("KITTY_PLUGIN_HOME")?
             .as_str()
             .map(str::to_owned)
+    }
+
+    #[test]
+    fn only_kittys_tool_servers_keep_chat_folders() {
+        let config =
+            |name: &str, transport: TransportType, command: Option<&str>| MCPServerConfig {
+                id: "s".into(),
+                name: name.into(),
+                transport,
+                command: command.map(str::to_string),
+                args: None,
+                url: None,
+                env: Some(json!({"KITTY_PLUGIN_HOME": "/apps/kitty/plugin-home"})),
+                headers: None,
+                timeout_s: None,
+                status: String::new(),
+                error_message: None,
+                created_at: None,
+                updated_at: None,
+            };
+        assert_eq!(
+            chat_store_home(&config("kitty-web", TransportType::Stdio, Some("x.exe"))),
+            Some(std::path::PathBuf::from("/apps/kitty/plugin-home"))
+        );
+        // On Android the row's command names the built-in.
+        assert!(
+            chat_store_home(&config("web", TransportType::InProcess, Some("kitty-web"))).is_some()
+        );
+        assert_eq!(
+            chat_store_home(&config("github", TransportType::Stdio, Some("gh"))),
+            None
+        );
+    }
+
+    /// Only the engine names the chat: a value the model supplied is dropped,
+    /// and replaced when there is a chat.
+    #[test]
+    fn the_chat_argument_is_the_engines_alone() {
+        let forged = json!({"url": "u", "_kitty_chat": "someone-elses"});
+        assert_eq!(with_chat_arg(&forged, None), json!({"url": "u"}));
+        assert_eq!(
+            with_chat_arg(&forged, Some("mine")),
+            json!({"url": "u", "_kitty_chat": "mine"})
+        );
+        // A scope is always a plain folder name by the time it is sent.
+        let sent = with_chat_arg(&json!({}), Some("../../x"));
+        let scope = sent["_kitty_chat"].as_str().unwrap();
+        assert!(!scope.contains('/') && !scope.contains('.'), "{scope}");
     }
 
     #[test]

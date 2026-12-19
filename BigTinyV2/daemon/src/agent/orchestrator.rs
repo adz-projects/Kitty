@@ -598,6 +598,9 @@ impl Orchestrator {
                 meta[key] = v.clone();
             }
         }
+        // And the parent's chat folder for downloads, saved searches and the
+        // scratchpad, so what a delegate fetched is there for the chat.
+        crate::agent::sandbox::inherit_tool_scope(&parent_meta, &spec.parent_session_id, &mut meta);
         // The chosen host, not the raw pin. `choose_host` drops a model pin
         // together with its provider when the provider is ineligible, because a
         // model chosen *for* one provider is not meaningful at another.

@@ -15,4 +15,4 @@ pub use kitty_doc::tools::{excel, fs, image, pdf};
 
 // One cache directory for both crates: kitty-doc's document cache and this
 // crate's scrape/scratchpad tools must agree on where it is.
-pub use kitty_doc::tools::cache_dir;
+pub use kitty_doc::tools::{cache_dir, downloads_dir};

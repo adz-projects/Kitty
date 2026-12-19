@@ -48,16 +48,29 @@ fn base_dir() -> PathBuf {
 /// via `kitty-tools`' `lean_cache_view` without the two halves having to
 /// agree on a second location. Byte-identical to `kitty-tools`'
 /// `tools::cache_dir()`; keep them in step.
+///
+/// For a call the engine filed under a chat, that chat's own `downloads/`
+/// (`config::InProcessConfig::chat_dir`), the same folder kitty-tools' cache
+/// tools and kitty-wasm's `/cache` use; the shared folder only otherwise.
 pub fn cache_dir() -> PathBuf {
-    base_dir().join(".cache").join("lean-goose-mcp")
+    match crate::config::current().chat_dir() {
+        Some(chat) => chat.join("downloads"),
+        None => base_dir().join(".cache").join("lean-goose-mcp"),
+    }
 }
 
 /// Sibling to the tool cache dir, not inside it — so a future cache-clear
 /// tool can never delete an in-flight search offload. Mirrors the Python
 /// constant `SEARCH_STORE_DIR` (`~/.cache/kitty-search-offload`) exactly, so
 /// a mixed Python/Rust install shares one store.
+///
+/// For a call filed under a chat, that chat's own `searches/`: a search is
+/// read back only by the chat that ran it.
 pub fn search_store_dir() -> PathBuf {
-    base_dir().join(".cache").join("kitty-search-offload")
+    match crate::config::current().chat_dir() {
+        Some(chat) => chat.join("searches"),
+        None => base_dir().join(".cache").join("kitty-search-offload"),
+    }
 }
 
 #[cfg(test)]

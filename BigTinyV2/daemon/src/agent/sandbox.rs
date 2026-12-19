@@ -12,34 +12,99 @@ static HAS_DRIVE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z]:").unwrap
 /// `src/bin/bigtiny_daemon.rs`) via `Agent`/`AgentLoop`, not this constant.
 pub const CACHE_DIR: &str = "~/.bigtiny";
 
-/// Directory where kitty-web's `lean_web_search` offloads full result sets
-/// (`search-<id>.json`) and `lean_web_scrape` caches downloaded PDFs. Both
-/// live under the user's home `.cache`, which is *outside* a session's
-/// chat_dir/`cache_dir`/cwd — so without an explicit allowance the model
-/// reaching for those files with a path-arg tool (`lean_file_read`) would be
-/// force-escalated to a human approval every time. These are app-owned cache
-/// dirs (Kitty's own bundled plugins wrote the files, on a predictable fixed
-/// path), so reads there are always legitimate; treat them like the data-root
-/// `cache_dir`. Both constants must stay in sync with kitty-web's
-/// `search_store_dir`/`scrape::cache_dir`.
-pub const SEARCH_OFFLOAD_DIR: &str = ".cache/kitty-search-offload";
-pub const LEAN_CACHE_DIR: &str = ".cache/lean-goose-mcp";
+/// Kitty's tool servers that keep files for a chat: kitty-web's downloads and
+/// saved searches, kitty-tools' cache tools and scratchpad, and what
+/// kitty-wasm opens to Python at `/cache`.
+///
+/// These used to share one folder per app (`.cache/lean-goose-mcp`,
+/// `.cache/kitty-search-offload`, `.cache/kitty-tools-scratchpad` under the
+/// plugin home), and every session was allowed all of it and the whole data
+/// root besides: a chat could list, read or delete another chat's downloads,
+/// and another app's. Each chat now has a folder of its own,
+/// `<plugin home>/.cache/kitty-chats/<scope>/`, which only it is allowed
+/// ([`chat_store_dirs`]), and the engine names the chat on every call to these
+/// servers through a hidden argument ([`CHAT_ARG`]), the way it names the
+/// session for the memory tools.
+pub const CHAT_STORE_SERVERS: [&str; 3] = ["kitty-tools", "kitty-web", "kitty-wasm"];
 
-/// Where `lean_scratchpad_set`/`lean_scratchpad_delete` actually write.
-///
-/// Deliberately a sibling of `LEAN_CACHE_DIR` rather than a child, because
-/// `lean_cache_clear` must not be able to wipe the scratchpad — see
-/// `kitty-tools`' `scratchpad::new_scratch_path`, which this must stay in sync
-/// with.
-///
-/// That sibling placement is also why this was missing here: it sits outside
-/// `LEAN_CACHE_DIR`'s subtree, so the scratchpad allowance came from nowhere.
-/// Both scratchpad tools are in `WRITE_TOOL_NAMES`, so a write there should
-/// have been hard-denied on every call; it only worked because their arguments
-/// are `key`/`value` with no path-shaped key, which makes
-/// `extract_candidate_paths` return nothing and `check_containment` fail open.
-/// Under `sandbox_strict = true` the same code denies every scratchpad write.
-pub const SCRATCHPAD_DIR: &str = ".cache/kitty-tools-scratchpad";
+/// The hidden argument carrying the chat's scope to [`CHAT_STORE_SERVERS`].
+/// Set at dispatch, after approval and display, so the model never sees it,
+/// and any value the model supplies is removed first.
+pub const CHAT_ARG: &str = "_kitty_chat";
+
+/// Where under a server's plugin home the chats' folders are. Each server
+/// builds the same path from its own home; keep them in step.
+pub const CHAT_STORES_DIR: &str = ".cache/kitty-chats";
+
+/// Session metadata naming the chat whose folder a session works in, when it
+/// is not the session itself: a specialist's, a cartridge stage's or a
+/// branch's session works in the folder of the chat it was made for.
+pub const TOOL_SCOPE_KEY: &str = "tool_scope";
+
+/// The chat folder a session works in: its `tool_scope`, else its own id.
+pub fn tool_scope(metadata: &Value, session_id: &str) -> String {
+    let raw = metadata
+        .get(TOOL_SCOPE_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id);
+    safe_scope(raw)
+}
+
+/// `raw` as a folder name: kept when it is 1 to 64 ASCII letters, digits,
+/// `-` or `_` (every session id is), else a stable hash of it. The servers
+/// accept exactly that alphabet and length.
+pub fn safe_scope(raw: &str) -> String {
+    let ok = !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        return raw.to_string();
+    }
+    // FNV-1a: stable across builds, unlike `DefaultHasher`.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("h{h:016x}")
+}
+
+/// The metadata a session made for another's chat gets, so it works in that
+/// chat's folder: the parent's own `tool_scope` when it has one, else the
+/// parent itself.
+pub fn inherit_tool_scope(parent_meta: &Value, parent_id: &str, child_meta: &mut Value) {
+    if let Some(obj) = child_meta.as_object_mut() {
+        obj.insert(
+            TOOL_SCOPE_KEY.to_string(),
+            Value::String(tool_scope(parent_meta, parent_id)),
+        );
+    }
+}
+
+/// The chat folders for `scope` under each of `homes` (the plugin homes of
+/// the app's [`CHAT_STORE_SERVERS`]), with `/` separators.
+pub fn chat_store_dirs<'a>(
+    homes: impl IntoIterator<Item = &'a std::path::Path>,
+    scope: &str,
+) -> Vec<String> {
+    let scope = safe_scope(scope);
+    let mut out: Vec<String> = Vec::new();
+    for home in homes {
+        let dir = home
+            .join(CHAT_STORES_DIR)
+            .join(&scope)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
 
 fn norm(path: &str) -> String {
     let mut p = path.replace('\\', "/");
@@ -319,12 +384,12 @@ pub fn check_containment(args: &Value, allowed_dirs: &[String], strict: bool) ->
 /// doc comment in `kitty-tools`' `paths.rs`, which resolves `home_dir()` in
 /// exactly this order). Without checking it here too, this function and
 /// `kitty-tools::paths::home_dir` disagreed about where "home" was on
-/// Android — the cache dir `scratch_allowance` builds below never matched the
+/// Android — the cache dir the engine allowed never matched the
 /// directory `kitty-tools` actually writes its cache under
 /// (`~/.cache/lean-goose-mcp`), so every read of the daemon's own cached
 /// scrape/search files failed containment and was force-escalated to a human
 /// approval, on every single call.
-fn home_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
     // A closure, not the bare `std::env::var_os` function item: that's
     // generic over `K: AsRef<OsStr>`, and rustc can't unify it with the
     // `impl Fn(&str) -> _` this function wants for every lifetime (a known
@@ -347,41 +412,6 @@ fn resolve_home(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std:
         .into_iter()
         .find_map(|key| env(key).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty())))
         .map(std::path::PathBuf::from)
-}
-
-/// Add the permissions-free "always reachable" working set: the app-owned
-/// cache dirs, under the user's home, that the daemon's own bundled plugins
-/// write to. These are appended to the allowed set for *every* session so tools
-/// (and the model reaching for their files with a path-arg read) never hit an
-/// approval just for touching scratch storage those plugins manage.
-///
-/// The OS temp directory is deliberately **not** here. It used to be, on the
-/// theory that tools scratch there — but no production kitty-tools path does
-/// (`std::env::temp_dir()` appears only in its `#[cfg(test)]` blocks, and
-/// `doc_store::write_atomic` writes its temp file same-dir precisely to avoid a
-/// cross-filesystem rename). So the grant covered nothing we do while handing
-/// the model read/write over every other process's temp files, which on a
-/// shared machine is other people's data.
-fn scratch_allowance() -> Vec<String> {
-    let mut dirs = Vec::new();
-    if let Some(home) = home_dir() {
-        dirs.push(
-            home.join(SEARCH_OFFLOAD_DIR)
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
-        dirs.push(
-            home.join(LEAN_CACHE_DIR)
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
-        dirs.push(
-            home.join(SCRATCHPAD_DIR)
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
-    }
-    dirs
 }
 
 /// The effective allowed-directory set for a session.
@@ -592,13 +622,19 @@ fn qualify_sandbox_args(tool_name: &str, args: &mut Value, cwd: &str) -> bool {
     changed
 }
 
-pub fn allowed_dirs_for_session(metadata: &Value, cache_dir: &str) -> Vec<String> {
+///
+/// `chat_stores` is the session's own chat folder under each of Kitty's tool
+/// servers ([`chat_store_dirs`]). The engine's data root used to be here
+/// instead, and with it every app's plugin home: each session could read and
+/// write every other chat's and app's downloads, saved searches and
+/// scratchpad, and the engine's logs, without asking.
+pub fn allowed_dirs_for_session(metadata: &Value, chat_stores: &[String]) -> Vec<String> {
     let mut dirs = Vec::new();
 
     if let Some(chat_dir) = metadata.get("chat_dir").and_then(|v| v.as_str()) {
         dirs.push(chat_dir.to_string());
     }
-    dirs.push(cache_dir.to_string());
+    dirs.extend(chat_stores.iter().cloned());
 
     // The session's working directory is always writable. This used to be
     // gated on `metadata.mode == "agentic"`, but the chat/agent mode was
@@ -649,8 +685,6 @@ pub fn allowed_dirs_for_session(metadata: &Value, cache_dir: &str) -> Vec<String
             }
         }
     }
-
-    dirs.extend(scratch_allowance());
 
     // Normalised and de-duplicated. `cwd` is almost always also `chat_dir`, and
     // a folder can be both the working directory and an attachment, so the raw
@@ -819,9 +853,10 @@ mod tests {
             "chat_dir": "/home/user/chat",
             "cwd": "/home/user/work"
         });
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let store = "/apps/kitty/plugin-home/.cache/kitty-chats/s1".to_string();
+        let dirs = allowed_dirs_for_session(&metadata, std::slice::from_ref(&store));
         assert!(dirs.contains(&"/home/user/chat".to_string()));
-        assert!(dirs.contains(&"~/.bigtiny".to_string()));
+        assert!(dirs.contains(&store));
         assert!(
             dirs.contains(&"/home/user/work".to_string()),
             "cwd must be writable regardless of mode, got {dirs:?}"
@@ -829,9 +864,9 @@ mod tests {
     }
 
     #[test]
-    fn test_allowed_dirs_include_the_app_cache_dirs_but_not_os_temp() {
+    fn test_allowed_dirs_hold_neither_os_temp_nor_shared_caches() {
         let metadata = json!({"chat_dir": "/home/user/chat"});
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let dirs = allowed_dirs_for_session(&metadata, &[]);
 
         // The OS temp dir is NOT granted. Nothing in kitty-tools writes there
         // outside its own tests, so the grant covered none of our own work
@@ -841,45 +876,61 @@ mod tests {
             !dirs.contains(&temp),
             "the OS temp dir must not be granted wholesale, got {dirs:?}"
         );
+        // Nor any folder every chat shares.
+        assert!(
+            !dirs.iter().any(|d| d.contains(".cache/")),
+            "no shared cache may be granted, got {dirs:?}"
+        );
+        assert_eq!(dirs, vec!["/home/user/chat".to_string()]);
+    }
 
-        if let Some(home) = home_dir() {
-            let offload = home
-                .join(SEARCH_OFFLOAD_DIR)
-                .to_string_lossy()
-                .replace('\\', "/");
+    /// A chat reaches its own downloads and searches, and no other chat's.
+    #[test]
+    fn a_chat_reaches_its_own_folder_and_no_other() {
+        let homes = [std::path::Path::new("/apps/kitty/plugin-home")];
+        let mine = chat_store_dirs(homes, "chat-a");
+        assert_eq!(
+            mine,
+            vec!["/apps/kitty/plugin-home/.cache/kitty-chats/chat-a"]
+        );
+        let dirs = allowed_dirs_for_session(&json!({"chat_dir": "/c"}), &mine);
+        assert!(path_within_any(
+            &dirs,
+            "/apps/kitty/plugin-home/.cache/kitty-chats/chat-a/downloads/x.pdf"
+        ));
+        for other in [
+            "/apps/kitty/plugin-home/.cache/kitty-chats/chat-b/downloads/x.pdf",
+            "/apps/kitty/plugin-home/.cache/kitty-chats/chat-a2/downloads/x.pdf",
+            "/apps/kitty/plugin-home/.cache/lean-goose-mcp/x.pdf",
+            "/apps/bacon/plugin-home/.cache/kitty-chats/chat-a/downloads/x.pdf",
+        ] {
             assert!(
-                dirs.contains(&offload),
-                "search offload dir must be allowed"
+                !path_within_any(&dirs, other),
+                "{other} must not be allowed"
             );
-            let lean = home
-                .join(LEAN_CACHE_DIR)
-                .to_string_lossy()
-                .replace('\\', "/");
-            assert!(dirs.contains(&lean), "lean cache dir must be allowed");
         }
     }
 
     #[test]
-    fn test_search_offload_files_resolve_inside_allowed_dirs() {
-        // Regression: the model reaching for a search result file (written by
-        // kitty-web's lean_web_search to ~/.cache/kitty-search-offload) with a
-        // path-arg read tool must NOT trip containment -> approval.
-        let Some(home) = home_dir() else {
-            eprintln!("no home dir in this env; skipping");
-            return;
-        };
-        let offload_file = home
-            .join(SEARCH_OFFLOAD_DIR)
-            .join("search-abc123.json")
-            .to_string_lossy()
-            .replace('\\', "/");
+    fn a_session_works_in_its_parents_chat_folder() {
+        assert_eq!(tool_scope(&json!({}), "root-1"), "root-1");
+        let mut child = json!({"cwd": "/c"});
+        inherit_tool_scope(&json!({}), "root-1", &mut child);
+        assert_eq!(tool_scope(&child, "child-9"), "root-1");
+        // A grandchild (a branch of a branch) keeps the original chat.
+        let mut grandchild = json!({});
+        inherit_tool_scope(&child, "child-9", &mut grandchild);
+        assert_eq!(tool_scope(&grandchild, "g-3"), "root-1");
+    }
 
-        let metadata = json!({"chat_dir": "/home/user/chat"});
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
-        assert!(
-            path_within_any(&dirs, &offload_file),
-            "{offload_file} not allowed"
-        );
+    #[test]
+    fn a_scope_is_always_a_plain_folder_name() {
+        assert_eq!(safe_scope("3f2a-b_c"), "3f2a-b_c");
+        for raw in ["../x", "a/b", "C:\\x", "", &"x".repeat(65)] {
+            let s = safe_scope(raw);
+            assert!(s.starts_with('h') && s.len() == 17, "{raw:?} -> {s}");
+        }
+        assert_eq!(safe_scope("../x"), safe_scope("../x"), "stable");
     }
 
     #[test]
@@ -1144,38 +1195,6 @@ mod tests {
         );
     }
 
-    /// The scratchpad lives *beside* `LEAN_CACHE_DIR`, not inside it (so
-    /// `lean_cache_clear` cannot wipe it), which is exactly why it was missing
-    /// from the allowed set.
-    ///
-    /// This is not a theoretical gap: `lean_scratchpad_set` and
-    /// `lean_scratchpad_delete` are both in `WRITE_TOOL_NAMES`, so a write
-    /// there is supposed to be hard-denied unless contained. It only ever
-    /// worked because those tools take `key`/`value` and no path-shaped
-    /// argument, so `extract_candidate_paths` finds nothing and containment
-    /// fails open — and under `sandbox_strict` the same code denies every
-    /// scratchpad write instead.
-    #[test]
-    fn test_scratchpad_writes_are_inside_the_allowed_set() {
-        let Some(home) = home_dir() else {
-            eprintln!("no home dir in this env; skipping");
-            return;
-        };
-        let scratch_file = home
-            .join(SCRATCHPAD_DIR)
-            .join("scratchpad.json")
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let metadata = json!({"chat_dir": "/home/user/chat"});
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
-        assert!(
-            path_within_any(&dirs, &scratch_file),
-            "{scratch_file} not allowed; scratchpad writes would rely on \
-             containment failing open"
-        );
-    }
-
     /// Switching the working folder adds, never revokes. A model mid-task in
     /// the first folder must not silently lose it when the user points the pill
     /// somewhere else.
@@ -1186,7 +1205,7 @@ mod tests {
             "cwd": "/home/user/second",
             "working_dirs": ["/home/user/first", "/home/user/second"],
         });
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let dirs = allowed_dirs_for_session(&metadata, &[]);
         assert!(
             path_within_any(&dirs, "/home/user/first/notes.md"),
             "the previous working folder must stay reachable, got {dirs:?}"
@@ -1203,7 +1222,7 @@ mod tests {
             "chat_dir": "/home/user/chat",
             "attached_paths": ["/home/user/docs/report.pdf"],
         });
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let dirs = allowed_dirs_for_session(&metadata, &[]);
         assert!(path_within_any(&dirs, "/home/user/docs/report.pdf"));
         assert!(
             !path_within_any(&dirs, "/home/user/docs/private.pdf"),
@@ -1219,7 +1238,7 @@ mod tests {
             "chat_dir": "/home/user/chat",
             "attached_paths": ["/home/user/project"],
         });
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let dirs = allowed_dirs_for_session(&metadata, &[]);
         assert!(path_within_any(&dirs, "/home/user/project/src/main.rs"));
     }
 
@@ -1235,7 +1254,7 @@ mod tests {
             "working_dirs": ["/home/user/chat"],
             "attached_paths": ["/home/user/chat"],
         });
-        let dirs = allowed_dirs_for_session(&metadata, "~/.bigtiny");
+        let dirs = allowed_dirs_for_session(&metadata, &[]);
         let chat_entries = dirs
             .iter()
             .filter(|d| d.contains("/home/user/chat"))

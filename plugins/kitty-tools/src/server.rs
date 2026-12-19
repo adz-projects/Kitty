@@ -289,8 +289,7 @@ pub struct CacheFilenameRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScratchpadSetRequest {
     /// Short identifier to store this value under. Reusing a key overwrites
-    /// it. The scratchpad is shared across every chat, so prefix keys with
-    /// something specific to the task you are working on.
+    /// it. The scratchpad belongs to this chat alone.
     pub key: String,
     /// The value to remember. Survives restarts and crashes, so this is the
     /// place to record progress on a long task — which items are done, what
@@ -1493,14 +1492,56 @@ impl ServerHandler for KittyToolsServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        // The chat the engine filed this call under, out of the arguments
+        // and into the call's configuration.
+        let mut request = request;
+        let config = self
+            .config
+            .for_chat(crate::config::take_chat(&mut request.arguments));
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        crate::config::scope(self.config.clone(), self.tool_router.call(tcc)).await
+        crate::config::scope(config, self.tool_router.call(tcc)).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::config::InProcessConfig;
+
+    /// Two chats in one process: neither sees the other's scratchpad or
+    /// downloads (`config::take_chat`, `InProcessConfig::chat_dir`).
+    #[tokio::test]
+    async fn two_chats_keep_their_own_scratchpad_and_downloads() {
+        use crate::config::scope;
+        use crate::tools::{cache, scratchpad};
+        use std::sync::Arc;
+
+        let home = std::env::temp_dir().join(format!("kt-chats-{}", std::process::id()));
+        let base = Arc::new(InProcessConfig {
+            plugin_home: Some(home.clone()),
+            ..Default::default()
+        });
+        let a = base.for_chat(Some("chat-a".into()));
+        let b = base.for_chat(Some("chat-b".into()));
+
+        scope(a.clone(), async {
+            scratchpad::scratchpad_set("plan", "chat a's notes")
+        })
+        .await;
+        let in_b = scope(b.clone(), async { scratchpad::scratchpad_get("plan") }).await;
+        assert!(!in_b.contains("chat a's notes"), "{in_b}");
+        let in_a = scope(a.clone(), async { scratchpad::scratchpad_get("plan") }).await;
+        assert!(in_a.contains("chat a's notes"), "{in_a}");
+
+        let downloads = a.chat_dir().unwrap().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("report.csv"), "x").unwrap();
+        let listed_a = scope(a, async { cache::cache_list() }).await;
+        let listed_b = scope(b, async { cache::cache_list() }).await;
+        assert!(listed_a.contains("report.csv"), "{listed_a}");
+        assert!(!listed_b.contains("report.csv"), "{listed_b}");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// Two servers in one process, configured differently, each advertise
     /// their own tool surface - the in-process case, where the environment

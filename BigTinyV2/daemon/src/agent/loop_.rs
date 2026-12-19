@@ -1719,8 +1719,10 @@ pub struct AgentLoop {
     /// Shared daemon-wide recall counters (see `Agent::preflight`).
     preflight: Arc<PreflightCounters>,
     max_concurrent_tool_calls: usize,
-    /// BigTiny's own app-data directory — always allowed regardless of mode
-    /// (`sandbox::allowed_dirs_for_session`'s `cache_dir` param). Threaded
+    /// BigTiny's own app-data directory, where the grants file for Kitty's
+    /// tool servers is written and whose key and databases no tool may touch
+    /// (`sandbox::daemon_internal_path`). No longer allowed to every session:
+    /// it holds every app's plugin home. Threaded
     /// through from `RunOptions::data_dir` rather than using
     /// `sandbox::CACHE_DIR` directly, so it respects `BIGTINY_DATA_DIR` /
     /// Kitty's consolidated data root instead of always being `~/.bigtiny`.
@@ -1748,6 +1750,10 @@ pub struct AgentLoop {
     /// re-warns.
     provider_mismatch_warned: Arc<DashMap<String, ()>>,
     workspace_snapshots: Arc<DashMap<String, (String, String)>>,
+    /// The chat folder each session of this turn works in
+    /// (`sandbox::tool_scope`), set where the allowed set is built and handed
+    /// to Kitty's tool servers with every call.
+    chat_scopes: DashMap<String, String>,
     background_tasks: Arc<DashMap<String, Vec<tokio::task::AbortHandle>>>,
     /// The tool names this turn may call, or `None` for "everything the
     /// owning app can see" — the ordinary chat case.
@@ -1942,6 +1948,7 @@ impl AgentLoop {
             memorabilia,
             provider_mismatch_warned,
             workspace_snapshots,
+            chat_scopes: DashMap::new(),
             background_tasks,
             tool_allow: None,
             specialists_off: false,
@@ -2080,7 +2087,15 @@ impl AgentLoop {
             .and_then(|v| v.as_str())
             .filter(|m| !m.trim().is_empty());
 
-        let allowed_dirs = allowed_dirs_for_session(&metadata, &self.cache_dir);
+        // The chat's own folder under Kitty's tool servers, and nothing that
+        // other chats share (`sandbox::CHAT_STORE_SERVERS`).
+        let chat_scope = crate::agent::sandbox::tool_scope(&metadata, session_id);
+        let chat_stores = match self.app_scope(session_id).await.0 {
+            Some(app_id) => self.mcp.chat_store_dirs(&app_id, &chat_scope),
+            None => Vec::new(),
+        };
+        self.chat_scopes.insert(session_id.to_string(), chat_scope);
+        let allowed_dirs = allowed_dirs_for_session(&metadata, &chat_stores);
         // Hand the same set to the bundled stdio tool servers.
         //
         // Those enforce a boundary of their own as defense-in-depth, and it is
@@ -6468,12 +6483,17 @@ Revise what you                          proposed accordingly and call {tool_nam
         } else {
             tool_args
         };
+        let chat_scope = self
+            .chat_scopes
+            .get(session_id)
+            .map(|s| s.value().clone())
+            .unwrap_or_else(|| crate::agent::sandbox::safe_scope(session_id));
         // Dispatch through the caller's own view of the registry, so a tool
         // name shadowed across apps resolves to *this* app's server -- and a
         // name only another app has resolves to nothing.
         let result = self
             .mcp
-            .execute_tool_for_app(&caller_app, &tool_name, &tool_args, None)
+            .execute_tool_for_app(&caller_app, &tool_name, &tool_args, None, Some(&chat_scope))
             .await;
 
         let output = if result.is_error {

@@ -234,6 +234,15 @@ pub async fn delete_session(
     // and -- worse -- `GET /api/chat/{id}/stream` with a `Last-Event-ID` could
     // still replay a deleted conversation's events back to a client.
     state.replay.forget(&id);
+    // The chat folder this session worked in, read before the row goes.
+    let chat_scope = sessions::get_session(&state.db, &id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.metadata)
+        .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+        .map(|m| crate::agent::sandbox::tool_scope(&m, &id))
+        .unwrap_or_else(|| crate::agent::sandbox::safe_scope(&id));
     match sessions::delete_session_for_app(&state.db, &id, &identity.app_id).await {
         // `delete_session` returns the affected row count, and discarding it
         // meant a DELETE that matched nothing still answered `{"ok": true}` —
@@ -249,6 +258,17 @@ pub async fn delete_session(
             let plugins = state.plugins.clone();
             let memorabilia = state.memorabilia.clone();
             let app_id = identity.app_id.clone();
+            // Its downloads, saved searches and scratchpad go too, once no
+            // session (a branch, a delegate) still works in that chat.
+            let db = state.db.clone();
+            let mcp = state.mcp.clone();
+            tokio::spawn(async move {
+                match sessions::tool_scope_in_use(&db, &chat_scope).await {
+                    Ok(false) => mcp.remove_chat_store(&chat_scope),
+                    Ok(true) => {}
+                    Err(e) => tracing::warn!("could not check chat folder {chat_scope}: {e}"),
+                }
+            });
             tokio::spawn(async move {
                 if let Some(p) = plugins.pathway_for(&app_id).await {
                     if let Err(e) = p.db.forget_session(&id).await {
@@ -685,7 +705,16 @@ pub async fn fork_session(
         return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Some(meta) = &source.metadata {
-        if let Err(e) = sessions::update_session_config(&state.db, &new_id, meta).await {
+        // The branch's history names the files the chat downloaded, so it
+        // works in the same chat folder.
+        let meta = match serde_json::from_str::<Value>(meta) {
+            Ok(mut parsed) => {
+                crate::agent::sandbox::inherit_tool_scope(&parsed.clone(), &id, &mut parsed);
+                parsed.to_string()
+            }
+            Err(_) => meta.clone(),
+        };
+        if let Err(e) = sessions::update_session_config(&state.db, &new_id, &meta).await {
             tracing::warn!("failed to copy metadata into forked session {new_id}: {e}");
         }
     }

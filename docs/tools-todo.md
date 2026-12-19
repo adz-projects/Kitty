@@ -123,6 +123,8 @@ search was called 2,308 times and file reads 264.
 - **One scratchpad for every chat.** Keys from all chats, schedules and delegates share one JSON file
   (`~/.cache/kitty-tools-scratchpad`), so one chat can read or overwrite another's notes; the description asks
   the model to prefix keys to avoid it. It is the only memory a model can write that the user never sees.
+  **Fixed 2026-12-18:** each chat has its own scratchpad, downloads and saved searches
+  (`docs/PLUGINS.md`, "Each chat's tool files").
 - **Each chat already has a folder.** Notes for a long task fit in a file there (`lean_file_append`, whose
   description already calls it the tool for a running log), are kept per chat, and can be opened by the
   user.

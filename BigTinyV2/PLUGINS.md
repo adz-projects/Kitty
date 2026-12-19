@@ -81,8 +81,10 @@ one environment, so this cannot work there — but Android hosts exactly one app
 so process-global *is* app-scoped. That is a platform difference, not deferred
 work.
 
-The content-addressed download cache (`~/.cache/lean-goose-mcp`) stays shared
-on both platforms: it is keyed by content, so sharing it is safe and useful.
+Within an app, each chat keeps its own downloads, saved searches and
+scratchpad, in `<plugin home>/.cache/kitty-chats/<chat>/`: sharing them let
+one chat list, read and delete another's (`docs/PLUGINS.md`, "Each chat's tool
+files"). The extracted-document cache stays per app.
 
 ## Android packaging
 

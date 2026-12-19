@@ -177,7 +177,8 @@ binaries still match their source (CI runs it). Full detail in
   handle and an edited one can never be served a stale extraction.
 - **`kitty-web`** — same registration pattern. `lean_web_scrape` (which also
   **downloads** a URL that returns a document — pdf, docx, xlsx, csv, txt, md,
-  json, xml, yaml — to the shared cache and hands back `cached_path`), and
+  json, xml, yaml — to the chat's own downloads folder and hands back
+  `cached_path`), and
   `lean_web_search` / `lean_web_search_read_chunk`: Brave per query when a
   Brave key is configured (off by default; needs the web server on),
   otherwise **Firecrawl's search** (`firecrawl.rs`) with a relevant
@@ -219,10 +220,20 @@ binaries still match their source (CI runs it). Full detail in
   filesystem beyond explicit mounts. Python gets the chat's folder at `/work`
   (the engine fills in `workspace` with the session's working directory, and
   refuses one outside the session's folders: `agent/sandbox.rs`,
-  `SANDBOX_TOOLS`) and, read-only, the web tools' download cache at `/cache`;
+  `SANDBOX_TOOLS`) and, read-only, the chat's own downloads at `/cache`;
   the harness maps those folders' host paths to their mounts, so a path read
   from another tool works as written. Its CPython guest is bundled on Windows;
   on Android it downloads once on first use.
+
+**Each chat keeps its own tool files.** kitty-web's downloads and saved
+searches, kitty-tools' cache tools and scratchpad, and Python's `/cache` live
+in `<plugin home>/.cache/kitty-chats/<chat>/`, and a session is allowed only
+its own chat's folder (never the engine's data folder or another chat's). The
+engine names the chat on every call to these three servers with a hidden
+`_kitty_chat` argument, added at dispatch (`agent/sandbox.rs`,
+`CHAT_STORE_SERVERS`); specialists, cartridge stages and branches work in the
+chat's folder (`tool_scope` metadata), and it is removed when the last session
+working in it is deleted. The extracted-document cache stays per app.
 
 On Android the three MCP servers are configured through an explicit
 `InProcessConfig` (grants, plugin home, keys), never the process environment.

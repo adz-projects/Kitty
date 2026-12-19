@@ -10,7 +10,7 @@
 
 use crate::envelope::{error_response, success_response};
 use crate::paths::path_within_allowed;
-use crate::tools::cache_dir;
+use crate::tools::downloads_dir;
 use serde_json::json;
 
 /// Cap on `cache_view`'s `read_to_string` — a cached file past this is read
@@ -72,7 +72,7 @@ fn ensure_within_home(file_path: &std::path::Path) -> Option<String> {
 }
 
 pub fn cache_list() -> String {
-    let dir = cache_dir();
+    let dir = downloads_dir();
     if !dir.exists() {
         return success_response(json!([]), None, false, None);
     }
@@ -97,7 +97,7 @@ pub fn cache_list() -> String {
 }
 
 pub fn cache_view(filename: &str) -> String {
-    cache_view_in(cache_dir(), filename)
+    cache_view_in(downloads_dir(), filename)
 }
 
 /// Split for testability — `cache_view` uses the process-global cache dir;
@@ -171,7 +171,7 @@ pub fn cache_delete(filename: &str) -> String {
             None,
         );
     }
-    let file_path = cache_dir().join(filename);
+    let file_path = downloads_dir().join(filename);
     if let Some(err) = ensure_within_home(&file_path) {
         return err;
     }
@@ -195,7 +195,7 @@ pub fn cache_delete(filename: &str) -> String {
 }
 
 pub fn cache_clear() -> String {
-    cache_clear_in(cache_dir(), std::time::SystemTime::now())
+    cache_clear_in(downloads_dir(), std::time::SystemTime::now())
 }
 
 fn cache_clear_in(dir: std::path::PathBuf, now: std::time::SystemTime) -> String {

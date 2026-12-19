@@ -295,8 +295,9 @@ each crate derives its own directories.
 
 ```
 paths::home_dir()  ->  KITTY_PLUGIN_HOME, else USERPROFILE, else HOME, else dirs::home_dir
-cache_dir()        ->  <home>/.cache/lean-goose-mcp        (kitty-tools, kitty-web)
-search_store_dir() ->  <home>/.cache/kitty-search-offload
+cache_dir()        ->  <home>/.cache/lean-goose-mcp        (extracted documents; downloads without a chat)
+chat_dir()         ->  <home>/.cache/kitty-chats/<chat>    (a chat's downloads/, searches/, scratchpad/)
+search_store_dir() ->  <chat dir>/searches, else <home>/.cache/kitty-search-offload
 guest::data_dir()  ->  KITTY_WASM_DATA_DIR, else <home>/.kitty-wasm
 guest::run_dir()   ->  <data dir>/run                      (replaces std::env::temp_dir)
 ```

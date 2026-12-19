@@ -53,11 +53,15 @@ pub fn home_dir() -> Option<PathBuf> {
     crate::config::current().plugin_home.clone()
 }
 
-/// Where kitty-web and kitty-tools keep the files they download (a scrape's
-/// `cached_path`), opened read-only to Python at `/cache`. The same path as
-/// their `cache_dir()`; keep them in step.
+/// What the chat this call belongs to downloaded (a scrape's
+/// `cached_path`), opened read-only to Python at `/cache`: that chat's own
+/// `downloads/`, the folder kitty-web saves into and kitty-tools' cache tools
+/// list. `None` when the engine named no chat. The folder every chat shares
+/// is never opened: it holds the other chats' downloads too.
 pub fn download_cache_dir() -> Option<PathBuf> {
-    home_dir().map(|home| home.join(".cache").join("lean-goose-mcp"))
+    crate::config::current()
+        .chat_dir()
+        .map(|chat| chat.join("downloads"))
 }
 
 /// The resolution order itself, taking its environment as a parameter so it

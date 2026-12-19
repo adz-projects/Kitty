@@ -657,7 +657,9 @@ impl Runner {
         sessions::create_session_for_app(&self.pool, &id, &name, &row.app_id)
             .await
             .map_err(|e| e.to_string())?;
-        let meta = stage_config(cartridge, stage, chat_meta, &row.id);
+        let mut meta = stage_config(cartridge, stage, chat_meta, &row.id);
+        // The chat's folder for what the stage downloads and searches.
+        crate::agent::sandbox::inherit_tool_scope(chat_meta, &row.session_id, &mut meta);
         sessions::update_session_config(&self.pool, &id, &meta.to_string())
             .await
             .map_err(|e| e.to_string())?;

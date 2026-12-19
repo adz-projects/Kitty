@@ -378,6 +378,26 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<u64, 
     Ok(result.rows_affected())
 }
 
+/// Whether any session still works in the chat folder `scope`
+/// (`agent::sandbox::tool_scope`): the session it is named after, or one
+/// whose `tool_scope` names it. A row whose metadata is not JSON is skipped
+/// rather than failing the whole query.
+pub async fn tool_scope_in_use(pool: &SqlitePool, scope: &str) -> Result<bool, StorageError> {
+    let row: (i64,) = sqlx::query_as(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM sessions
+               WHERE id = ?
+                  OR CASE WHEN json_valid(metadata)
+                          THEN json_extract(metadata, '$.tool_scope') END = ?
+           )"#,
+    )
+    .bind(scope)
+    .bind(scope)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0 != 0)
+}
+
 pub async fn update_session_name(
     pool: &SqlitePool,
     session_id: &str,

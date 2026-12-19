@@ -140,6 +140,39 @@ follows the same recipe: give it a `[lib]` target with its own
 add one match arm to `mcp::builtin::connect` — nothing in `mcp::manager`,
 `mcp::client`, or the DB schema needs to change.
 
+## Each chat's tool files
+
+kitty-web, kitty-tools and kitty-wasm keep what they make for a chat in a
+folder of that chat's own, under the plugin home the engine gives each app:
+
+```
+<plugin home>/.cache/kitty-chats/<chat>/
+    downloads/    lean_web_scrape's cached files; the cache tools; Python's /cache
+    searches/     lean_web_search's saved result sets
+    scratchpad/   the scratchpad tools' file
+```
+
+`<chat>` is the session's `tool_scope` metadata, else its own id: a
+specialist, a cartridge stage and a branch work in the folder of the chat
+they were made for. The engine sends it as a hidden argument, `_kitty_chat`,
+on every call to these three servers (and to no other), after approval and
+display; a value the model supplies is removed first, and the servers accept
+only 1 to 64 letters, digits, `-` or `_`. Each server takes it out of the
+arguments in its `call_tool` and carries it in that call's configuration
+(`config::take_chat`, `InProcessConfig::chat_dir`). A session's allowed set
+holds its own chat's folder under each of its app's servers, and no longer
+the engine's data folder or the old shared caches
+(`.cache/lean-goose-mcp`, `.cache/kitty-search-offload`,
+`.cache/kitty-tools-scratchpad`): those let any chat of any app read, write
+and delete every other chat's files. Deleting a chat removes its folder once
+no session still works in it (`sessions::tool_scope_in_use`).
+
+Files in the old shared folders stay on disk, but a chat reaches them only by
+asking. A server called without a chat (standalone use, Bacon) keeps the
+shared folders and gives Python no `/cache`. The extracted-document cache
+(`doc_store`, under `.cache/lean-goose-mcp/documents`) stays per app: it is
+keyed by a file's fingerprint and no tool lists it.
+
 ## `kitty-web` and `kitty-wasm`: the Rust replacements for the Python plugins
 
 Both are Rust `rmcp` servers built exactly like `kitty-tools` (stdio binary on
@@ -208,8 +241,9 @@ os.system(...)` is not dangerous there because there is no OS to reach.
 Four things about `kitty-wasm` are worth knowing before touching it:
 
 - **What Python can reach.** The chat's folder at `/work`, read-write and the
-  working folder, and the download cache (`~/.cache/lean-goose-mcp`, where a
-  scrape's `cached_path` points) at `/cache`, read-only. The engine fills in
+  working folder, and the chat's own downloads (where a scrape's
+  `cached_path` points; see "Each chat's tool files" below) at `/cache`,
+  read-only. A call the engine names no chat for gets no `/cache`. The engine fills in
   a missing `workspace` with the session's working directory and refuses a
   `workspace` outside the session's folders, as it refuses a write tool's
   path there; a `module_path` outside them asks first

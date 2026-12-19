@@ -36,6 +36,10 @@ pub const WASM_DATA_DIR_ENV: &str = "KITTY_WASM_DATA_DIR";
 /// Everything this server reads from its host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InProcessConfig {
+    /// The chat this call files its downloads, saved searches and scratchpad
+    /// under, when the engine named one ([`take_chat`]). Set per call, never
+    /// from the environment.
+    pub chat: Option<String>,
     /// This server's storage root and fallback mount root. `None` when no
     /// home can be determined, in which case every mount is refused.
     pub plugin_home: Option<PathBuf>,
@@ -48,6 +52,51 @@ pub struct InProcessConfig {
     pub wasm_python: Option<PathBuf>,
     /// Overrides `<plugin_home>/.kitty-wasm`.
     pub wasm_data_dir: Option<PathBuf>,
+}
+
+/// The hidden argument the engine names a call's chat with (the engine's
+/// `agent::sandbox::CHAT_ARG`). Each chat's files live in
+/// `<plugin home>/.cache/kitty-chats/<chat>/` ([`InProcessConfig::chat_dir`]),
+/// so one chat cannot list, read or delete another's.
+pub const CHAT_ARG: &str = "_kitty_chat";
+
+/// Remove the chat argument from a call's arguments, returning it when it is
+/// a plain folder name: 1 to 64 ASCII letters, digits, `-` or `_` (the
+/// alphabet the engine sends). Anything else is dropped.
+pub fn take_chat(
+    arguments: &mut Option<serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let raw = arguments.as_mut()?.remove(CHAT_ARG)?;
+    let s = raw.as_str()?;
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| s.to_string())
+}
+
+impl InProcessConfig {
+    /// This call's chat folder, when the engine named a chat.
+    pub fn chat_dir(&self) -> Option<PathBuf> {
+        Some(
+            self.plugin_home
+                .as_ref()?
+                .join(".cache")
+                .join("kitty-chats")
+                .join(self.chat.as_ref()?),
+        )
+    }
+
+    /// This configuration for a call the engine filed under `chat`.
+    pub fn for_chat(self: &Arc<Self>, chat: Option<String>) -> Arc<Self> {
+        match chat {
+            Some(chat) => Arc::new(Self {
+                chat: Some(chat),
+                ..(**self).clone()
+            }),
+            None => Arc::clone(self),
+        }
+    }
 }
 
 impl InProcessConfig {
@@ -72,6 +121,7 @@ impl InProcessConfig {
             })
             .unwrap_or_default();
         Self {
+            chat: None,
             plugin_home,
             allowed_dirs,
             allowed_dirs_file: non_empty(ALLOWED_DIRS_FILE_ENV).map(PathBuf::from),
@@ -147,6 +197,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_chat_argument_is_taken_out_and_checked() {
+        let mut args = Some(
+            serde_json::json!({"url": "u", "_kitty_chat": "chat-1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(take_chat(&mut args).as_deref(), Some("chat-1"));
+        assert!(!args.as_ref().unwrap().contains_key(CHAT_ARG), "removed");
+        for bad in ["../x", "a/b", "", "C:\\x"] {
+            let mut args = Some(
+                serde_json::json!({ "_kitty_chat": bad })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert_eq!(take_chat(&mut args), None, "{bad:?}");
+            assert!(args.unwrap().is_empty(), "dropped either way");
+        }
+        let config = Arc::new(InProcessConfig {
+            plugin_home: Some(PathBuf::from("/home")),
+            ..Default::default()
+        });
+        assert_eq!(config.chat_dir(), None);
+        assert_eq!(
+            config.for_chat(Some("c1".into())).chat_dir(),
+            Some(
+                PathBuf::from("/home")
+                    .join(".cache")
+                    .join("kitty-chats")
+                    .join("c1")
+            )
+        );
+    }
+
+    #[test]
     fn a_map_round_trips_every_field() {
         let (a, b) = (std::env::temp_dir().join("a"), std::env::temp_dir().join("b"));
         let dirs = std::env::join_paths([a.clone(), PathBuf::from("."), b.clone()]).unwrap();
@@ -168,6 +254,7 @@ mod tests {
                 allowed_dirs_file: Some(PathBuf::from("grants.json")),
                 wasm_python: Some(PathBuf::from("py.wasm")),
                 wasm_data_dir: Some(PathBuf::from("data")),
+                chat: None,
             }
         );
     }

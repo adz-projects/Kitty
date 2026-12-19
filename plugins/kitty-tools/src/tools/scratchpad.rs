@@ -51,7 +51,13 @@ fn migrate_scratchpad_impl(old: &Path, new: &Path) {
     }
 }
 
+/// The scratchpad file for this call. A call the engine filed under a chat
+/// gets that chat's own scratchpad, so one chat's notes are not another's;
+/// without a chat it is the shared one, migrated from its old place.
 fn scratch_path() -> PathBuf {
+    if let Some(chat) = crate::config::current().chat_dir() {
+        return chat.join("scratchpad").join("scratchpad.json");
+    }
     let new = new_scratch_path();
     migrate_scratchpad_impl(&old_scratch_path(), &new);
     new
