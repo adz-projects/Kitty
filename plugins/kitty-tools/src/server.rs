@@ -585,6 +585,14 @@ impl Default for KittyToolsServer {
     }
 }
 
+/// The cache tools that are no longer advertised: the readers open a
+/// download's path directly, and the engine clears a chat's downloads once
+/// it has been idle for a day, so neither reading nor housekeeping is the
+/// model's job. `lean_cache_list` stays, to find a download again. The code
+/// stays too.
+pub const RETIRED_CACHE_TOOLS: [&str; 3] =
+    ["lean_cache_clear", "lean_cache_delete", "lean_cache_view"];
+
 /// The scratchpad's tools, advertised only when the configuration asks for
 /// them (`InProcessConfig::scratchpad_enabled`).
 pub const SCRATCHPAD_TOOLS: [&str; 4] = [
@@ -595,9 +603,10 @@ pub const SCRATCHPAD_TOOLS: [&str; 4] = [
 ];
 
 impl KittyToolsServer {
-    /// Assembles the router from three pieces: the 20 always-on `lean_*`
-    /// local-machine tools (24 with the scratchpad's 4, which only a
-    /// configuration that asks for them keeps); `lean_shell` and
+    /// Assembles the router from three pieces: the 17 always-on `lean_*`
+    /// local-machine tools (21 with the scratchpad's 4, which only a
+    /// configuration that asks for them keeps; the 3 retired cache tools are
+    /// never offered); `lean_shell` and
     /// `lean_shell_ro`, included on every platform except Android (see
     /// `shell_tool_router`'s doc comment); and the 4 visualization tools,
     /// included only when the configuration enables them. Web search lives in
@@ -628,6 +637,9 @@ impl KittyToolsServer {
             for name in SCRATCHPAD_TOOLS {
                 router.remove_route(name);
             }
+        }
+        for name in RETIRED_CACHE_TOOLS {
+            router.remove_route(name);
         }
         Self {
             tool_router: router,
@@ -1307,7 +1319,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_cache_list",
-        description = "Lists files currently stored in the scratch cache directory with their sizes."
+        description = "Lists the files this chat has downloaded with lean_web_scrape: each one's path, size and the URL it came from. Use it to find a downloaded file again when its path is no longer at hand, then open the path with the reader for its type. Downloads are removed after the chat has gone a day without use."
     )]
     pub async fn cache_list(&self) -> String {
         offload(move || guarded(tools::cache::cache_list)).await
@@ -1551,10 +1563,23 @@ mod tests {
         let downloads = a.chat_dir().unwrap().join("downloads");
         std::fs::create_dir_all(&downloads).unwrap();
         std::fs::write(downloads.join("report.csv"), "x").unwrap();
+        std::fs::write(
+            a.chat_dir()
+                .unwrap()
+                .join(kitty_doc::envelope::DOWNLOAD_SOURCES_FILE),
+            "{\"file\":\"report.csv\",\"url\":\"https://x.test/report.csv\",\"at\":1}\n",
+        )
+        .unwrap();
         let listed_a = scope(a, async { cache::cache_list() }).await;
         let listed_b = scope(b, async { cache::cache_list() }).await;
         assert!(listed_a.contains("report.csv"), "{listed_a}");
         assert!(!listed_b.contains("report.csv"), "{listed_b}");
+        let entry = &serde_json::from_str::<serde_json::Value>(&listed_a).unwrap()["data"][0];
+        assert_eq!(entry["url"], "https://x.test/report.csv");
+        assert!(
+            entry["path"].as_str().unwrap().ends_with("report.csv"),
+            "{entry}"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

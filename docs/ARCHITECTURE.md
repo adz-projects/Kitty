@@ -239,12 +239,14 @@ they run in-process (`transport: "in_process"`), configured through an explicit
 builds them and the engine, and `--verify-manifest` checks the committed
 binaries match their source.
 
-- **`kitty-tools`**: 22 tools on desktop, 20 on Android (no `lean_shell` /
-  `lean_shell_ro`) — workspace, files, Word, Excel, PDF, cache, document
-  handles, image reading — plus 4 visualization tools (table, SVG, chart,
-  Mermaid) behind their own toggle. The scratchpad tools are off unless
+- **`kitty-tools`**: 19 tools on desktop, 17 on Android (no `lean_shell` /
+  `lean_shell_ro`) — workspace, files, Word, Excel, PDF, the download list,
+  document handles, image reading — plus 4 visualization tools (table, SVG,
+  chart, Mermaid) behind their own toggle. The scratchpad tools are off unless
   `KITTY_SCRATCHPAD_ENABLED` is set; the engine's `plan` tool
-  (`docs/PLAN_AND_COMPACTION.md`) replaces them.
+  (`docs/PLAN_AND_COMPACTION.md`) replaces them. `lean_cache_view`, `_delete`
+  and `_clear` are off the list: the engine clears a chat's downloads after
+  24 idle hours.
 - **`kitty-web`**: `lean_web_search`, `lean_web_search_read_chunk`,
   `lean_web_scrape`, `lean_web_find_document`. Firecrawl's search with
   Wikipedia by default (key-free, or with the user's Firecrawl key); Brave

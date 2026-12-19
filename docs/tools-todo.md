@@ -141,6 +141,11 @@ search was called 2,308 times and file reads 264.
    are.
 2. Take the four scratchpad and four cache tools out of the tool list, keep the code, and clear cached files
    older than a few days at start-up. Leave the scratchpad file on disk.
+   **Done 2026-12-18/19:** the scratchpad tools are off (the engine's task plan replaces them), and so are
+   `lean_cache_view`, `_delete` and `_clear`. `lean_cache_list` stays, now with each download's path and
+   source URL, to find a download again after compaction. The engine clears a chat's downloads and saved
+   searches once the chat has been idle for 24 hours, and a read of a cleared file names the URL to fetch
+   again.
 3. Take `wasm_run_module` and `wasm_guest_status` out of the tool list too (about 400 tokens).
 4. When `execute_math_python` fails to find a file, say that files are reached by passing `workspace` and
    opening them under `/work`. Done with item 1.

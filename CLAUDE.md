@@ -155,14 +155,16 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **22 tools on desktop, 20 on
+  `bigtiny::mcp::ensure_builtin_servers`). **19 tools on desktop, 17 on
   Android** (no `lean_shell` / `lean_shell_ro` there): workspace, 5 file, 3
-  Word, 2 Excel, 2 PDF, image reading, 4 cache, 2 document-handle, shell — on
-  by default, since they are what makes small models usable as agents — plus
+  Word, 2 Excel, 2 PDF, image reading, the download list (`lean_cache_list`:
+  each download's path and source URL), 2 document-handle, shell — on by
+  default, since they are what makes small models usable as agents — plus
   **4** visualization tools (table, SVG diagram, chart, Mermaid) behind their
   own Settings toggle. The 4 scratchpad tools are off the list (their code
   stays, behind `KITTY_SCRATCHPAD_ENABLED`): the engine's task plan does
-  their job.
+  their job. So are the other 3 cache tools (view, delete, clear): the
+  readers open a download's path, and the engine does the clearing.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
@@ -235,7 +237,12 @@ engine names the chat on every call to these three servers with a hidden
 `_kitty_chat` argument, added at dispatch (`agent/sandbox.rs`,
 `CHAT_STORE_SERVERS`); specialists, cartridge stages and branches work in the
 chat's folder (`tool_scope` metadata), and it is removed when the last session
-working in it is deleted. The extracted-document cache stays per app.
+working in it is deleted. Its downloads and saved searches are a cache:
+the engine clears them once every session working in the chat has been idle
+for 24 hours (`MCPManager::sweep_idle_chat_caches`, hourly and at start-up),
+keeping `download-sources.jsonl`, kitty-web's log of where each download
+came from, so a reader asked for a cleared file says so and names the URL
+to scrape again. The extracted-document cache stays per app.
 
 On Android the three MCP servers are configured through an explicit
 `InProcessConfig` (grants, plugin home, keys), never the process environment.

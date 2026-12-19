@@ -73,9 +73,73 @@ pub fn search_store_dir() -> PathBuf {
     }
 }
 
+/// Where a chat's downloads are logged with the URL each came from: one JSON
+/// line per download, `{"file", "url", "at"}`, beside `downloads/` rather
+/// than in it, so it outlives the engine's sweep of an idle chat's downloads
+/// and a reader can say what to fetch again. kitty-doc reads it
+/// (`envelope::DOWNLOAD_SOURCES_FILE`); keep the name in step. `None` for a
+/// call not filed under a chat.
+pub const DOWNLOAD_SOURCES_FILE: &str = "download-sources.jsonl";
+
+pub fn download_sources_file() -> Option<PathBuf> {
+    crate::config::current()
+        .chat_dir()
+        .map(|chat| chat.join(DOWNLOAD_SOURCES_FILE))
+}
+
+/// Log a download's source (see [`DOWNLOAD_SOURCES_FILE`]). Best-effort: a
+/// download that cannot be logged is still a download.
+pub fn log_download_source(sources: &std::path::Path, file: &std::path::Path, url: &str) {
+    use std::io::Write;
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let line = serde_json::json!({"file": name, "url": url, "at": at}).to_string();
+    // One `write` of one line, appended: two downloads at once cannot tear
+    // each other's lines.
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(sources)
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    // Nothing to report it to: stdout is the protocol, and the download
+    // itself succeeded.
+    let _ = written;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_source_is_logged_one_line_each() {
+        let dir = std::env::temp_dir().join(format!("kw-sources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join(DOWNLOAD_SOURCES_FILE);
+        let _ = std::fs::remove_file(&log);
+        log_download_source(
+            &log,
+            &dir.join("downloads").join("a1-report.pdf"),
+            "https://x.test/r.pdf",
+        );
+        log_download_source(
+            &log,
+            &dir.join("downloads").join("b2-data.csv"),
+            "https://y.test/d.csv",
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["file"], "a1-report.pdf");
+        assert_eq!(lines[1]["url"], "https://y.test/d.csv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_plugin_home_override_wins_over_the_usual_sources() {

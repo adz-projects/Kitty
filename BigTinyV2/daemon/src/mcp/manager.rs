@@ -7,7 +7,7 @@ use sqlx::SqlitePool;
 
 use crate::error::MCPServerError;
 use crate::models::mcp::{MCPServerConfig, ToolDefinition, ToolResult, TransportType};
-use crate::storage::mcp_servers;
+use crate::storage::{mcp_servers, sessions};
 
 use super::client::MCPServerClient;
 use super::kitty_grants;
@@ -20,6 +20,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// up. Short enough that a crashed server's tools stop being offered to the
 /// model within a turn or two, long enough to be free.
 const HEALTH_TICK: Duration = Duration::from_secs(15);
+/// How often idle chats' downloads are looked for (`sweep_idle_chat_caches`).
+const CHAT_CACHE_TICK: Duration = Duration::from_secs(60 * 60);
 /// First reconnect delay after a failure; doubles per consecutive failure up
 /// to `RECONNECT_MAX_BACKOFF`. A server that is broken (bad command, missing
 /// binary) must not be respawned every tick forever.
@@ -724,6 +726,88 @@ impl MCPManager {
         }
     }
 
+    /// Clear the downloads and saved searches (`sandbox::CHAT_CACHE_DIRS`) of
+    /// every chat whose sessions have all been idle for `idle`, under every
+    /// connected server that keeps files per chat. A folder no session works
+    /// in any more counts as idle. Returns how many chats were cleared.
+    /// Best-effort, like [`Self::remove_chat_store`].
+    pub async fn sweep_idle_chat_caches(&self, idle: Duration) -> usize {
+        let mut homes: Vec<std::path::PathBuf> = self
+            .chat_store_homes
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        homes.sort();
+        homes.dedup();
+        let mut cleared = 0;
+        for home in homes {
+            let root = home.join(crate::agent::sandbox::CHAT_STORES_DIR);
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(scope) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let cache_dirs: Vec<std::path::PathBuf> = crate::agent::sandbox::CHAT_CACHE_DIRS
+                    .iter()
+                    .map(|d| entry.path().join(d))
+                    .filter(|d| d.is_dir())
+                    .collect();
+                if cache_dirs.is_empty() {
+                    continue;
+                }
+                let idle_for = match sessions::tool_scope_idle_secs(&self.pool, &scope).await {
+                    Ok(secs) => secs,
+                    Err(e) => {
+                        tracing::warn!(scope, error = %e, "could not tell how long a chat has been idle");
+                        continue;
+                    }
+                };
+                if idle_for.is_some_and(|s| (s as u64) < idle.as_secs()) {
+                    continue;
+                }
+                let removed = tokio::task::spawn_blocking(move || {
+                    cache_dirs
+                        .iter()
+                        .filter(|d| match std::fs::remove_dir_all(d) {
+                            Ok(()) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(e) => {
+                                tracing::warn!(dir = %d.display(), error = %e, "could not clear an idle chat's downloads");
+                                false
+                            }
+                        })
+                        .count()
+                })
+                .await
+                .unwrap_or(0);
+                if removed > 0 {
+                    tracing::debug!(scope, "cleared an idle chat's downloads and saved searches");
+                    cleared += 1;
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Run [`Self::sweep_idle_chat_caches`] now and then every hour.
+    pub fn spawn_chat_cache_sweeper(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(CHAT_CACHE_TICK);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let n = self
+                    .sweep_idle_chat_caches(crate::agent::sandbox::CHAT_CACHE_IDLE)
+                    .await;
+                if n > 0 {
+                    tracing::info!("cleared the downloads of {n} chat(s) idle for a day");
+                }
+            }
+        })
+    }
+
     /// Whether `app_id` can currently use a tool named `name`: its own server's
     /// or the shared pool's, exactly what [`Self::execute_tool_for_app`] would
     /// dispatch to. Two `DashMap` lookups, not a registry scan, and never another
@@ -1269,6 +1353,72 @@ mod tests {
                 "{tool} should be callable; registry holds {names:?}"
             );
         }
+    }
+
+    /// A chat's downloads and saved searches go once every session working
+    /// in it has been idle long enough; a busy chat's stay, and so does the
+    /// rest of an idle chat's folder.
+    #[tokio::test]
+    async fn an_idle_chats_downloads_are_cleared_and_a_busy_ones_kept() {
+        let pool = test_pool().await;
+        for (id, meta, age) in [
+            ("idle", "{}", "-2 days"),
+            ("busy", "{}", "-3 days"),
+            ("busy-delegate", r#"{"tool_scope":"busy"}"#, "-1 minutes"),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id, name, status, metadata, updated_at) \
+                 VALUES (?, ?, 'active', ?, datetime('now', ?))",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(meta)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let home = std::env::temp_dir().join(format!("bt-chat-sweep-{}", uuid::Uuid::new_v4()));
+        let chats = home.join(crate::agent::sandbox::CHAT_STORES_DIR);
+        for chat in ["idle", "busy", "gone"] {
+            std::fs::create_dir_all(chats.join(chat).join("downloads")).unwrap();
+            std::fs::create_dir_all(chats.join(chat).join("searches")).unwrap();
+            std::fs::write(chats.join(chat).join("downloads").join("a.pdf"), b"x").unwrap();
+            std::fs::write(chats.join(chat).join("download-sources.jsonl"), b"{}\n").unwrap();
+        }
+        let manager = MCPManager::new(pool.clone(), None);
+        manager
+            .chat_store_homes
+            .insert("srv-web".into(), home.clone());
+        manager
+            .chat_store_homes
+            .insert("srv-tools".into(), home.clone());
+
+        assert_eq!(
+            manager
+                .sweep_idle_chat_caches(Duration::from_secs(24 * 3600))
+                .await,
+            2
+        );
+        for chat in ["idle", "gone"] {
+            assert!(!chats.join(chat).join("downloads").exists(), "{chat}");
+            assert!(!chats.join(chat).join("searches").exists(), "{chat}");
+            assert!(
+                chats.join(chat).join("download-sources.jsonl").exists(),
+                "{chat}"
+            );
+        }
+        assert!(
+            chats.join("busy").join("downloads").join("a.pdf").exists(),
+            "its delegate worked a minute ago"
+        );
+        assert_eq!(
+            manager
+                .sweep_idle_chat_caches(Duration::from_secs(24 * 3600))
+                .await,
+            0
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The plan tool skips approval only as the engine's own: a server that

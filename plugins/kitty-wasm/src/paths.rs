@@ -64,6 +64,18 @@ pub fn download_cache_dir() -> Option<PathBuf> {
         .map(|chat| chat.join("downloads"))
 }
 
+/// Whether this chat downloaded files that the engine has since cleared (it
+/// clears a chat's downloads once the chat has been idle for a day): its
+/// download log (kitty-web's `download-sources.jsonl`, beside `downloads/`)
+/// is there and the folder is not.
+pub fn downloads_were_cleared() -> bool {
+    download_cache_dir().is_some_and(|d| {
+        !d.is_dir()
+            && d.parent()
+                .is_some_and(|chat| chat.join("download-sources.jsonl").is_file())
+    })
+}
+
 /// The resolution order itself, taking its environment as a parameter so it
 /// is testable without mutating the process.
 #[cfg(test)]

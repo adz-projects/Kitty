@@ -38,10 +38,7 @@ use kitty_tools::server::KittyToolsServer;
 /// accepted cost as the retirement above.
 const ALWAYS_ON_TOOLS: &[&str] = &[
     "lean_analyze_workspace",
-    "lean_cache_clear",
-    "lean_cache_delete",
     "lean_cache_list",
-    "lean_cache_view",
     "lean_doc_read_chunk",
     "lean_doc_search",
     "lean_excel_inspect",

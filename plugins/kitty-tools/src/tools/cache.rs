@@ -71,6 +71,27 @@ fn ensure_within_home(file_path: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Each downloaded file's source URL, the newest logged for its name, from
+/// kitty-web's log beside the chat's `downloads/`
+/// (`envelope::DOWNLOAD_SOURCES_FILE`).
+fn download_sources(downloads: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(log) = downloads.parent().and_then(|chat| {
+        std::fs::read_to_string(chat.join(kitty_doc::envelope::DOWNLOAD_SOURCES_FILE)).ok()
+    }) else {
+        return out;
+    };
+    for line in log.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let (Some(file), Some(url)) = (v["file"].as_str(), v["url"].as_str()) {
+            out.insert(file.to_string(), url.to_string());
+        }
+    }
+    out
+}
+
 pub fn cache_list() -> String {
     let dir = downloads_dir();
     if !dir.exists() {
@@ -86,11 +107,27 @@ pub fn cache_list() -> String {
     };
     // Python: `sorted(CACHE_DIR.iterdir())` sorts by full path, not filename.
     entries.sort();
+    let sources = download_sources(&dir);
     let out: Vec<_> = entries
         .iter()
         .map(|p| {
             let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            json!({"filename": p.file_name().unwrap_or_default().to_string_lossy(), "size_bytes": size})
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            // The path a reader opens, and the page it came from: what a
+            // model that lost a scrape's `cached_path` needs to go on.
+            let mut entry = json!({
+                "filename": name,
+                "path": p.to_string_lossy(),
+                "size_bytes": size,
+            });
+            if let Some(url) = sources.get(&name) {
+                entry["url"] = json!(url);
+            }
+            entry
         })
         .collect();
     success_response(json!(out), None, false, None)

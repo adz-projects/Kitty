@@ -398,6 +398,33 @@ pub async fn tool_scope_in_use(pool: &SqlitePool, scope: &str) -> Result<bool, S
     Ok(row.0 != 0)
 }
 
+/// Seconds since anything happened in the chat folder `scope`: the latest
+/// update or message of any session working in it (see
+/// [`tool_scope_in_use`]). `None` when no session works in it.
+pub async fn tool_scope_idle_secs(
+    pool: &SqlitePool,
+    scope: &str,
+) -> Result<Option<i64>, StorageError> {
+    let row: (Option<f64>,) = sqlx::query_as(
+        r#"WITH members AS (
+               SELECT id, updated_at FROM sessions
+               WHERE id = ?1
+                  OR CASE WHEN json_valid(metadata)
+                          THEN json_extract(metadata, '$.tool_scope') END = ?1
+           )
+           SELECT (julianday('now') - MAX(t)) * 86400.0 FROM (
+               SELECT julianday(updated_at) AS t FROM members
+               UNION ALL
+               SELECT julianday(MAX(created_at)) FROM messages
+               WHERE session_id IN (SELECT id FROM members)
+           )"#,
+    )
+    .bind(scope)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0.map(|s| s.max(0.0) as i64))
+}
+
 pub async fn update_session_name(
     pool: &SqlitePool,
     session_id: &str,

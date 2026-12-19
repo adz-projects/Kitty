@@ -1298,6 +1298,9 @@ async fn save_download(
             Some("Check filesystem permissions for the user cache directory."),
         );
     }
+    if let Some(sources) = crate::paths::download_sources_file() {
+        crate::paths::log_download_source(&sources, &file_path, url);
+    }
     success_response(
         json!({
             "cached_path": file_path.to_string_lossy(),

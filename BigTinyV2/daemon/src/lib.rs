@@ -369,6 +369,9 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     // it `connect_all` above is the only connect attempt for the whole
     // process lifetime.
     let mcp_health_watcher = mcp.clone().spawn_health_watcher();
+    // A chat's downloads and saved searches are a cache: cleared once the
+    // chat has been idle for a day (`sandbox::CHAT_CACHE_IDLE`).
+    let chat_cache_sweeper = mcp.clone().spawn_chat_cache_sweeper();
 
     // Written before the scheduler starts and before any app can register, so
     // the first `call_specialist` of the daemon's life already has a roster.
@@ -614,6 +617,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
             scheduler.lock().await.stop().await;
             agent.shutdown().await;
             mcp_health_watcher.abort();
+            chat_cache_sweeper.abort();
             mcp.disconnect_all().await;
             plugins.shutdown().await;
             memorabilia.shutdown().await;
@@ -643,6 +647,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     scheduler.lock().await.stop().await;
     agent.shutdown().await;
     mcp_health_watcher.abort();
+    chat_cache_sweeper.abort();
     mcp.disconnect_all().await;
     plugins.shutdown().await;
     memorabilia.shutdown().await;

@@ -474,7 +474,13 @@ pub fn run_python(
             .get("error_type")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some(hint) = file_error_hint(kind, &folders) {
+        if let Some(mut hint) = file_error_hint(kind, &folders) {
+            if crate::paths::downloads_were_cleared() {
+                hint.push_str(
+                    " This chat's downloads were cleared after a day without use: download a \
+                     file again with lean_web_scrape to read it at /cache.",
+                );
+            }
             error.insert("hint".into(), json!(hint));
         }
     }

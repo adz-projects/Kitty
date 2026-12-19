@@ -147,8 +147,9 @@ folder of that chat's own, under the plugin home the engine gives each app:
 
 ```
 <plugin home>/.cache/kitty-chats/<chat>/
-    downloads/    lean_web_scrape's cached files; the cache tools; Python's /cache
+    downloads/    lean_web_scrape's cached files; lean_cache_list; Python's /cache
     searches/     lean_web_search's saved result sets
+    download-sources.jsonl   where each download came from (kitty-web writes it)
     scratchpad/   the scratchpad tools' file (off unless KITTY_SCRATCHPAD_ENABLED)
 ```
 
@@ -166,6 +167,15 @@ the engine's data folder or the old shared caches
 `.cache/kitty-tools-scratchpad`): those let any chat of any app read, write
 and delete every other chat's files. Deleting a chat removes its folder once
 no session still works in it (`sessions::tool_scope_in_use`).
+
+`downloads/` and `searches/` are a cache. Once every session working in a chat
+has been idle for 24 hours (`sandbox::CHAT_CACHE_IDLE`), the engine removes
+both (`MCPManager::sweep_idle_chat_caches`, at start-up and hourly); a folder
+no session works in counts as idle. `download-sources.jsonl` stays: one line
+per download, `{"file", "url", "at"}`, appended by kitty-web, so a reader
+asked for a cleared file says it was cleared and names the URL to scrape
+again (kitty-doc's `envelope::cleared_download_hint`), `lean_cache_list`
+gives each download's source, and Python's file hint says the downloads went.
 
 Files in the old shared folders stay on disk, but a chat reaches them only by
 asking. A server called without a chat (standalone use, Bacon) keeps the

@@ -36,6 +36,17 @@ pub const CHAT_ARG: &str = "_kitty_chat";
 /// builds the same path from its own home; keep them in step.
 pub const CHAT_STORES_DIR: &str = ".cache/kitty-chats";
 
+/// The parts of a chat's folder that are a cache, not the chat's work: what
+/// `lean_web_scrape` downloaded and the result sets `lean_web_search` saved.
+/// Cleared once the chat has been idle for [`CHAT_CACHE_IDLE`]
+/// (`MCPManager::sweep_idle_chat_caches`); the rest of the folder (the
+/// download sources log, the scratchpad) stays.
+pub const CHAT_CACHE_DIRS: [&str; 2] = ["downloads", "searches"];
+
+/// How long a chat must be idle, every session working in it, before its
+/// [`CHAT_CACHE_DIRS`] are cleared.
+pub const CHAT_CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Session metadata naming the chat whose folder a session works in, when it
 /// is not the session itself: a specialist's, a cartridge stage's or a
 /// branch's session works in the folder of the chat it was made for.
