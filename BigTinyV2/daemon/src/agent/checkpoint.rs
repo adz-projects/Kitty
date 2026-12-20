@@ -1,0 +1,297 @@
+//! The 20-step checkpoint and what it tells a model about its turn.
+//!
+//! In the A/B benchmark the checkpoint was the one message a small model
+//! reliably obeyed: it summarized and asked for more steps every time,
+//! while a note at the end of a tool result (the old research note) was
+//! read past. So the checkpoint carries the turn's facts, worked out here
+//! from what the engine can see rather than from what the model remembers:
+//! pages read, what is saved in `outputs/`, and how long since that last
+//! changed.
+//!
+//! It also gates web reading. Once a turn has read [`RESEARCH_GATE_PAGES`]
+//! pages with nothing saved in `outputs/`, further web reads are refused
+//! until something is saved there: draft first, then check. In the benchmark
+//! one run read about 240 pages and timed out without writing a word.
+
+use std::path::{Path, PathBuf};
+
+/// Pages read with nothing saved, after which web reading closes until a
+/// file is saved in `outputs/`.
+pub const RESEARCH_GATE_PAGES: u32 = 30;
+
+/// At a checkpoint the turn's older tool output is trimmed down to this
+/// share of the model's context window (only when it is over it). The
+/// model has just summarized its progress, so this is the moment it can
+/// least afford to remember the bulk, and every later call resends less.
+pub const CHECKPOINT_TRIM_RATIO: f64 = 0.4;
+
+/// Steps without a change in `outputs/` after which the checkpoint says so.
+const STALE_STEPS: u32 = 20;
+
+/// Steps after which a turn with nothing saved is told to save a first version.
+const NOTHING_SAVED_STEPS: i64 = 40;
+
+/// The tools that read the web, refused while research is closed.
+pub fn reads_web(tool: &str) -> bool {
+    matches!(
+        tool,
+        "lean_web_scrape"
+            | "lean_web_search"
+            | "lean_web_search_read_chunk"
+            | "lean_web_find_document"
+    )
+}
+
+/// Watches the chat's `outputs/` folder from step to step.
+#[derive(Debug, Default)]
+pub struct OutputsWatch {
+    dir: Option<PathBuf>,
+    /// (relative name, size, modified) of each file, sorted.
+    files: Vec<(String, u64, Option<std::time::SystemTime>)>,
+    steps_since_change: u32,
+}
+
+impl OutputsWatch {
+    pub fn new(session_cwd: Option<&str>) -> Self {
+        let dir = session_cwd.map(|c| Path::new(c).join("outputs"));
+        let mut w = Self {
+            dir,
+            ..Default::default()
+        };
+        w.files = w.scan();
+        w
+    }
+
+    fn scan(&self) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![(dir.clone(), 0)];
+        while let Some((d, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let Ok(md) = e.metadata() else { continue };
+                let p = e.path();
+                if md.is_dir() {
+                    if depth < 2 {
+                        stack.push((p, depth + 1));
+                    }
+                } else if out.len() < 200 {
+                    let name = p
+                        .strip_prefix(dir)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((name, md.len(), md.modified().ok()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Account one step. Returns whether `outputs/` changed during it.
+    pub fn after_step(&mut self) -> bool {
+        let now = self.scan();
+        let changed = now != self.files;
+        self.files = now;
+        if changed {
+            self.steps_since_change = 0;
+        } else {
+            self.steps_since_change += 1;
+        }
+        changed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Up to five files with their sizes, for the checkpoint.
+    fn listing(&self) -> String {
+        let mut parts: Vec<String> = self
+            .files
+            .iter()
+            .take(5)
+            .map(|(n, size, _)| format!("{n} ({})", human_size(*size)))
+            .collect();
+        if self.files.len() > 5 {
+            parts.push(format!("and {} more", self.files.len() - 5));
+        }
+        parts.join(", ")
+    }
+}
+
+fn human_size(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} MB", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{} KB", n / 1_000)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+/// Whether web reading is closed for the rest of the turn, for now.
+pub fn research_closed(pages_read: u32, outputs: &OutputsWatch) -> bool {
+    pages_read >= RESEARCH_GATE_PAGES && outputs.is_empty() && outputs.dir.is_some()
+}
+
+/// The answer to a web read made while research is closed.
+pub fn research_closed_refusal(pages_read: u32) -> String {
+    format!(
+        "Not run: web reading is closed for now. This turn has read {pages_read} web pages \
+         and nothing is saved in outputs/ yet. Write the deliverable (or your answer) now \
+         from what you have, saying where the sources ran out. Once a file is saved in \
+         outputs/ you can read the web again to check facts."
+    )
+}
+
+/// The note on the web read that closes research.
+pub fn research_closing_note(before: u32, after: u32, outputs: &OutputsWatch) -> Option<String> {
+    (before < RESEARCH_GATE_PAGES && research_closed(after, outputs)).then(|| {
+        format!(
+            "\n\n[note] That makes {after} web pages this turn with nothing saved in outputs/. \
+             Web reading is now closed until the deliverable is saved there: write it from \
+             what you have. Afterwards you can check facts on the web again."
+        )
+    })
+}
+
+/// Pages a web call reads: a scrape reads one, plus each of its `urls`.
+pub fn pages_in_call(tool: &str, args: &serde_json::Value) -> u32 {
+    if tool != "lean_web_scrape" {
+        return 0;
+    }
+    1 + args
+        .get("urls")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |u| u.len() as u32)
+}
+
+/// The checkpoint message: the turn's facts, advice that follows from them,
+/// and the request to summarize and ask for more steps.
+pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
+    let mut lines = vec![format!("[System: Checkpoint after {step} steps.")];
+    lines.push(format!("- Web pages read this turn: {pages_read}."));
+    if outputs.dir.is_some() {
+        if outputs.is_empty() {
+            lines.push("- Saved in outputs/: nothing yet.".to_string());
+        } else {
+            lines.push(format!("- Saved in outputs/: {}.", outputs.listing()));
+            lines.push(format!(
+                "- Steps since a file there last changed: {}.",
+                outputs.steps_since_change
+            ));
+        }
+        if research_closed(pages_read, outputs) {
+            lines.push(
+                "Web reading is closed until the deliverable is saved in outputs/. Write it \
+                 now from what you have."
+                    .to_string(),
+            );
+        } else if outputs.is_empty() && step >= NOTHING_SAVED_STEPS {
+            lines.push(
+                "If the task asks for a file, save a first complete version within the next \
+                 few steps, then improve it."
+                    .to_string(),
+            );
+        } else if !outputs.is_empty() && outputs.steps_since_change >= STALE_STEPS {
+            lines.push(format!(
+                "Nothing in outputs/ has changed for {} steps. If the deliverable is finished, \
+                 stop checking it and give your final answer; if it is not, change it now.",
+                outputs.steps_since_change
+            ));
+        }
+    }
+    lines.push(
+        "Summarize your progress in two or three lines, say what remains, and call \
+         request_more_steps to continue.]"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watch(dir: &Path) -> OutputsWatch {
+        OutputsWatch::new(Some(dir.to_str().unwrap()))
+    }
+
+    #[test]
+    fn notices_files_saved_and_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = watch(tmp.path());
+        assert!(w.is_empty());
+        assert!(!w.after_step());
+        std::fs::create_dir_all(tmp.path().join("outputs")).unwrap();
+        std::fs::write(tmp.path().join("outputs/report.docx"), b"abc").unwrap();
+        assert!(w.after_step());
+        assert!(!w.is_empty());
+        assert!(!w.after_step());
+        assert_eq!(w.steps_since_change, 1);
+        std::fs::write(tmp.path().join("outputs/report.docx"), b"abcdef").unwrap();
+        assert!(w.after_step());
+        assert_eq!(w.steps_since_change, 0);
+    }
+
+    #[test]
+    fn research_closes_only_with_nothing_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = watch(tmp.path());
+        assert!(!research_closed(29, &w));
+        assert!(research_closed(30, &w));
+        assert!(research_closing_note(28, 31, &w).is_some());
+        assert!(research_closing_note(31, 33, &w).is_none());
+        std::fs::create_dir_all(tmp.path().join("outputs")).unwrap();
+        std::fs::write(tmp.path().join("outputs/a.xlsx"), b"x").unwrap();
+        w.after_step();
+        assert!(!research_closed(60, &w));
+        // A session with no folder is never gated.
+        assert!(!research_closed(99, &OutputsWatch::new(None)));
+    }
+
+    #[test]
+    fn checkpoint_states_the_facts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = watch(tmp.path());
+        let m = message(40, 31, &w);
+        assert!(m.contains("Checkpoint after 40 steps"));
+        assert!(m.contains("Web pages read this turn: 31"));
+        assert!(m.contains("nothing yet"));
+        assert!(m.contains("Web reading is closed"));
+        assert!(m.contains("request_more_steps"));
+        let m = message(40, 3, &w);
+        assert!(m.contains("save a first complete version"));
+        let none = message(20, 0, &OutputsWatch::new(None));
+        assert!(!none.contains("outputs/"));
+    }
+
+    #[test]
+    fn a_stale_deliverable_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("outputs")).unwrap();
+        std::fs::write(tmp.path().join("outputs/plan.xlsx"), vec![0u8; 12_500]).unwrap();
+        let mut w = watch(tmp.path());
+        for _ in 0..21 {
+            w.after_step();
+        }
+        let m = message(60, 0, &w);
+        assert!(m.contains("plan.xlsx (12 KB)"));
+        assert!(m.contains("has changed for 21 steps"));
+    }
+
+    #[test]
+    fn pages_count_scrapes_only() {
+        let args = serde_json::json!({"url": "a", "urls": ["b", "c"]});
+        assert_eq!(pages_in_call("lean_web_scrape", &args), 3);
+        assert_eq!(pages_in_call("lean_web_search", &args), 0);
+        assert!(reads_web("lean_web_search"));
+        assert!(!reads_web("lean_file_read"));
+    }
+}

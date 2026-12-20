@@ -429,9 +429,45 @@ pub fn validate_tool_args(tool: &ToolDefinition, args: &Value) -> Result<(), Str
             } else {
                 path
             };
-            Err(format!("{path} -> {}", clip_middle(&e.to_string(), 400)))
+            let hint = json_text_hint(&e.instance);
+            Err(format!(
+                "{path} -> {}{hint}",
+                clip_middle(&e.to_string(), 400)
+            ))
         }
     }
+}
+
+/// For a value sent as JSON text that does not parse (so coercion could not
+/// turn it into the list or record the schema wants): where it breaks. In
+/// the A/B benchmark a 30 KB `sheets` argument was refused with only "is not
+/// of type array", and the model never found out why.
+fn json_text_hint(value: &Value) -> String {
+    let Value::String(text) = value else {
+        return String::new();
+    };
+    let t = text.trim_start();
+    if !(t.starts_with('[') || t.starts_with('{')) {
+        return String::new();
+    }
+    let Err(err) = serde_json::from_str::<Value>(text) else {
+        return String::new();
+    };
+    let near = text
+        .lines()
+        .nth(err.line().saturating_sub(1))
+        .map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            let at = err.column().saturating_sub(1).min(chars.len());
+            let from = at.saturating_sub(40);
+            let to = (at + 20).min(chars.len());
+            chars[from..to].iter().collect::<String>()
+        })
+        .unwrap_or_default();
+    format!(
+        ". It was sent as JSON text that does not parse: {err}, near `{near}`. Send it as \
+         JSON itself, not inside a string; if it is large, send it in smaller calls."
+    )
 }
 
 /// The validator's message quotes the offending value whole, which for a
@@ -562,6 +598,21 @@ mod tests {
         let err = validate_tool_args(&tool, &json!({"rows": "x".repeat(30_000)})).unwrap_err();
         assert!(err.len() < 600, "{}", err.len());
         assert!(err.contains("is not of type"), "{err}");
+    }
+
+    #[test]
+    fn json_text_that_does_not_parse_says_where() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"sheets": {"type": "array"}}
+        }));
+        let bad = json!({"sheets": "[{\"name\": \"Data\", \"rows\": [[1, 2] [3]]}]"});
+        let err = validate_tool_args(&tool, &bad).unwrap_err();
+        assert!(err.contains("does not parse"), "{err}");
+        assert!(err.contains("near `"), "{err}");
+        // A plain wrong type says only that.
+        let err = validate_tool_args(&tool, &json!({"sheets": "Data"})).unwrap_err();
+        assert!(!err.contains("does not parse"), "{err}");
     }
 
     #[test]

@@ -130,6 +130,10 @@ pub struct ExcelSheetParam {
     #[schemars(schema_with = "excel_rows_schema")]
     #[serde(default)]
     pub rows: Vec<Vec<serde_json::Value>>,
+    /// Instead of `rows`: the rows as CSV text, one line per row. Wrap a
+    /// value holding a comma or quote in double quotes, a quote inside
+    /// written twice. Numbers become numbers; formulas start with =.
+    pub csv: Option<String>,
     /// The cell where the first row's first value goes; omit for A1.
     pub start: Option<String>,
     /// Column widths in characters, by column letter or range, e.g.
@@ -1232,7 +1236,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_write",
-        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. Pass `read_back` with the key cells (totals, results) to see their computed values in the reply: the file is already checked, so there is no need to open or read it again afterwards. To change a workbook it wrote, call it again with mode \"update\". No charts, Excel tables, data validation or merged cells."
+        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. Pass `read_back` with the key cells (totals, results) to see their computed values in the reply: the file is already checked, so there is no need to open or read it again afterwards. To change a workbook it wrote, call it again with mode \"update\". For a workbook with several sheets or many rows, write one sheet per call: the first with mode \"create\", each further sheet with mode \"update\". A sheet's rows can be given as `csv` text instead of `rows`. No charts, Excel tables, data validation or merged cells."
     )]
     pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
         offload(move || guarded(move || tools::office::excel_write(req))).await

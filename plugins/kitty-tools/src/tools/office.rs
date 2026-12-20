@@ -145,8 +145,30 @@ pub fn excel_write(req: crate::server::ExcelWriteRequest) -> String {
             )
         }
     };
-    let sheets: Vec<SheetSpec> = req
-        .sheets
+    let mut sheet_params = req.sheets;
+    for s in &mut sheet_params {
+        let Some(text) = s.csv.take() else { continue };
+        if !s.rows.is_empty() {
+            return error_response(
+                "INVALID_ARGUMENT",
+                &format!("sheet \"{}\" gives both rows and csv", s.name),
+                None,
+                Some("Give one of them."),
+            );
+        }
+        match office_check::write::csv_rows(&text) {
+            Ok(rows) => s.rows = rows,
+            Err(e) => {
+                return error_response(
+                    "INVALID_ARGUMENT",
+                    &format!("sheet \"{}\": {e}", s.name),
+                    None,
+                    Some("Close the quoted value, or write the rows as `rows`."),
+                )
+            }
+        }
+    }
+    let sheets: Vec<SheetSpec> = sheet_params
         .into_iter()
         .map(|s| SheetSpec {
             name: s.name,

@@ -965,15 +965,30 @@ const LIVE_SHRINK_PROTECTED_TAIL_GROUPS: usize = 2;
 /// `note`, when given, is added to the elision notice: where the model is in
 /// its plan (`crate::plan::Plan::position`), which is what it most needs once
 /// the steps that showed it are gone.
-pub fn shrink_live_turn(
+/// Phase 1 of [`shrink_live_turn`] alone: mask older tool output, oldest
+/// first, until the turn fits `budget_tokens`, and never drop a step. For
+/// the checkpoint trim (`agent::checkpoint`), which is about cost rather than
+/// fit: the model's own replies, its earlier checkpoint summaries among
+/// them, are what it works from afterwards.
+pub fn mask_live_turn(
     messages: &[Value],
     budget_tokens: i32,
     cfg: &TokenManagementConfig,
-    note: Option<&str>,
 ) -> Option<Vec<Value>> {
     if budget_tokens <= 0 || count_messages_tokens(messages) <= budget_tokens {
         return None;
     }
+    let eligible = live_turn_eligible(messages)?;
+    let mut out = messages.to_vec();
+    let head = cfg.tool_mask_head.max(0) as usize;
+    let tail = cfg.tool_mask_tail.max(0) as usize;
+    mask_groups(&mut out, &eligible, budget_tokens, head, tail).then_some(out)
+}
+
+/// The groups of a live turn that may be masked or dropped: not the first
+/// (the anchored user message), not the protected tail, and never a
+/// `system` or `user` group. `None` when the turn is too short to have any.
+fn live_turn_eligible(messages: &[Value]) -> Option<Vec<std::ops::Range<usize>>> {
     let groups = group_by_tool_calls(messages);
     if groups.len() <= LIVE_SHRINK_PROTECTED_TAIL_GROUPS + 1 {
         return None;
@@ -987,22 +1002,27 @@ pub fn shrink_live_turn(
             Some("system") | Some("user")
         )
     };
-    let eligible: Vec<std::ops::Range<usize>> = groups
-        [1..groups.len() - LIVE_SHRINK_PROTECTED_TAIL_GROUPS]
-        .iter()
-        .filter(|g| droppable(g))
-        .cloned()
-        .collect();
+    Some(
+        groups[1..groups.len() - LIVE_SHRINK_PROTECTED_TAIL_GROUPS]
+            .iter()
+            .filter(|g| droppable(g))
+            .cloned()
+            .collect(),
+    )
+}
 
-    let head = cfg.tool_mask_head.max(0) as usize;
-    let tail = cfg.tool_mask_tail.max(0) as usize;
-    let mut out = messages.to_vec();
+/// Mask the tool output of `eligible` groups, oldest first, stopping once
+/// `out` fits `budget_tokens`. Returns whether anything changed.
+fn mask_groups(
+    out: &mut [Value],
+    eligible: &[std::ops::Range<usize>],
+    budget_tokens: i32,
+    head: usize,
+    tail: usize,
+) -> bool {
     let mut changed = false;
-
-    // Phase 1 — mask tool output in place. Preserves the shape of the turn
-    // (every call still has its result), just not the bulk.
-    for group in &eligible {
-        if count_messages_tokens(&out) <= budget_tokens {
+    for group in eligible {
+        if count_messages_tokens(out) <= budget_tokens {
             break;
         }
         for idx in group.clone() {
@@ -1021,6 +1041,26 @@ pub fn shrink_live_turn(
             }
         }
     }
+    changed
+}
+
+pub fn shrink_live_turn(
+    messages: &[Value],
+    budget_tokens: i32,
+    cfg: &TokenManagementConfig,
+    note: Option<&str>,
+) -> Option<Vec<Value>> {
+    if budget_tokens <= 0 || count_messages_tokens(messages) <= budget_tokens {
+        return None;
+    }
+    let eligible = live_turn_eligible(messages)?;
+    let head = cfg.tool_mask_head.max(0) as usize;
+    let tail = cfg.tool_mask_tail.max(0) as usize;
+    let mut out = messages.to_vec();
+
+    // Phase 1 — mask tool output in place. Preserves the shape of the turn
+    // (every call still has its result), just not the bulk.
+    let mut changed = mask_groups(&mut out, &eligible, budget_tokens, head, tail);
 
     // Phase 2 — drop whole groups. Only reached when masking every eligible
     // result still left the request over budget, which means the assistant's

@@ -309,3 +309,52 @@ fn a_page_estimate_reads_as_a_range() {
     let p = crate::Pages { estimate: 1.0, ..p };
     assert!(p.describe().contains("show 1 to 2") || p.describe().contains("show 1;"), "{}", p.describe());
 }
+
+#[test]
+fn misordered_style_entries_make_excel_refuse_the_file() {
+    // Each of these was refused outright by Excel (no repair offered).
+    for (from, to, what) in [
+        (
+            "<borders count=\"1\"><border/></borders>",
+            "<borders count=\"1\"><border><bottom style=\"thin\"/><top style=\"thin\"/></border></borders>",
+            "border 0: <top> comes after <bottom>",
+        ),
+        (
+            "<fill><patternFill patternType=\"gray125\"/></fill>",
+            "<fill><patternFill patternType=\"solid\"><bgColor indexed=\"64\"/><fgColor rgb=\"FF1F3864\"/></patternFill></fill>",
+            "fill 1: <fgColor> comes after <bgColor>",
+        ),
+        (
+            "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>",
+            "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"><protection locked=\"1\"/><alignment horizontal=\"left\"/></xf>",
+            "cell format 0: <alignment> comes after <protection>",
+        ),
+        (
+            "</cellXfs>",
+            "</cellXfs><dxfs count=\"1\"><dxf><fill><patternFill><bgColor rgb=\"FFFFC7CE\"/></patternFill></fill><font><color rgb=\"FF9C0006\"/></font></dxf></dxfs>",
+            "differential format 0: <font> comes after <fill>",
+        ),
+    ] {
+        let styles = STYLES.replacen(from, to, 1);
+        assert_ne!(styles, STYLES, "{from}");
+        let p = workbook(r#"<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>"#, &styles);
+        let r = check(&p, &Options::default()).unwrap();
+        assert_eq!(r.opens, "no", "{what}: {:?}", r.problems);
+        assert!(r.problems.iter().any(|p| p.what.starts_with(what)), "{what}: {:?}", r.problems);
+    }
+}
+
+#[test]
+fn a_font_may_list_its_children_in_any_order() {
+    let styles = STYLES.replacen(
+        "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>",
+        "<font><name val=\"Calibri\"/><color rgb=\"FF000000\"/><sz val=\"11\"/><b/></font>",
+        1,
+    );
+    let p = workbook(
+        r#"<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>"#,
+        &styles,
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    assert!(r.is_clean(), "{:?}", r.problems);
+}

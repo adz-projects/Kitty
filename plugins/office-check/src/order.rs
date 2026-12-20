@@ -84,6 +84,38 @@ pub const WORKBOOK: &[&str] = &[
     "extLst",
 ];
 
+// Inside the stylesheet. Each was checked against Excel, which refuses the
+// whole file (not even a repair) for a border with <bottom> before <top>, a
+// patternFill with <bgColor> before <fgColor>, an xf with <protection>
+// before <alignment>, or a dxf with <fill> before <font>. A font's children
+// may come in any order (the schema makes them a choice), and Excel agrees.
+
+pub const BORDER: &[&str] = &[
+    "start",
+    "end",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "diagonal",
+    "vertical",
+    "horizontal",
+];
+
+pub const PATTERN_FILL: &[&str] = &["fgColor", "bgColor"];
+
+pub const XF: &[&str] = &["alignment", "protection", "extLst"];
+
+pub const DXF: &[&str] = &[
+    "font",
+    "numFmt",
+    "fill",
+    "alignment",
+    "protection",
+    "border",
+    "extLst",
+];
+
 /// The first child of `node` that comes after one it should precede:
 /// `(child, the one it should come before)`.
 pub fn first_misordered<'a>(node: &'a Node, order: &[&str]) -> Option<(&'a str, &'a str)> {

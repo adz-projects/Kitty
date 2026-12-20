@@ -328,6 +328,7 @@ fn check_styles(part: &str, s: &Node, problems: &mut Vec<Problem>) -> Styles {
     if let Some((c, before)) = order::first_misordered(s, order::STYLESHEET) {
         problems.push(out_of_order(part, c, before));
     }
+    check_style_entry_order(part, s, problems);
     // Each list holds its own element: a <fills> of bare <patternFill>s
     // (no <fill> around each) makes Excel repair the stylesheet.
     for (list, item) in [
@@ -446,6 +447,72 @@ fn check_styles(part: &str, s: &Node, problems: &mut Vec<Problem>) -> Styles {
         dxfs: count("dxfs"),
     }
 }
+
+/// The order of children inside each border, fill, cell format and
+/// differential format: the first misordering of each kind is reported,
+/// since one is enough for Excel to refuse the file (`order::BORDER`).
+fn check_style_entry_order(part: &str, s: &Node, problems: &mut Vec<Problem>) {
+    let mut report = |what: &str, i: usize, entry: &Node, rule: &[&str]| -> bool {
+        match order::first_misordered(entry, rule) {
+            Some((c, before)) => {
+                problems.push(
+                    Problem::new(
+                        Severity::Breaks,
+                        part.to_string(),
+                        format!(
+                            "{what} {i}: <{c}> comes after <{before}>, but the format puts it \
+                             before; {REFUSED_STYLE}"
+                        ),
+                    )
+                    .fix(format!("write <{c}> ahead of <{before}> in every {what}")),
+                );
+                true
+            }
+            None => false,
+        }
+    };
+    if let Some(borders) = s.child("borders") {
+        for (i, b) in borders.elems().enumerate() {
+            if report("border", i, b, order::BORDER) {
+                break;
+            }
+        }
+    }
+    if let Some(fills) = s.child("fills") {
+        for (i, f) in fills.elems().enumerate() {
+            if let Some(p) = f.child("patternFill") {
+                if report("fill", i, p, order::PATTERN_FILL) {
+                    break;
+                }
+            }
+        }
+    }
+    'xfs: for list in ["cellStyleXfs", "cellXfs"] {
+        if let Some(xfs) = s.child(list) {
+            for (i, xf) in xfs.elems().enumerate() {
+                if report("cell format", i, xf, order::XF) {
+                    break 'xfs;
+                }
+            }
+        }
+    }
+    if let Some(dxfs) = s.child("dxfs") {
+        for (i, d) in dxfs.elems().enumerate() {
+            let inner = d
+                .child("border")
+                .is_some_and(|b| report("border", i, b, order::BORDER))
+                || d.child("fill")
+                    .and_then(|f| f.child("patternFill"))
+                    .is_some_and(|p| report("fill", i, p, order::PATTERN_FILL));
+            if inner || report("differential format", i, d, order::DXF) {
+                break;
+            }
+        }
+    }
+}
+
+/// Ends the message of a misordered style entry; the verdict reads it.
+pub(crate) const REFUSED_STYLE: &str = "Excel refuses the whole file";
 
 fn check_gradient(part: &str, i: usize, g: &Node, problems: &mut Vec<Problem>) {
     let stops: Vec<&Node> = g.elems().collect();

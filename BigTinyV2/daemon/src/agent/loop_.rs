@@ -799,9 +799,8 @@ async fn persist_gate_state(pool: &SqlitePool, session_id: &str, state: &tool_ga
 }
 
 const BUDGET_TOOL: &str = "request_more_steps";
-const BUDGET_SYSTEM_MESSAGE: &str =
-    "[System: You have executed 20 steps. Summarize your progress, explain what \
-     remains, and call request_more_steps to continue.]";
+// The checkpoint's message is built per turn from what the engine can see:
+// `agent::checkpoint::message`.
 /// How many extra steps a `request_more_steps` call actually grants.
 const BUDGET_EXTENSION_STEPS: i32 = 20;
 /// Ceiling (inclusive) for a session's `max_steps` metadata value, clamped at
@@ -1288,16 +1287,17 @@ fn repeated_failure(
     })
 }
 
-/// Pages read this turn after which the model is told to write.
-const RESEARCH_NOTE_AT: [u32; 2] = [25, 40];
-
-/// A note on the web read that takes the turn past 25 (and 40) pages: stop
-/// researching and write. In the A/B benchmark v3 scraped 587 pages against
-/// V2's 123; one run checked 149 restaurants one by one and never wrote
-/// its document, and every page was a step that resent the whole context.
-fn research_note(pages_read: &mut u32, tc: &ToolCall, result: &str) -> Option<String> {
+/// Counts the pages a web read takes the turn to, and carries the note on the
+/// read that closes research (`agent::checkpoint`): enough pages, nothing
+/// saved in `outputs/` yet.
+fn research_note(
+    pages_read: &mut u32,
+    outputs: &crate::agent::checkpoint::OutputsWatch,
+    tc: &ToolCall,
+    result: &str,
+) -> Option<String> {
     let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    if name != "lean_web_scrape" || result.starts_with("[Tool '") {
+    if result.starts_with("[Tool '") || result.starts_with("Not run: web reading is closed") {
         return None;
     }
     let args: Value = tc
@@ -1308,23 +1308,13 @@ fn research_note(pages_read: &mut u32, tc: &ToolCall, result: &str) -> Option<St
             other => Some(other.clone()),
         })
         .unwrap_or(Value::Null);
-    let pages = 1 + args
-        .get("urls")
-        .and_then(Value::as_array)
-        .map_or(0, |u| u.len() as u32);
+    let pages = crate::agent::checkpoint::pages_in_call(name, &args);
+    if pages == 0 {
+        return None;
+    }
     let before = *pages_read;
     *pages_read += pages;
-    RESEARCH_NOTE_AT
-        .iter()
-        .any(|&at| before < at && *pages_read >= at)
-        .then(|| {
-            format!(
-                "\n\n[note] You have read {} web pages this turn. Unless something the task \
-                 cannot do without is still missing, stop researching and write the \
-                 deliverable now from what you have, saying where the sources ran out.",
-                *pages_read
-            )
-        })
+    crate::agent::checkpoint::research_closing_note(before, *pages_read, outputs)
 }
 
 /// Keep at most [`MAX_TITLE_WORDS`] words, marking the cut with an ellipsis
@@ -3436,6 +3426,10 @@ impl AgentLoop {
         // Calls that failed this turn, by name and arguments, and how often.
         let mut failed_calls: HashMap<String, u32> = HashMap::new();
         let mut pages_read: u32 = 0;
+        // `outputs/` from step to step, and whether the step just granted
+        // more steps at a checkpoint (the turn is trimmed on the next one).
+        let mut outputs = crate::agent::checkpoint::OutputsWatch::new(session_cwd);
+        let mut trim_after_checkpoint = false;
         // The chat's task plan (`crate::plan`), when one is open, and when to
         // remind the model of its current step: on the turn's first tool
         // result and after several calls without progress, never on every
@@ -3729,6 +3723,49 @@ impl AgentLoop {
             let mut projected_input = tokens::projected_input_tokens(last_usage, &messages);
             let mut wrapup_due = tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
 
+            // The step after a checkpoint the model answered: it has just
+            // summarized its progress, so trim the turn's older tool output
+            // down to a share of the window. Every later call resends less,
+            // and the model forgets nothing its summary did not keep.
+            if std::mem::take(&mut trim_after_checkpoint) && !wrapup_issued {
+                let target = (context_length as f64
+                    * crate::agent::checkpoint::CHECKPOINT_TRIM_RATIO)
+                    as i32;
+                let overhead = projected_input
+                    .saturating_sub(tokens::count_messages_tokens(&messages))
+                    .max(0);
+                if let Some(shrunk) = crate::agent::compaction::mask_live_turn(
+                    &messages,
+                    target.saturating_sub(overhead),
+                    token_cfg,
+                ) {
+                    let before = projected_input;
+                    let after = tokens::count_messages_tokens(&shrunk) + overhead;
+                    tracing::info!(
+                        session_id,
+                        step,
+                        before,
+                        after,
+                        "checkpoint trim: elided older tool output"
+                    );
+                    messages = shrunk;
+                    let _ = event_tx.send(SSEEvent {
+                        event_type: SSEEventType::ToolFinish,
+                        tool_name: Some("__checkpoint_trim__".into()),
+                        tool_result: Some(format!(
+                            "Trimmed earlier steps of this turn at the checkpoint \
+                             ({before} → {after} tokens)."
+                        )),
+                        session_id: Some(session_id.to_string()),
+                        ..Default::default()
+                    });
+                    last_usage = None;
+                    projected_input = after;
+                    wrapup_due =
+                        tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
+                }
+            }
+
             // Before ending the turn for room, make room: mask and drop this
             // turn's older tool output (the same shrink the pre-flight guard
             // uses at the very edge) down to two reserves short of the
@@ -3895,7 +3932,9 @@ impl AgentLoop {
                 // 20th, 40th, 60th... iteration reliably.
                 TurnMode::StepNudge => {
                     if !budget_pending {
-                        messages.push(control_message(BUDGET_SYSTEM_MESSAGE));
+                        messages.push(control_message(crate::agent::checkpoint::message(
+                            step, pages_read, &outputs,
+                        )));
                         pushed_budget_nudge = true;
                     }
                     in_budget_check = true;
@@ -4850,6 +4889,29 @@ impl AgentLoop {
                     }
                     // Filled in below, once every grant this step is counted.
                     answered.push(Some(String::new()));
+                } else if crate::agent::checkpoint::reads_web(name)
+                    && crate::agent::checkpoint::research_closed(pages_read, &outputs)
+                    && metadata.get(crate::cartridges::runner::META_RUN).is_none()
+                {
+                    let text = crate::agent::checkpoint::research_closed_refusal(pages_read);
+                    let _ = event_tx.send(SSEEvent {
+                        event_type: SSEEventType::ToolStart,
+                        tool_name: Some(name.to_string()),
+                        tool_args: tc.function.get("arguments").cloned(),
+                        tool_call_id: Some(tc.id.clone()),
+                        session_id: Some(session_id.to_string()),
+                        ..Default::default()
+                    });
+                    let _ = event_tx.send(SSEEvent {
+                        event_type: SSEEventType::ToolFinish,
+                        tool_name: Some(name.to_string()),
+                        tool_result: Some(text.clone()),
+                        tool_call_id: Some(tc.id.clone()),
+                        session_id: Some(session_id.to_string()),
+                        is_error: Some(true),
+                        ..Default::default()
+                    });
+                    answered.push(Some(text));
                 } else if refuse {
                     let text = tool_cap_refusal(name, max_tool_calls.unwrap_or(0));
                     // A card for the call the model made, so a client shows it
@@ -4950,8 +5012,17 @@ impl AgentLoop {
                     .await
                     .filter(crate::plan::Plan::is_open);
             }
+            // A change to `outputs/` is progress too: the drift reminder
+            // counts calls since the plan or the deliverable last moved.
+            let outputs_changed = outputs.after_step();
+            if budget_granted_this_step {
+                trim_after_checkpoint = true;
+            }
             let plan_note = match &task_plan {
-                Some(p) if plan_drift.after_step(real_calls.len() as u32, plan_called) => {
+                Some(p)
+                    if plan_drift
+                        .after_step(real_calls.len() as u32, plan_called || outputs_changed) =>
+                {
                     p.footer()
                 }
                 _ => None,
@@ -4982,7 +5053,7 @@ impl AgentLoop {
                     Some(note) => format!("{result}{note}"),
                     None => result,
                 };
-                let result = match research_note(&mut pages_read, tc, &result) {
+                let result = match research_note(&mut pages_read, &outputs, tc, &result) {
                     Some(note) => format!("{result}{note}"),
                     None => result,
                 };
@@ -7063,6 +7134,7 @@ fn reports_tool_error(content: &str) -> bool {
 #[cfg(test)]
 mod research_note_tests {
     use super::{research_note, ToolCall};
+    use crate::agent::checkpoint::OutputsWatch;
     use serde_json::json;
 
     fn scrape(args: serde_json::Value) -> ToolCall {
@@ -7074,19 +7146,27 @@ mod research_note_tests {
     }
 
     #[test]
-    fn says_to_write_once_past_25_pages_and_again_past_40() {
+    fn closes_research_once_at_30_pages_with_nothing_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outputs = OutputsWatch::new(Some(tmp.path().to_str().unwrap()));
         let mut n = 0;
         let one = scrape(json!({"url": "https://a"}));
-        for _ in 0..24 {
-            assert!(research_note(&mut n, &one, "{}").is_none());
+        for _ in 0..26 {
+            assert!(research_note(&mut n, &outputs, &one, "{}").is_none());
         }
         let five = scrape(json!({"url": "https://a", "urls": ["b", "c", "d", "e"]}));
-        assert!(research_note(&mut n, &five, "{}").unwrap().contains("read 29 web pages"));
-        for _ in 0..10 {
-            assert!(research_note(&mut n, &one, "{}").is_none());
-        }
-        assert!(research_note(&mut n, &five, "{}").is_some());
-        assert!(research_note(&mut n, &five, "{}").is_none());
+        let note = research_note(&mut n, &outputs, &five, "{}").unwrap();
+        assert!(note.contains("31 web pages"), "{note}");
+        assert!(research_note(&mut n, &outputs, &five, "{}").is_none());
+        // A refused read is not a page read.
+        let before = n;
+        research_note(
+            &mut n,
+            &outputs,
+            &one,
+            "Not run: web reading is closed for now.",
+        );
+        assert_eq!(n, before);
     }
 }
 

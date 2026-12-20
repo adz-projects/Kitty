@@ -192,7 +192,9 @@ binaries still match their source (CI runs it). Full detail in
   library the engine links too: whether a .docx/.xlsx will open in Word or
   Excel or need repair (rules taken from what Word and Excel actually
   refused, one fault at a time; it agreed with them on all 111 benchmark
-  files), formulas Excel cannot parse, the formulas that end in an error
+  files; the child order inside a border, pattern fill, cell format or
+  differential format is enforced, since Excel refuses the whole file for
+  one out of order, while a font's may come in any order), formulas Excel cannot parse, the formulas that end in an error
   after recalculating (IronCalc, fed a sanitized copy because its importer
   prints to stdout), recalculated values for `cells`, formulas that look misaddressed (a
   SUM over cells holding only labels; a group of COUNTIF/SUMIF formulas
@@ -218,7 +220,11 @@ binaries still match their source (CI runs it). Full detail in
   workbook the tool wrote (IronCalc's stamp), since its importer drops what
   it does not know. A computed error Excel cannot read from a file
   (`#CIRC!`, `#SPILL!`, `#CALC!`, ...) is not stored: the formula stays and
-  Excel computes it on opening. No charts, Excel tables, data validation or merges.
+  Excel computes it on opening. A sheet's rows may come as `csv` text
+  instead of JSON rows (`write::csv_rows`), and the description asks for
+  one sheet per call in a big workbook (`create`, then `update`): a 30 KB
+  nested-JSON argument was what a small model got wrong.
+  No charts, Excel tables, data validation or merges.
   IronCalc's user model recalculates after every input unless paused, which
   made a few thousand rows take minutes: the writer pauses it.
 
@@ -230,14 +236,15 @@ binaries still match their source (CI runs it). Full detail in
   second time in a turn (`repeated_failure`); and Python's stdout comes back as its
   first and last 2,000 characters, the whole of it (up to 120 KB) saved
   as `work/python-output-*.txt` for the model to read in part; its
-  `result` is kept to 24 KB. The engine adds a note to the web read that
-  takes a turn past 25 (and 40) pages: stop researching and write
-  (`research_note`). Before a call is
+  `result` is kept to 24 KB. Once a turn has read 30 web pages with nothing
+  saved in the chat's `outputs/`, its web reads are refused until something
+  is saved there (draft first, then check; `agent/checkpoint.rs`, not in
+  cartridge runs). Before a call is
   validated, the engine converts a list or object sent as JSON text and a
   record sent where text is wanted (`{"text": …}` for a plan step), as it
   already did numbers sent as text (`mcp::tools::coerce_tool_args`), and a
   validation error quotes the bad value's start and end only, never a 30 KB
-  argument back.
+  argument back, and says where JSON text that would not convert breaks.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
@@ -418,7 +425,14 @@ engine-managed) and why mixing them is a bug.
   `docs/PLAN_AND_COMPACTION.md`). The engine's `plan` tool lets a model
   write its steps and tick them off; the current step is a ~60-character
   footer on a tool result only at a turn's first tool step or after 4 calls
-  without progress, never in the prompt head. Kitty hides the plan's calls
+  without progress (a change in `outputs/` counts as progress), never in the
+  prompt head. The 20-step checkpoint (`agent/checkpoint.rs`), the one
+  message a small model reliably obeys, states the turn's facts: pages read,
+  what is saved in `outputs/` and how long since it changed, with advice
+  that follows from them; once the model has answered it and asked for more
+  steps, the turn's older tool output is masked (never dropped) down to 40%
+  of the window (`compaction::mask_live_turn`), so every later call resends
+  less. Kitty hides the plan's calls
   unless Settings → General → "Show task plans" is on. Compaction no longer
   asks the summarizer to rewrite the memory: it writes one small, quoted note
   per exchange (locally right after a turn, or in batches with a provider

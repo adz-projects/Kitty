@@ -234,7 +234,11 @@ fn finish(report: &mut Report) {
         && report
             .problems
             .iter()
-            .any(|p| p.severity == Severity::Breaks && p.what.starts_with("not well-formed XML"))
+            .any(|p| {
+                p.severity == Severity::Breaks
+                    && (p.what.starts_with("not well-formed XML")
+                        || p.what.ends_with(xlsx::REFUSED_STYLE))
+            })
     {
         report.opens = "no";
     }

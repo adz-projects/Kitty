@@ -101,6 +101,106 @@ pub struct Written {
     pub check: Report,
 }
 
+/// A sheet's rows from CSV text, for a caller that finds CSV easier to
+/// write than nested JSON (a small model does: in the A/B benchmark one
+/// 30 KB `sheets` argument arrived as JSON text that did not parse, and the
+/// run never saved its workbook). Commas separate values; a value holding a
+/// comma, quote or line break is wrapped in double quotes, a quote inside
+/// written twice. A value that reads as a number becomes one (not one with
+/// a leading zero, like an ID "007"); everything else is text, so `=`
+/// formulas, ISO dates and a leading `'` follow the usual rules.
+pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut row: Vec<Value> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut was_quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut line = 1;
+    let push_field = |row: &mut Vec<Value>, field: &mut String, was_quoted: bool| {
+        let f = std::mem::take(field);
+        row.push(if was_quoted {
+            Value::String(f)
+        } else {
+            csv_value(&f)
+        });
+    };
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = false,
+                '\n' => {
+                    line += 1;
+                    field.push(ch);
+                }
+                _ => field.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                quoted = true;
+                was_quoted = true;
+            }
+            ',' => {
+                push_field(&mut row, &mut field, was_quoted);
+                was_quoted = false;
+            }
+            '\r' => {}
+            '\n' => {
+                push_field(&mut row, &mut field, was_quoted);
+                was_quoted = false;
+                rows.push(std::mem::take(&mut row));
+                line += 1;
+            }
+            _ => field.push(ch),
+        }
+    }
+    if quoted {
+        return Err(format!(
+            "csv: a quoted value opened on or before line {line} is never closed"
+        ));
+    }
+    if !field.is_empty() || was_quoted || !row.is_empty() {
+        push_field(&mut row, &mut field, was_quoted);
+        rows.push(row);
+    }
+    // An empty field is an empty cell.
+    for r in &mut rows {
+        for v in r.iter_mut() {
+            if v.as_str() == Some("") {
+                *v = Value::Null;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn csv_value(raw: &str) -> Value {
+    let t = raw.trim();
+    let digits = t.trim_start_matches('-');
+    let leading_zero = digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0.");
+    let numeric = !t.is_empty()
+        && !leading_zero
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+        && t.chars().any(|c| c.is_ascii_digit());
+    if numeric {
+        if let Ok(i) = t.parse::<i64>() {
+            return Value::from(i);
+        }
+        if let Some(n) = t.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+            return Value::Number(n);
+        }
+    }
+    Value::String(raw.to_string())
+}
+
 /// Writes `sheets` to `path` and checks the result. `Err` carries every
 /// reason nothing was written, one per line.
 pub fn write(
@@ -597,6 +697,38 @@ fn iso_date(s: &str) -> Option<f64> {
     // To the second: the fraction of a day is otherwise a hair under the
     // minute it names, and 14:30 shows as 14:29.
     crate::calc_input::date_serial(s).map(|d| (d * 86_400.0).round() / 86_400.0)
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_rows;
+    use serde_json::json;
+
+    #[test]
+    fn reads_numbers_text_quotes_and_blanks() {
+        let rows = csv_rows(
+            "Item,Qty,Price\r\n\"Steak, ribeye\",2,14.99\n007,,=B2*C2\n\"say \"\"hi\"\"\",-3,1e3\n",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], vec![json!("Item"), json!("Qty"), json!("Price")]);
+        assert_eq!(
+            rows[1],
+            vec![json!("Steak, ribeye"), json!(2), json!(14.99)]
+        );
+        assert_eq!(rows[2], vec![json!("007"), json!(null), json!("=B2*C2")]);
+        assert_eq!(rows[3], vec![json!("say \"hi\""), json!(-3), json!(1000.0)]);
+    }
+
+    #[test]
+    fn a_quoted_value_keeps_its_line_breaks_and_an_unclosed_one_is_refused() {
+        let rows = csv_rows("a,\"two\nlines\"\nb,c").unwrap();
+        assert_eq!(rows[0][1], json!("two\nlines"));
+        assert_eq!(rows[1], vec![json!("b"), json!("c")]);
+        assert!(csv_rows("a,\"open\nb")
+            .unwrap_err()
+            .contains("never closed"));
+    }
 }
 
 #[cfg(test)]

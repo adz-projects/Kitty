@@ -976,6 +976,10 @@ fn handle_event(
             // been, so the user is owed the reason. Routed to its own event
             // (a dismissible banner, like the compaction notice) rather than
             // rendered as a tool card for a tool nobody called.
+            // The engine's checkpoint trim is bookkeeping: nothing to show.
+            if tool_name == "__checkpoint_trim__" {
+                return;
+            }
             if tool_name == "__context_budget__" {
                 crate::overlay_runs::emit_or_buffer(
                     app,
