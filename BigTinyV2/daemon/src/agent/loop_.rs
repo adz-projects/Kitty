@@ -825,6 +825,22 @@ const MAX_STEPS_CEILING: i64 = 10_000;
 /// one to collect their reports, one to answer with them.
 const SPECIALIST_EXTENSION_STEPS: i64 = 2;
 
+/// Minimum token savings required before a checkpoint trim replaces `messages`
+/// and drops `last_usage` (avoiding cache-breaking no-op trims like
+/// `45059 → 45059`).
+const MIN_CHECKPOINT_TRIM_SAVINGS: i32 = 500;
+
+/// Maximum automatic step-budget extensions granted at a checkpoint when
+/// `outputs/` changed during the last window (reserving the forced
+/// `request_more_steps` pause for stalled turns).
+const AUTO_PROGRESS_EXTENSIONS: u32 = 2;
+
+/// Soft per-step reasoning budget for routine intermediate tool-call steps
+/// when neither a delegate `reasoning_cap` nor an explicit `thinking_effort`
+/// is set. Leaves `max_tokens` untouched so large tool arguments are never
+/// truncated, while capping runaway thinking monologues on intermediate turns.
+const INTERMEDIATE_STEP_REASONING_CAP: i32 = 2_048;
+
 /// Carried in the result of a collection the loop performed because the model
 /// answered with specialist tickets outstanding. In the tool result rather than
 /// a control message: it explains *this* result, and a mid-turn user-role
@@ -3569,6 +3585,8 @@ impl AgentLoop {
         let mut wrapup_issued = false;
         // Latch for the one step-limit extension outstanding specialists earn.
         let mut specialist_extension_granted = false;
+        // Count of automatic checkpoint extensions granted for forward progress.
+        let mut auto_progress_extensions: u32 = 0;
         // True after a step-budget checkpoint bounced other tool calls back so
         // the very next iteration keeps offering `request_more_steps` instead
         // of dropping it because `step % 20` moved on to 21.
@@ -3881,28 +3899,41 @@ impl AgentLoop {
                 {
                     let before = projected_input;
                     let after = shrunk_tokens + overhead;
-                    tracing::info!(
-                        session_id,
-                        step,
-                        before,
-                        after,
-                        "checkpoint trim: elided older tool output"
-                    );
-                    messages = shrunk;
-                    let _ = event_tx.send(SSEEvent {
-                        event_type: SSEEventType::ToolFinish,
-                        tool_name: Some("__checkpoint_trim__".into()),
-                        tool_result: Some(format!(
-                            "Trimmed earlier steps of this turn at the checkpoint \
-                             ({before} → {after} tokens)."
-                        )),
-                        session_id: Some(session_id.to_string()),
-                        ..Default::default()
-                    });
-                    last_usage = None;
-                    projected_input = after;
-                    wrapup_due =
-                        tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
+                    // Skip no-op or near-no-op trims so we never discard
+                    // `last_usage` or break the provider's prompt cache for
+                    // negligible savings.
+                    if after.saturating_add(MIN_CHECKPOINT_TRIM_SAVINGS) < before {
+                        let facts = crate::agent::compaction::workspace_facts_note(&messages);
+                        tracing::info!(
+                            session_id,
+                            step,
+                            before,
+                            after,
+                            "checkpoint trim: elided older tool output"
+                        );
+                        messages = shrunk;
+                        if let Some(f) = facts {
+                            pop_control_message(&mut messages, "workspace_facts");
+                            messages.push(control_message_tagged(
+                                format!("[Workspace state retained across trim: {f}]"),
+                                "workspace_facts",
+                            ));
+                        }
+                        let _ = event_tx.send(SSEEvent {
+                            event_type: SSEEventType::ToolFinish,
+                            tool_name: Some("__checkpoint_trim__".into()),
+                            tool_result: Some(format!(
+                                "Trimmed earlier steps of this turn at the checkpoint \
+                                 ({before} → {after} tokens)."
+                            )),
+                            session_id: Some(session_id.to_string()),
+                            ..Default::default()
+                        });
+                        last_usage = None;
+                        projected_input = after;
+                        wrapup_due =
+                            tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
+                    }
                 }
             }
 
@@ -4076,16 +4107,42 @@ impl AgentLoop {
                 // completed tool-loop iteration, so `step % 20 == 0` lands on the
                 // 20th, 40th, 60th... iteration reliably.
                 TurnMode::StepNudge => {
-                    if !budget_pending {
-                        let gate = crate::agent::checkpoint::gate_pages_for(context_length);
-                        messages.push(control_message_tagged(
-                            crate::agent::checkpoint::message_at(step, pages_read, &outputs, gate),
-                            "budget_nudge",
-                        ));
-                        pushed_budget_nudge = true;
+                    // Auto-extend up to AUTO_PROGRESS_EXTENSIONS times when
+                    // outputs/ visibly changed during the last checkpoint
+                    // window, reserving the forced request_more_steps pause
+                    // for stalled turns.
+                    if !budget_pending
+                        && auto_progress_extensions < AUTO_PROGRESS_EXTENSIONS
+                        && !outputs.is_empty()
+                        && outputs.steps_since_change() < 20
+                        && max_steps < MAX_STEPS_CEILING
+                    {
+                        auto_progress_extensions += 1;
+                        max_steps = (max_steps + BUDGET_EXTENSION_STEPS as i64).min(MAX_STEPS_CEILING);
+                        tracing::info!(
+                            session_id,
+                            step,
+                            max_steps,
+                            auto_progress_extensions,
+                            "checkpoint auto-extended: forward progress detected in outputs/"
+                        );
+                    } else {
+                        if !budget_pending {
+                            let gate = crate::agent::checkpoint::gate_pages_for(context_length);
+                            messages.push(control_message_tagged(
+                                crate::agent::checkpoint::message_at(
+                                    step,
+                                    pages_read,
+                                    &outputs,
+                                    gate,
+                                ),
+                                "budget_nudge",
+                            ));
+                            pushed_budget_nudge = true;
+                        }
+                        in_budget_check = true;
+                        budget_tool_offered = true;
                     }
-                    in_budget_check = true;
-                    budget_tool_offered = true;
                 }
                 TurnMode::Normal => {}
             }
@@ -4363,6 +4420,17 @@ impl AgentLoop {
                             .max(0);
                         sampling.reasoning_max_tokens = Some(remaining);
                     }
+                } else if !in_wrapup
+                    && step > 0
+                    && !tools_for_turn.is_empty()
+                    && sampling.effort.is_none()
+                    && sampling.reasoning_max_tokens.is_none()
+                {
+                    // Soft per-step output guard for intermediate tool-call
+                    // turns: caps runaway thinking without limiting `max_tokens`
+                    // for large tool arguments or overriding explicit user
+                    // `thinking_effort` settings.
+                    sampling.reasoning_max_tokens = Some(INTERMEDIATE_STEP_REASONING_CAP);
                 }
                 if in_wrapup {
                     // Counter-intuitive and load-bearing: withdrawing the tools

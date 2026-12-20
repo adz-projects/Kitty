@@ -1066,6 +1066,115 @@ fn mask_one(
     true
 }
 
+/// Deterministic, bounded summary of files already read/inspected/written and
+/// key sandbox facts discovered earlier in the turn, so live-turn trimming
+/// does not cause small models to re-read the same inputs or re-probe WASM.
+pub fn workspace_facts_note(messages: &[Value]) -> Option<String> {
+    let mut read_paths: Vec<String> = Vec::new();
+    let mut written_paths: Vec<String> = Vec::new();
+    let mut wasm_stdlib_note = false;
+    let push_unique = |list: &mut Vec<String>, s: &str, cap: usize| {
+        let s = s.trim();
+        if s.is_empty() || list.len() >= cap {
+            return;
+        }
+        // Keep only the basename or last 2 path segments so the note stays tiny.
+        let norm = s.replace('\\', "/");
+        let short = norm
+            .rsplit('/')
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("/");
+        if !list.iter().any(|x| x == &short) {
+            list.push(short);
+        }
+    };
+    for msg in messages {
+        match msg.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let name = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let raw_args = tc
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .unwrap_or(&Value::Null);
+                        let parsed;
+                        let args = match raw_args {
+                            Value::String(s) => {
+                                parsed = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+                                &parsed
+                            }
+                            other => other,
+                        };
+                        let path = args.get("path").and_then(Value::as_str);
+                        match name {
+                            "lean_excel_inspect"
+                            | "lean_excel_read_rows"
+                            | "lean_file_read"
+                            | "lean_word_read_text"
+                            | "lean_word_read_outline"
+                            | "lean_pdf_read_text"
+                            | "lean_pdf_read_outline" => {
+                                if let Some(p) = path {
+                                    if let Some(sh) = args.get("sheet").and_then(Value::as_str) {
+                                        let label = format!("{p} [{sh}]");
+                                        push_unique(&mut read_paths, &label, 8);
+                                    } else {
+                                        push_unique(&mut read_paths, p, 8);
+                                    }
+                                }
+                            }
+                            "lean_excel_write"
+                            | "lean_word_write_doc"
+                            | "lean_file_write"
+                            | "lean_file_append" => {
+                                if let Some(p) = path {
+                                    push_unique(&mut written_paths, p, 8);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("tool") => {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    if !wasm_stdlib_note
+                        && (c.contains("ModuleNotFoundError")
+                            || c.contains("wasi does not support")
+                            || c.contains("openpyxl MISSING"))
+                    {
+                        wasm_stdlib_note = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !read_paths.is_empty() {
+        parts.push(format!("Already read/inspected: {}.", read_paths.join(", ")));
+    }
+    if !written_paths.is_empty() {
+        parts.push(format!("Already written: {}.", written_paths.join(", ")));
+    }
+    if wasm_stdlib_note {
+        parts.push(
+            "execute_math_python is stdlib-only WASM (no openpyxl/pandas/pip/network)."
+                .to_string(),
+        );
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Mask the tool output of `eligible` groups, oldest first, stopping once
 /// `out` fits `budget_tokens`. Returns whether anything changed; `current`
 /// is kept as the running total of `sizes`.
@@ -1156,13 +1265,27 @@ pub fn shrink_live_turn_counted(
             changed = true;
         }
         if !dropped.is_empty() {
+            let facts = workspace_facts_note(
+                &dropped
+                    .iter()
+                    .map(|&idx| messages[idx].clone())
+                    .collect::<Vec<_>>(),
+            );
+            let mut extra = String::new();
+            if let Some(f) = facts {
+                extra.push(' ');
+                extra.push_str(&f);
+            }
+            if let Some(n) = note {
+                extra.push(' ');
+                extra.push_str(n);
+            }
             let notice = json!({
                 "role": "system",
                 "content": format!(
                     "[{} earlier steps of this turn were elided to stay within the \
-                     context window. Re-run a tool if you need its output again.{}]",
+                     context window. Re-run a tool if you need its output again.{extra}]",
                     dropped.len(),
-                    note.map(|n| format!(" {n}")).unwrap_or_default()
                 )
             });
             let notice_tokens = count_message_tokens(&notice);

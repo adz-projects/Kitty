@@ -35,13 +35,13 @@ pub fn gate_pages_for(context_length: i32) -> u32 {
 
 /// Only trim at a checkpoint once projected input reaches this share of the
 /// context window, avoiding unnecessary prompt-cache breaks on large windows.
-pub const CHECKPOINT_TRIM_TRIGGER_RATIO: f64 = 0.65;
+pub const CHECKPOINT_TRIM_TRIGGER_RATIO: f64 = 0.72;
 
 /// At a checkpoint the turn's older tool output is trimmed down to this
 /// share of the model's context window (only when it is over it). The
 /// model has just summarized its progress, so this is the moment it can
 /// least afford to remember the bulk, and every later call resends less.
-pub const CHECKPOINT_TRIM_RATIO: f64 = 0.4;
+pub const CHECKPOINT_TRIM_RATIO: f64 = 0.50;
 
 /// Steps without a change in `outputs/` after which the checkpoint says so.
 const STALE_STEPS: u32 = 20;
@@ -136,6 +136,10 @@ impl OutputsWatch {
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    pub fn steps_since_change(&self) -> u32 {
+        self.steps_since_change
     }
 
     /// Up to five files with their sizes, for the checkpoint.

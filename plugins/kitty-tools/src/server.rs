@@ -86,19 +86,27 @@ pub struct WordReadOutlineRequest {
 pub enum WordWriteModeParam {
     Create,
     Append,
+    PatchSection,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WordWriteDocRequest {
-    /// Path to the .docx file to create or append to.
+    /// Path to the .docx file to create, append to, or patch in place.
     pub path: String,
     /// Markdown-lite body text: headings (`#`..`####`), bullet and numbered
     /// lists, pipe tables, `**bold**`, `*italic*`, and `[label](url)`
     /// hyperlinks (http/https/mailto only — any other scheme is written as
-    /// plain text with the URL still visible).
+    /// plain text with the URL still visible). Omit when passing `from_path`.
     pub doc_text: Option<String>,
-    /// "create" (default) or "append".
+    /// Instead of inline `doc_text`: path to a Markdown/text file inside the
+    /// session's folders whose contents are read directly from disk.
+    pub from_path: Option<String>,
+    /// Write mode: "create" (default), "append", or "patch_section" (replaces
+    /// content under `section_heading`, keeping the heading itself).
     pub write_mode: Option<WordWriteModeParam>,
+    /// Exact heading text to replace beneath when `write_mode` is "patch_section"
+    /// (case-insensitive match; replaces through the next same/higher heading).
+    pub section_heading: Option<String>,
     /// Document title (create mode defaults to the file stem; append mode
     /// leaves the existing title untouched unless given).
     pub title: Option<String>,
@@ -134,6 +142,12 @@ pub struct ExcelSheetParam {
     /// value holding a comma or quote in double quotes, a quote inside
     /// written twice. Numbers become numbers; formulas start with =.
     pub csv: Option<String>,
+    /// Instead of inline `rows`/`csv`: path to a CSV file inside the session's
+    /// folders (e.g. "work/data.csv"), loaded directly without re-typing rows.
+    pub csv_path: Option<String>,
+    /// Instead of inline `rows`/`csv`: path to a JSON file containing a 2D array
+    /// of cell values inside the session's folders (e.g. "work/rows.json").
+    pub rows_path: Option<String>,
     /// The cell where the first row's first value goes; omit for A1.
     pub start: Option<String>,
     /// Column widths in characters, by column letter or range, e.g.
@@ -147,6 +161,18 @@ pub struct ExcelSheetParam {
     pub header: Option<bool>,
     /// Formatting applied to ranges of cells, in order.
     pub styles: Option<Vec<ExcelStyleParam>>,
+    /// Bulk formula fills applied after `rows`: give one formula for the
+    /// top-left cell of `range` and shift relative refs down/across automatically.
+    pub fills: Option<Vec<ExcelFillParam>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExcelFillParam {
+    /// Target cell range to fill, e.g. "E12:E59" or "B2:M10".
+    pub range: String,
+    /// Excel formula for the top-left cell of `range`, starting with `=`;
+    /// relative refs shift automatically while `$A$1`, `$A1`, `A$1` stay anchored.
+    pub formula: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1156,7 +1182,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_write_doc",
-        description = "Use for: creating a Word document (.docx), or appending to one, from Markdown-style text: headings, lists, tables, bold, italic and links. It is built accessible (real headings, table headers, a language).\nNot for: writing a Python or shell script to build a .docx (call this tool directly instead), or plain text and Markdown files (lean_file_write).\nHow: pass `path` (in outputs/ for a deliverable), `doc_text`, and optional `title` and `language` (defaults to \"en-US\"). `write_mode` is \"create\" (default) for a new file; for a long document, create it with the first part and add the rest with `write_mode` \"append\". Check it with lean_office_check before handing it over."
+        description = "Use for: creating a Word document (.docx), appending to one, or patching one section under a heading, from Markdown-style text: headings, lists, tables, bold, italic and links. It is built accessible (real headings, table headers, a language).\nNot for: writing a Python or shell script to build a .docx (call this tool directly instead), or plain text and Markdown files (lean_file_write).\nHow: pass `path` (in outputs/ for a deliverable) and either `doc_text` or `from_path` (a .md/.txt file in work/ to load directly without re-typing). `write_mode` is \"create\" (default), \"append\", or \"patch_section\" (with `section_heading`, replacing the content under that heading without rewriting the whole document). Check it with lean_office_check before handing it over."
     )]
     pub async fn word_write_doc(&self, Parameters(req): Parameters<WordWriteDocRequest>) -> String {
         offload(move || guarded(move || {
@@ -1164,13 +1190,39 @@ impl KittyToolsServer {
             if let Some(err) = outside_home(&resolved) {
                 return err;
             }
-            let mode = match req.write_mode {
-                Some(WordWriteModeParam::Append) => WriteMode::Append,
-                _ => WriteMode::Create,
+            if req.doc_text.is_some() && req.from_path.is_some() {
+                return error_response(
+                    "INVALID_ARGUMENT",
+                    "Pass either doc_text or from_path, not both",
+                    None,
+                    None,
+                );
+            }
+            let file_text = if let Some(src) = req.from_path.as_deref() {
+                let src_path = resolve(src);
+                if let Some(err) = outside_home(&src_path) {
+                    return err;
+                }
+                match std::fs::read_to_string(&src_path) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        return error_response(
+                            "FILE_NOT_FOUND",
+                            &format!("Cannot read from_path: {e}"),
+                            Some(&src_path.to_string_lossy()),
+                            None,
+                        )
+                    }
+                }
+            } else {
+                None
             };
+            let body_text = file_text.as_deref().or(req.doc_text.as_deref());
+            let is_patch = matches!(req.write_mode, Some(WordWriteModeParam::PatchSection));
+            let is_append = matches!(req.write_mode, Some(WordWriteModeParam::Append));
             let language = req.language.as_deref().unwrap_or("en-US");
 
-            if matches!(mode, WriteMode::Append) && !resolved.exists() {
+            if (is_append || is_patch) && !resolved.exists() {
                 return error_response(
                     "DOCX_NOT_FOUND",
                     "Document does not exist",
@@ -1179,7 +1231,9 @@ impl KittyToolsServer {
                 );
             }
 
-            let mode_label = if matches!(mode, WriteMode::Append) {
+            let mode_label = if is_patch {
+                "patch_section"
+            } else if is_append {
                 "append"
             } else {
                 "create"
@@ -1191,14 +1245,39 @@ impl KittyToolsServer {
                 image_gate: Some(crate::paths::path_within_allowed),
                 ..Default::default()
             };
-            match docx::write::write_document_with_options(
-                &resolved,
-                req.doc_text.as_deref(),
-                mode,
-                req.title.as_deref(),
-                language,
-                &options,
-            ) {
+            let outcome = if is_patch {
+                let Some(heading) = req.section_heading.as_deref().filter(|h| !h.trim().is_empty()) else {
+                    return error_response(
+                        "INVALID_ARGUMENT",
+                        "section_heading is required when write_mode is \"patch_section\"",
+                        None,
+                        None,
+                    );
+                };
+                docx::write::patch_section_with_options(
+                    &resolved,
+                    heading,
+                    body_text,
+                    req.title.as_deref(),
+                    language,
+                    &options,
+                )
+            } else {
+                let mode = if is_append {
+                    WriteMode::Append
+                } else {
+                    WriteMode::Create
+                };
+                docx::write::write_document_with_options(
+                    &resolved,
+                    body_text,
+                    mode,
+                    req.title.as_deref(),
+                    language,
+                    &options,
+                )
+            };
+            match outcome {
                 Ok(result) => success_response(
                     json!({"path": result.path, "mode": result.mode, "language": result.language}),
                     Some("Document saved with WCAG accessibility metadata."),
@@ -1242,7 +1321,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_write",
-        description = "Use for: making an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, fonts, column widths and frozen panes. Formulas are checked, computed and saved with their values.\nNot for: writing a Python or shell script to build a .xlsx (call this tool directly instead), or reading a spreadsheet (lean_excel_inspect + lean_excel_read_rows). Regular data tables with header rows work normally; only embedded charts, structured Excel Table objects (ListObjects), data validation and merged cells are unsupported — if the user wants a chart, keep the data and formulas here and show the chart inline with generate_accessible_chart (group \"viz\") rather than writing a script.\nHow: pass `path` (in outputs/ for a deliverable) and `sheets`, each with `rows` or `csv` text. For several sheets or many rows, write one sheet per call: the first with mode \"create\", each further one with mode \"update\". Pass `read_back` with the key cells (totals, results) to see their computed values; the file is already checked, so there is no need to open it again. A formula Excel could not read stops the write and is named."
+        description = "Use for: making an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, fonts, column widths and frozen panes. Formulas are checked, computed and saved with their values.\nNot for: writing a Python or shell script to build a .xlsx (call this tool directly instead), or reading a spreadsheet (lean_excel_inspect + lean_excel_read_rows). Regular data tables with header rows work normally; only embedded charts, structured Excel Table objects (ListObjects), data validation and merged cells are unsupported — if the user wants a chart, keep the data and formulas here and show the chart inline with generate_accessible_chart (group \"viz\") rather than writing a script.\nHow: pass `path` (in outputs/ for a deliverable) and `sheets`, each with `rows`, `csv`, `csv_path`, or `rows_path` (prefer `csv_path`/`rows_path` for large computed tables so you do not re-type rows). Use `fills` to write one formula across a whole range (`E12:E59`) with automatic relative-ref shifting, and `styles` by range for formatting. For several sheets or many rows, write one sheet per call: the first with mode \"create\", each further one with mode \"update\". Pass `read_back` with the key cells (totals, results) to see their computed values; the file is already checked, so there is no need to open it again. A formula Excel could not read stops the write and is named."
     )]
     pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
         offload(move || guarded(move || tools::office::excel_write(req))).await

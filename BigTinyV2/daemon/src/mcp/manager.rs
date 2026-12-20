@@ -899,9 +899,11 @@ impl MCPManager {
         }
         let args = coerced.as_ref().unwrap_or(args);
         if let Err(msg) = validate_tool_args(&tool, args) {
+            let detail = crate::mcp::tools::json_string_parse_hint(&tool, args)
+                .unwrap_or(msg);
             return error_result(
                 tool_name,
-                format!("[Invalid arguments for tool '{tool_name}': {msg}]"),
+                format!("[Invalid arguments for tool '{tool_name}': {detail}]"),
             );
         }
 

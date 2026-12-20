@@ -147,24 +147,104 @@ pub fn excel_write(req: crate::server::ExcelWriteRequest) -> String {
     };
     let mut sheet_params = req.sheets;
     for s in &mut sheet_params {
-        let Some(text) = s.csv.take() else { continue };
-        if !s.rows.is_empty() {
+        let has_inline_rows = !s.rows.is_empty();
+        let sources = usize::from(has_inline_rows)
+            + usize::from(s.csv.is_some())
+            + usize::from(s.csv_path.is_some())
+            + usize::from(s.rows_path.is_some());
+        if sources > 1 {
             return error_response(
                 "INVALID_ARGUMENT",
-                &format!("sheet \"{}\" gives both rows and csv", s.name),
+                &format!(
+                    "sheet \"{}\" gives more than one of rows, csv, csv_path, rows_path",
+                    s.name
+                ),
                 None,
-                Some("Give one of them."),
+                Some("Pass only one data source per sheet."),
             );
         }
-        match office_check::write::csv_rows(&text) {
-            Ok(rows) => s.rows = rows,
-            Err(e) => {
+        if let Some(csv_path) = s.csv_path.take() {
+            let p = resolve(&csv_path);
+            if !path_within_allowed(&p) {
                 return error_response(
-                    "INVALID_ARGUMENT",
-                    &format!("sheet \"{}\": {e}", s.name),
-                    None,
-                    Some("Close the quoted value, or write the rows as `rows`."),
-                )
+                    "PATH_OUTSIDE_HOME",
+                    "csv_path is outside the directories this session may access",
+                    Some(&p.to_string_lossy()),
+                    Some(&allowed_roots_hint()),
+                );
+            }
+            let text = match std::fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) => {
+                    return error_response(
+                        "FILE_NOT_FOUND",
+                        &format!("sheet \"{}\": cannot read csv_path: {e}", s.name),
+                        Some(&p.to_string_lossy()),
+                        None,
+                    )
+                }
+            };
+            match office_check::write::csv_rows(&text) {
+                Ok(rows) => s.rows = rows,
+                Err(e) => {
+                    return error_response(
+                        "INVALID_ARGUMENT",
+                        &format!("sheet \"{}\" ({csv_path}): {e}", s.name),
+                        None,
+                        Some("Fix the quoted value on the named line in the CSV file."),
+                    )
+                }
+            }
+        } else if let Some(rows_path) = s.rows_path.take() {
+            let p = resolve(&rows_path);
+            if !path_within_allowed(&p) {
+                return error_response(
+                    "PATH_OUTSIDE_HOME",
+                    "rows_path is outside the directories this session may access",
+                    Some(&p.to_string_lossy()),
+                    Some(&allowed_roots_hint()),
+                );
+            }
+            let text = match std::fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) => {
+                    return error_response(
+                        "FILE_NOT_FOUND",
+                        &format!("sheet \"{}\": cannot read rows_path: {e}", s.name),
+                        Some(&p.to_string_lossy()),
+                        None,
+                    )
+                }
+            };
+            match serde_json::from_str::<Vec<Vec<serde_json::Value>>>(&text) {
+                Ok(rows) => s.rows = rows,
+                Err(e) => {
+                    return error_response(
+                        "INVALID_ARGUMENT",
+                        &format!(
+                            "sheet \"{}\" ({rows_path}): invalid JSON rows array at line {}, col {}: {e}",
+                            s.name,
+                            e.line(),
+                            e.column()
+                        ),
+                        None,
+                        Some("Save a JSON array of row arrays, e.g. [[\"A\",1],[\"=A2+1\"]]."),
+                    )
+                }
+            }
+        } else if let Some(text) = s.csv.take() {
+            match office_check::write::csv_rows(&text) {
+                Ok(rows) => s.rows = rows,
+                Err(e) => {
+                    return error_response(
+                        "INVALID_ARGUMENT",
+                        &format!("sheet \"{}\": {e}", s.name),
+                        None,
+                        Some(
+                            "Close or double the quote on the named line, write the CSV to work/ and pass csv_path, or use `rows`.",
+                        ),
+                    )
+                }
             }
         }
     }
@@ -191,6 +271,15 @@ pub fn excel_write(req: crate::server::ExcelWriteRequest) -> String {
                     number_format: st.number_format,
                     align: st.align,
                     font_size: st.font_size,
+                })
+                .collect(),
+            fills: s
+                .fills
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| office_check::write::FormulaFillSpec {
+                    range: f.range,
+                    formula: f.formula,
                 })
                 .collect(),
         })

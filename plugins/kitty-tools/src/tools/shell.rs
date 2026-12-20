@@ -179,7 +179,8 @@ fn description_for(os: shell_policy::Os, path: Option<&str>) -> String {
          commands only read, and need no approval while they stay in the chat's folders: \
          {reads_text}; use one of them on its own, without {joins}.\n\
          Not for: reading or editing a text file (lean_file_read and the replace tools number \
-         lines and keep its encoding); making or converting .xlsx or .docx files by script, COM \
+         lines and keep its encoding); writing or running host Python scripts unless the user \
+         explicitly asked for one; making or converting .xlsx or .docx files by script, COM \
          or XML (lean_excel_write, lean_word_write_doc: group \"office\"); reading .pdf, .docx \
          or .xlsx files (their readers); charts or tables in the chat (generate_accessible_*); \
          calculations (execute_math_python); or downloading a URL (lean_web_scrape with path). \

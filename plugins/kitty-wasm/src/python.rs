@@ -287,6 +287,31 @@ sys.stderr.flush()
 _kitty_emit(_kitty_envelope)
 "#;
 
+fn sandbox_error_hint(kind: &str, message: &str) -> Option<&'static str> {
+    if matches!(kind, "ModuleNotFoundError" | "ImportError") {
+        return Some(
+            "execute_math_python is sandboxed stdlib-only WASM Python (no openpyxl, pandas, \
+             numpy, win32com, or pip). Do not write host Python scripts unless the user \
+             explicitly asked for one — use lean_excel_inspect / lean_excel_read_rows / \
+             lean_excel_write (with csv_path/rows_path/fills) for spreadsheets, \
+             lean_word_read_text / lean_word_write_doc for Word docs, and lean_file_* for \
+             text files.",
+        );
+    }
+    if kind == "OSError"
+        && (message.contains("wasi does not support")
+            || message.contains("Errno 58")
+            || message.contains("not supported"))
+    {
+        return Some(
+            "WASM Python has no network, subprocess, or pip support. Use lean_web_scrape \
+             (with `path` to save files) for URLs, lean_excel_*/lean_word_* for Office files, \
+             and lean_file_* for text files; do not write host Python unless explicitly asked.",
+        );
+    }
+    None
+}
+
 fn truncate_result(value: Value) -> (Value, bool, usize) {
     let serialized = serde_json::to_string(&value).unwrap_or_default();
     let size = serialized.len();
@@ -559,6 +584,11 @@ pub fn run_python(
                 );
             }
             error.insert("hint".into(), json!(hint));
+        } else if let Some(hint) = sandbox_error_hint(
+            kind,
+            error.get("message").and_then(Value::as_str).unwrap_or(""),
+        ) {
+            error.insert("hint".into(), json!(hint));
         }
     }
 
@@ -769,5 +799,15 @@ mod tests {
         let corrupt = dir.path().join("corrupt.json");
         std::fs::write(&corrupt, b"not json").unwrap();
         assert_eq!(read_result_envelope(&corrupt).unwrap(), None);
+    }
+
+    #[test]
+    fn sandbox_error_hint_guides_away_from_host_python() {
+        let h = sandbox_error_hint("ModuleNotFoundError", "No module named 'openpyxl'").unwrap();
+        assert!(h.contains("stdlib-only WASM"), "{h}");
+        assert!(h.contains("never") || h.contains("Do not write host Python"), "{h}");
+        assert!(h.contains("lean_excel_write"), "{h}");
+        assert!(sandbox_error_hint("OSError", "[Errno 58] wasi does not support pip").is_some());
+        assert!(sandbox_error_hint("ValueError", "bad literal").is_none());
     }
 }

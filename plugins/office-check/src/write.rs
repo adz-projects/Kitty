@@ -53,6 +53,19 @@ pub struct SheetSpec {
     pub header: Option<bool>,
     #[serde(default)]
     pub styles: Vec<StyleSpec>,
+    /// Bulk formula fills applied after `rows`: write one Excel formula for
+    /// the top-left cell of `range` and shift relative references across the
+    /// whole range automatically (`$A$1`, `$A1`, `A$1` stay anchored).
+    #[serde(default)]
+    pub fills: Vec<FormulaFillSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FormulaFillSpec {
+    /// Target range, e.g. `"E12:E59"` or `"B2:M10"`.
+    pub range: String,
+    /// Formula written for the top-left cell of `range`, starting with `=`.
+    pub formula: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -162,8 +175,9 @@ pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
                 }
                 c if c.is_whitespace() => {}
                 _ => {
+                    let snippet = line_snippet(text, line);
                     return Err(format!(
-                        "csv: unexpected character '{ch}' after closing quote on line {line}"
+                        "csv: unexpected character '{ch}' after closing quote on line {line} ({snippet})"
                     ));
                 }
             }
@@ -190,8 +204,9 @@ pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
         }
     }
     if quoted {
+        let snippet = line_snippet(text, line);
         return Err(format!(
-            "csv: a quoted value opened on or before line {line} is never closed"
+            "csv: a quoted value opened on or before line {line} is never closed ({snippet})"
         ));
     }
     if !field.is_empty() || was_quoted || !row.is_empty() {
@@ -291,6 +306,147 @@ pub fn write(
     })
 }
 
+/// Short preview of a 1-based line inside CSV text, for actionable errors.
+fn line_snippet(text: &str, line: usize) -> String {
+    let raw = text.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
+    if raw.chars().count() <= 100 {
+        raw.to_string()
+    } else {
+        let mut s: String = raw.chars().take(100).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Shift relative A1-style cell references inside an Excel formula by `(dc, dr)`.
+/// Preserves string literals (`"..."`), sheet qualifiers (`'Sheet 1'!`, `Sheet1!`),
+/// function names (`SUM(`), and `$`-anchored coordinates (`$A$1`, `$A1`, `A$1`).
+pub fn shift_formula(formula: &str, dc: i32, dr: i32) -> String {
+    if dc == 0 && dr == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_quoted_sheet = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_str {
+            out.push(ch);
+            if ch == '"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_str = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_quoted_sheet {
+            out.push(ch);
+            if ch == '\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_quoted_sheet = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            in_quoted_sheet = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        // Only start a cell ref token at a non-identifier boundary.
+        let prev_ok = i == 0
+            || !matches!(
+                bytes[i - 1],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'$'
+            );
+        if prev_ok && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let start = i;
+            let abs_col = if bytes[i] == b'$' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+            let col_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let col_len = i - col_start;
+            let abs_row = if col_len > 0 && i < bytes.len() && bytes[i] == b'$' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+            let row_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let row_len = i - row_start;
+            let next_ok = i == bytes.len()
+                || !matches!(
+                    bytes[i],
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'(' | b'!'
+                );
+            if col_len >= 1 && col_len <= 3 && row_len >= 1 && row_len <= 7 && next_ok {
+                let col_str = &formula[col_start..col_start + col_len];
+                let row_str = &formula[row_start..row_start + row_len];
+                let mut col_num: i32 = 0;
+                for b in col_str.bytes() {
+                    col_num = col_num * 26 + (b.to_ascii_uppercase() - b'A' + 1) as i32;
+                }
+                let row_num = row_str.parse::<i32>().unwrap_or(0);
+                // Excel max column XFD = 16384, max row = 1048576.
+                if (1..=16_384).contains(&col_num) && (1..=1_048_576).contains(&row_num) {
+                    let new_col = if abs_col { col_num } else { (col_num + dc).clamp(1, 16_384) };
+                    let new_row = if abs_row { row_num } else { (row_num + dr).clamp(1, 1_048_576) };
+                    if abs_col {
+                        out.push('$');
+                    }
+                    out.push_str(&col_label(new_col as u32));
+                    if abs_row {
+                        out.push('$');
+                    }
+                    out.push_str(&new_row.to_string());
+                    continue;
+                }
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn col_label(mut col: u32) -> String {
+    let mut chars = Vec::new();
+    while col > 0 {
+        let rem = (col - 1) % 26;
+        chars.push((b'A' + rem as u8) as char);
+        col = (col - 1) / 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
 /// Everything that would make the workbook wrong, found before writing.
 fn validate(sheets: &[SheetSpec]) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -348,6 +504,32 @@ fn validate(sheets: &[SheetSpec]) -> Result<(), String> {
                 if hex_color(c).is_none() {
                     errors.push(format!("{}: colour \"{c}\" is not like #DDEBF7", s.name));
                 }
+            }
+        }
+        for f in &s.fills {
+            let Some(((c1, r1), (c2, r2))) = parse_range(&f.range) else {
+                errors.push(format!(
+                    "{}: fill range \"{}\" is not like E12:E59",
+                    s.name, f.range
+                ));
+                continue;
+            };
+            if !f.formula.starts_with('=') || f.formula.len() < 2 {
+                errors.push(format!(
+                    "{}: fill formula for \"{}\" must start with '='",
+                    s.name, f.range
+                ));
+                continue;
+            }
+            let span = (c2 - c1 + 1) as usize * (r2 - r1 + 1) as usize;
+            total += span;
+            if let Err(why) = crate::formula::check(&f.formula) {
+                errors.push(format!(
+                    "{}!{}: Excel cannot read fill formula {} ({why})",
+                    s.name,
+                    cell_name(c1, r1),
+                    crate::xlsx::clip(&f.formula, 80)
+                ));
             }
         }
         for col in s.widths.keys() {
@@ -467,6 +649,19 @@ fn fill_sheet(model: &mut UserModel, spec: &SheetSpec) -> Result<SheetSummary, S
     if header && width > 0 {
         let area = Area { sheet, row: r0 as i32, column: c0 as i32, width: width as i32, height: 1 };
         model.update_range_style(&area, "font.b", "true")?;
+    }
+    for f in &spec.fills {
+        let Some(((c1, r1), (c2, r2))) = parse_range(&f.range) else {
+            continue;
+        };
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                let shifted = shift_formula(&f.formula, (c - c1) as i32, (r - r1) as i32);
+                model.set_user_input(sheet, r as i32, c as i32, &shifted)?;
+                cells += 1;
+                formulas += 1;
+            }
+        }
     }
     for st in &spec.styles {
         apply_style(model, sheet, st)?;
@@ -868,5 +1063,36 @@ mod tests {
         assert!(hex_color("blue").is_none());
         assert_eq!(iso_date("2025-06-27"), Some(45835.0));
         assert!(iso_date("2025-6-27").is_none() && iso_date("Q3 2025").is_none());
+    }
+
+    #[test]
+    fn shift_formula_preserves_anchors_strings_and_sheets() {
+        assert_eq!(shift_formula("=A2*$B$1+$A2+B$1", 2, 3), "=C5*$B$1+$A5+D$1");
+        assert_eq!(
+            shift_formula(r#"=IF(A1="B2",'Sheet 1'!C3,SUM(D4:E4))"#, 1, 2),
+            r#"=IF(B3="B2",'Sheet 1'!D5,SUM(E6:F6))"#
+        );
+        assert_eq!(shift_formula("=Sheet2!B2+A2", 0, 5), "=Sheet2!B7+A7");
+    }
+
+    #[test]
+    fn csv_error_includes_offending_line_snippet() {
+        let err = csv_rows("a,b\n\"oops\"junk,c\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("oops"), "{err}");
+    }
+
+    #[test]
+    fn fills_shift_formulas_and_evaluate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fills.xlsx");
+        let sheets = vec![sheet(json!({
+            "name": "Data",
+            "rows": [["x", "y", "sum"], [1, 10], [2, 20], [3, 30]],
+            "fills": [{"range": "C2:C4", "formula": "=A2+B2"}]
+        }))];
+        let written = write(&path, &sheets, Mode::Create, &["Data!C2:C4".into()]).unwrap();
+        assert!(written.check.summary("fills.xlsx").is_none(), "{:?}", written.check);
+        assert_eq!(written.sheets[0].formulas, 3);
     }
 }

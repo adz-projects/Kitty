@@ -1193,9 +1193,35 @@ fn set_lang_in_doc_defaults(styles_xml: &str, language: &str) -> String {
 // `<w:sectPr>`.
 // ---------------------------------------------------------------------------
 
+/// Additive entry point: replaces the content immediately under the matching
+/// heading (preserving the heading paragraph itself) up to the next heading
+/// of the same or higher level (or `<w:sectPr>`).
+pub fn patch_section_with_options(
+    path: &Path,
+    section_heading: &str,
+    doc_text: Option<&str>,
+    title: Option<&str>,
+    language: &str,
+    options: &WriteOptions,
+) -> Result<WriteResult, DocxError> {
+    let _guard = crate::file_lock::lock(path);
+    modify_existing(path, doc_text, Some(section_heading), title, language, options)
+}
+
 fn append(
     path: &Path,
     doc_text: Option<&str>,
+    title: Option<&str>,
+    language: &str,
+    options: &WriteOptions,
+) -> Result<WriteResult, DocxError> {
+    modify_existing(path, doc_text, None, title, language, options)
+}
+
+fn modify_existing(
+    path: &Path,
+    doc_text: Option<&str>,
+    section_heading: Option<&str>,
     title: Option<&str>,
     language: &str,
     options: &WriteOptions,
@@ -1279,7 +1305,10 @@ fn append(
         ctx.links.add_footnotes();
     }
 
-    let spliced = splice_before_sect_pr(&document_xml, &new_body);
+    let spliced = match section_heading {
+        Some(heading) => splice_section_body(&document_xml, heading, &new_body)?,
+        None => splice_before_sect_pr(&document_xml, &new_body),
+    };
     // A document written by an older build of this writer has no `xmlns:r` on
     // its root, and `r:id` against an undeclared prefix is not well-formed XML
     // — Word refuses to open the file at all. Only touched when links were
@@ -1363,7 +1392,11 @@ fn append(
 
     Ok(WriteResult {
         path: path.to_string_lossy().to_string(),
-        mode: "append",
+        mode: if section_heading.is_some() {
+            "patch_section"
+        } else {
+            "append"
+        },
         language: language.to_string(),
     })
 }
@@ -1423,6 +1456,133 @@ fn merge_footnotes(existing: &str, ctx: &RenderCtx) -> String {
         Some(idx) => format!("{}{additions}{}", &existing[..idx], &existing[idx..]),
         None => existing.to_string(),
     }
+}
+
+/// Replace the body XML immediately following a matching heading paragraph
+/// up to the next heading of equal or higher level (or `<w:sectPr>`).
+fn splice_section_body(
+    document_xml: &str,
+    heading: &str,
+    new_body_xml: &str,
+) -> Result<String, DocxError> {
+    let want = heading.trim().to_lowercase();
+    if want.is_empty() {
+        return Err(DocxError::Corrupt(
+            "section_heading must not be empty".to_string(),
+        ));
+    }
+    let body_open = document_xml
+        .find("<w:body")
+        .and_then(|i| document_xml[i..].find('>').map(|j| i + j + 1))
+        .ok_or_else(|| DocxError::Corrupt("missing <w:body>".to_string()))?;
+    let body_end = document_xml[body_open..]
+        .find("<w:sectPr")
+        .or_else(|| document_xml[body_open..].find("</w:body>"))
+        .map(|i| body_open + i)
+        .ok_or_else(|| DocxError::Corrupt("missing </w:body>".to_string()))?;
+
+    let mut pos = body_open;
+    let mut found: Option<(usize, u8)> = None;
+    let mut replace_end = body_end;
+    let mut seen_headings: Vec<String> = Vec::new();
+    while pos < body_end {
+        let slice = &document_xml[pos..body_end];
+        let Some(next_p) = slice.find("<w:p") else {
+            break;
+        };
+        let p_start = pos + next_p;
+        // Skip <w:pPr, <w:proofErr, etc. — must be `<w:p>` or `<w:p `.
+        let after = document_xml.as_bytes().get(p_start + 4).copied();
+        if !matches!(after, Some(b'>') | Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t')) {
+            pos = p_start + 4;
+            continue;
+        }
+        // Check self-closing `<w:p .../>` before searching for `</w:p>`.
+        let tag_end = document_xml[p_start..body_end]
+            .find('>')
+            .map(|j| p_start + j);
+        let p_end = if tag_end.is_some_and(|e| document_xml.as_bytes().get(e - 1) == Some(&b'/')) {
+            tag_end.unwrap() + 1
+        } else if let Some(rel_close) = document_xml[p_start..body_end].find("</w:p>") {
+            p_start + rel_close + 6
+        } else {
+            break;
+        };
+        // Skip paragraphs inside `<w:tbl>` by checking whether a table starts before this paragraph.
+        if let Some(tbl_rel) = document_xml[pos..p_start].find("<w:tbl") {
+            let tbl_start = pos + tbl_rel;
+            let tbl_after = document_xml.as_bytes().get(tbl_start + 6).copied();
+            if matches!(tbl_after, Some(b'>') | Some(b' ')) {
+                if let Some(tbl_close_rel) = document_xml[tbl_start..body_end].find("</w:tbl>") {
+                    pos = tbl_start + tbl_close_rel + 8;
+                    continue;
+                }
+            }
+        }
+        let p_xml = &document_xml[p_start..p_end];
+        if let Some(lvl) = heading_level_of_p(p_xml) {
+            let txt = plain_text_of_p(p_xml);
+            let txt_norm = txt.trim().to_lowercase();
+            if let Some((_, target_lvl)) = found {
+                if lvl <= target_lvl {
+                    replace_end = p_start;
+                    break;
+                }
+            } else {
+                if !txt.trim().is_empty() && seen_headings.len() < 12 {
+                    seen_headings.push(txt.trim().to_string());
+                }
+                if txt_norm == want {
+                    found = Some((p_end, lvl));
+                }
+            }
+        }
+        pos = p_end;
+    }
+
+    let Some((replace_start, _)) = found else {
+        let hint = if seen_headings.is_empty() {
+            "no headings found".to_string()
+        } else {
+            format!("headings present: {}", seen_headings.join(" | "))
+        };
+        return Err(DocxError::Corrupt(format!(
+            "section heading \"{heading}\" not found ({hint})"
+        )));
+    };
+    let mut out = String::with_capacity(document_xml.len() + new_body_xml.len());
+    out.push_str(&document_xml[..replace_start]);
+    out.push_str(new_body_xml);
+    out.push_str(&document_xml[replace_end..]);
+    Ok(out)
+}
+
+fn heading_level_of_p(p_xml: &str) -> Option<u8> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"<w:pStyle\s+w:val="(Heading([1-6])|Title)""#).unwrap());
+    let caps = re.captures(p_xml)?;
+    if let Some(d) = caps.get(2) {
+        d.as_str().parse::<u8>().ok()
+    } else {
+        Some(0)
+    }
+}
+
+fn plain_text_of_p(p_xml: &str) -> String {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"<w:t(?:\s[^>]*)?>([^<]*)</w:t>"#).unwrap());
+    let mut s = String::new();
+    for caps in re.captures_iter(p_xml) {
+        let raw = &caps[1];
+        s.push_str(
+            &raw.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
+        );
+    }
+    s
 }
 
 fn splice_before_sect_pr(document_xml: &str, new_body_xml: &str) -> String {
@@ -2149,5 +2309,49 @@ mod tests {
         assert_eq!(rels.matches("relationships/footnotes").count(), 1, "{rels}");
         let ct = zip_part(&doc, "[Content_Types].xml").unwrap();
         assert_eq!(ct.matches("/word/footnotes.xml").count(), 1, "{ct}");
+    }
+
+    #[test]
+    fn patch_section_replaces_only_target_section_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("report.docx");
+        write_document(
+            &doc,
+            Some("# Intro\n\nOld intro.\n\n## Details\n\nOld detail.\n\n### Sub\n\nOld sub.\n\n# Conclusion\n\nKeep me."),
+            WriteMode::Create,
+            None,
+            "en-US",
+        )
+        .unwrap();
+        patch_section_with_options(
+            &doc,
+            "Details",
+            Some("New detail paragraph."),
+            None,
+            "en-US",
+            &WriteOptions::default(),
+        )
+        .unwrap();
+        let body = zip_part(&doc, "word/document.xml").unwrap();
+        assert!(body.contains("Old intro."), "{body}");
+        assert!(body.contains("Details"), "{body}");
+        assert!(body.contains("New detail paragraph."), "{body}");
+        assert!(!body.contains("Old detail."), "{body}");
+        assert!(!body.contains("Old sub."), "{body}");
+        assert!(body.contains("Keep me."), "{body}");
+
+        let err = match patch_section_with_options(
+            &doc,
+            "Missing",
+            Some("x"),
+            None,
+            "en-US",
+            &WriteOptions::default(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing heading error"),
+        };
+        let msg = format!("{err:?}");
+        assert!(msg.contains("Details"), "{msg}");
     }
 }

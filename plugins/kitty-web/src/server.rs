@@ -56,12 +56,13 @@ pub struct WebSearchReadChunkRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WebScrapeRequest {
-    /// The URL to scrape.
-    pub url: String,
-    /// More pages to read in the same call, up to 5 besides `url`, fetched
-    /// at once: one call instead of one per page. Each page comes back
-    /// capped at `max_chars` (default 5000 when several are read). Not with
-    /// `path`.
+    /// The URL to scrape. May be omitted when passing `urls`.
+    pub url: Option<String>,
+    /// More pages to read in the same call, up to 5 besides `url` (or up to 6
+    /// when `url` is omitted), fetched at once: one call instead of one per
+    /// page. Each page comes back capped at `max_chars` (default 5000 when
+    /// several are read). With `path`, pass a directory to save each page as a
+    /// numbered file.
     pub urls: Option<Vec<String>>,
     /// Optional keyword filter — returns only the markdown blocks matching it.
     pub query: Option<String>,
@@ -301,30 +302,11 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or downloading via curl, wget or Invoke-WebRequest in lean_shell (use this tool with `path` instead).\nHow: pass `url`; continue with the reply's metadata.next_offset as offset, or pass `query` for only the matching parts. Up to 5 more pages in `urls` are fetched together, each shorter. Pass `path` to save the page or document to a file directly, which is faster and exact. Once you have enough to write, save a first version of the deliverable before reading more pages to fill gaps. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
+        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or downloading via curl, wget or Invoke-WebRequest in lean_shell (use this tool with `path` instead).\nHow: pass `url` (or `urls` for up to 6 pages at once); continue a single page with metadata.next_offset as offset, or pass `query` for only matching parts. Pass `path` (a file path for one URL, or a folder path for `urls`) to save pages or documents to disk directly, which is faster and exact. Once you have enough to write, save a first version of the deliverable before reading more pages to fill gaps. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
-        if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
-            if req.urls.as_ref().is_some_and(|u| u.iter().any(|x| !x.trim().is_empty())) {
-                return crate::envelope::error_response(
-                    "INVALID_ARGUMENT",
-                    "`path` cannot be combined with `urls`",
-                    None,
-                    Some("Save one URL per call when passing `path`, or omit `path` to read multiple `urls`."),
-                );
-            }
-            return guarded_async(scrape::web_scrape_to_file(
-                &req.url,
-                path,
-                req.output_format.as_deref().unwrap_or("markdown"),
-                req.include_links.unwrap_or(false),
-                req.favor_precision.unwrap_or(false),
-            ))
-            .await;
-        }
         let mut urls: Vec<String> = Vec::new();
-        let primary = req.url.trim();
-        if !primary.is_empty() {
+        if let Some(primary) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             urls.push(primary.to_string());
         }
         for u in req.urls.iter().flatten() {
@@ -333,22 +315,93 @@ impl KittyWebServer {
                 urls.push(u.to_string());
             }
         }
+        if urls.is_empty() {
+            return crate::envelope::error_response(
+                "INVALID_ARGUMENT",
+                "Provide `url` or at least one entry in `urls`.",
+                None,
+                None,
+            );
+        }
+        let format = req.output_format.as_deref().unwrap_or("markdown");
+        let include_links = req.include_links.unwrap_or(false);
+        let favor_precision = req.favor_precision.unwrap_or(false);
+        if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
+            if urls.len() == 1 {
+                return guarded_async(scrape::web_scrape_to_file(
+                    &urls[0],
+                    path,
+                    format,
+                    include_links,
+                    favor_precision,
+                ))
+                .await;
+            }
+            let dir = std::path::Path::new(path.trim());
+            if dir.extension().is_some() && !dir.is_dir() {
+                return crate::envelope::error_response(
+                    "INVALID_ARGUMENT",
+                    "When combining `path` with multiple `urls`, `path` must be a folder (not a single file).",
+                    Some(path),
+                    Some("Pass a folder path like work/sources, or save one URL per call."),
+                );
+            }
+            let skipped = urls.len().saturating_sub(MAX_PAGES_PER_CALL);
+            urls.truncate(MAX_PAGES_PER_CALL);
+            let ext = if format == "text" { "txt" } else { "md" };
+            let file_paths: Vec<String> = (0..urls.len())
+                .map(|i| dir.join(format!("page-{}.{}", i + 1, ext)).to_string_lossy().into_owned())
+                .collect();
+            let futures: Vec<_> = urls
+                .iter()
+                .zip(file_paths.iter())
+                .map(|(u, file_str)| {
+                    Box::pin(guarded_async(scrape::web_scrape_to_file(
+                        u,
+                        file_str,
+                        format,
+                        include_links,
+                        favor_precision,
+                    )))
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>>
+                })
+                .collect();
+            let replies = join_all(futures).await;
+            let pages: Vec<serde_json::Value> = urls
+                .iter()
+                .zip(replies.into_iter())
+                .map(|(u, raw)| {
+                    let parsed: serde_json::Value = serde_json::from_str(&raw)
+                        .unwrap_or_else(|_| serde_json::json!({ "raw": raw }));
+                    serde_json::json!({ "url": u, "result": parsed })
+                })
+                .collect();
+            let mut msg = format!("Saved {} pages to {}.", pages.len(), dir.display());
+            if skipped > 0 {
+                msg.push_str(&format!(" ({skipped} extra URLs skipped; max {MAX_PAGES_PER_CALL} per call.)"));
+            }
+            return crate::envelope::success_response(
+                serde_json::json!({ "pages": pages, "dir": path }),
+                Some(&msg),
+                skipped > 0,
+                None,
+            );
+        }
         if urls.len() <= 1 {
             return guarded_async(scrape::web_scrape(
-                urls.first().map(String::as_str).unwrap_or(&req.url),
+                &urls[0],
                 req.query.as_deref(),
-                req.output_format.as_deref().unwrap_or("markdown"),
+                format,
                 req.offset.unwrap_or(0) as usize,
                 req.max_chars.map(|c| c as usize),
-                req.include_links.unwrap_or(false),
-                req.favor_precision.unwrap_or(false),
+                include_links,
+                favor_precision,
             ))
             .await;
         }
         let skipped = urls.len().saturating_sub(MAX_PAGES_PER_CALL);
         urls.truncate(MAX_PAGES_PER_CALL);
         let max_chars = req.max_chars.map(|c| c as usize).unwrap_or(MULTI_PAGE_CHARS);
-        let format = req.output_format.as_deref().unwrap_or("markdown");
         let futures: Vec<_> = urls
             .iter()
             .map(|u| {

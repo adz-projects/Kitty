@@ -669,6 +669,11 @@ impl Provider for OpenAICompatibleProvider {
                 e,
                 sampling.reasoning_max_tokens,
             );
+        } else if let Some(cap) = sampling.reasoning_max_tokens.filter(|&c| c > 0) {
+            // Soft per-step reasoning guard when no explicit effort was chosen.
+            if self.config.provider_type == "openrouter" {
+                body["reasoning"] = serde_json::json!({ "max_tokens": cap });
+            }
         }
         // Schema-constrained output. `ResponseFormat` is the hosted-OpenAI
         // shape and goes on verbatim.

@@ -473,6 +473,46 @@ pub fn coerce_tool_args(tool: &ToolDefinition, args: &Value) -> Option<Value> {
     coerce_value(&tool.input_schema, &mut out).then_some(out)
 }
 
+/// When a field the schema expects to be an array or object arrives as a
+/// string that looks like JSON (`"["` / `"{"`) but fails to parse, return a
+/// concise diagnostic naming the field and the exact `serde_json` line/column
+/// error — instead of letting schema validation echo the raw truncated JSON
+/// payload back into the context.
+pub fn json_string_parse_hint(tool: &ToolDefinition, args: &Value) -> Option<String> {
+    let props = tool.input_schema.get("properties")?.as_object()?;
+    let obj = args.as_object()?;
+    for (key, value) in obj {
+        let Some(text) = value.as_str() else { continue };
+        let Some(schema) = props.get(key) else { continue };
+        let types = schema_types(schema);
+        if types.contains(&"string") {
+            continue;
+        }
+        let t = text.trim();
+        let wanted = if t.starts_with('[') {
+            "array"
+        } else if t.starts_with('{') {
+            "object"
+        } else {
+            continue;
+        };
+        if !types.contains(&wanted) {
+            continue;
+        }
+        if let Err(e) = serde_json::from_str::<Value>(t) {
+            return Some(format!(
+                "Field '{key}' expected a JSON {wanted}, but its text failed to parse at \
+                 line {}, column {}: {e}. Pass '{key}' directly as a JSON {wanted} (not a \
+                 quoted string), or for large spreadsheets write data to a file and pass \
+                 csv_path/rows_path.",
+                e.line(),
+                e.column()
+            ));
+        }
+    }
+    None
+}
+
 /// Compile via `validator_for` and fail open on a compile error — the real
 /// gate is the connect-time compile check in `mcp::client::refresh_tools`,
 /// which refuses to register such a tool in the first place.
