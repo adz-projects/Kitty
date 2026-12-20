@@ -125,7 +125,9 @@ pub fn check(bytes: &[u8], options: &Options) -> Report {
                 clip(text, 60)
             ))
         } else {
-            crate::formula::check(&format!("={text}"))
+            // Wrap in parentheses so multi-area defined names like
+            // `Print_Titles` (`Sheet1!$1:$2,Sheet1!$A:$B`) validate cleanly.
+            crate::formula::check(&format!("=({text})"))
                 .err()
                 .map(|e| format!("has a formula Excel cannot read ({e}): {}", clip(text, 60)))
         };
@@ -208,7 +210,7 @@ pub fn check(bytes: &[u8], options: &Options) -> Report {
         }
         sheets.push(sheet);
     }
-    if sheets.is_empty() && wb.child("sheets").is_none() {
+    if sheets.is_empty() {
         problems.push(Problem::new(
             Severity::Breaks,
             wb_name,
@@ -603,12 +605,12 @@ fn scan_sheet(
     loop {
         let ev = reader.read_event_into(&mut buf);
         let (is_start, e) = match &ev {
-            Ok(Event::Start(e)) => (true, Some(e.clone())),
-            Ok(Event::Empty(e)) => (false, Some(e.clone())),
+            Ok(Event::Start(e)) => (true, Some(e)),
+            Ok(Event::Empty(e)) => (false, Some(e)),
             _ => (false, None),
         };
         if let Some(e) = e {
-            if let Some(why) = crate::xml::bad_attributes(&e) {
+            if let Some(why) = crate::xml::bad_attributes(e) {
                 problems.push(
                     Problem::new(
                         Severity::Breaks,
@@ -623,22 +625,21 @@ fn scan_sheet(
                 return None;
             }
             let qname = e.name();
-            let local =
-                crate::xml::local(std::str::from_utf8(qname.as_ref()).unwrap_or("")).to_string();
+            let local = crate::xml::local(std::str::from_utf8(qname.as_ref()).unwrap_or(""));
             let attr = |k: &str| -> Option<String> {
                 e.attributes().flatten().find_map(|a| {
-                    let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
-                    (crate::xml::local(&key) == k)
+                    let key = std::str::from_utf8(a.key.as_ref()).unwrap_or("");
+                    (crate::xml::local(key) == k)
                         .then(|| String::from_utf8_lossy(&a.value).into_owned())
                 })
             };
             if depth == 1 {
-                top_children.push(local.clone());
-                if local.as_str() == "autoFilter" {
+                top_children.push(local.to_string());
+                if local == "autoFilter" {
                     scan.auto_filter = attr("ref")
                 }
             }
-            match local.as_str() {
+            match local {
                 "row" if depth == 2 => {
                     let r = attr("r").and_then(|v| v.parse::<u32>().ok());
                     if let Some(r) = r {
@@ -779,6 +780,10 @@ fn scan_sheet(
                         "v" => in_v = false,
                         "f" => in_f = false,
                         "t" => in_is_t = false,
+                        "sheetView" if depth == 2 => {
+                            check_pane(&part, pane.take(), &selection_panes, problems);
+                            selection_panes.clear();
+                        }
                         "c" if depth == 3 => {
                             if let Some((reference, row, col, t)) = cell.take() {
                                 finish_cell(
@@ -881,7 +886,11 @@ fn scan_sheet(
         ));
     }
 
-    check_pane(&part, pane, &selection_panes, problems);
+    // `pane` / `selection_panes` are checked when each `<sheetView>` closes
+    // (or at EOF if unclosed).
+    if pane.is_some() || !selection_panes.is_empty() {
+        check_pane(&part, pane, &selection_panes, problems);
+    }
 
     // Merged ranges may not overlap.
     'outer: for (i, a) in merges.iter().enumerate().take(2000) {
@@ -1016,7 +1025,7 @@ fn finish_cell(
         },
         "inlineStr" => Some(is_text.to_string()),
         "str" if f.is_empty() => Some(v.to_string()),
-        "n" if !v.trim().is_empty() && v.trim().parse::<f64>().is_err() => {
+        "n" if !v.trim().is_empty() && !v.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
             problems.push(
                 Problem::new(
                     Severity::Breaks,
@@ -1098,7 +1107,7 @@ pub fn looks_like_formula(text: &str) -> bool {
     if let Some(i) = t.rfind('!') {
         let (sheet, cell) = (&t[..i], &t[i + 1..]);
         let sheet_ok = !sheet.is_empty()
-            && !sheet.contains(' ') | (sheet.starts_with('\'') && sheet.ends_with('\''));
+            && (!sheet.contains(' ') || (sheet.starts_with('\'') && sheet.ends_with('\'')));
         let cell = cell.replace('$', "");
         return sheet_ok && parse_cell(&cell).is_some() && t.len() < 60;
     }
@@ -1200,7 +1209,15 @@ fn check_sheet_tables(
                     break;
                 }
                 let name = c.attr("name").unwrap_or_default();
-                if cell.map(|s| s.as_str()) != Some(name) {
+                let header_matches = match cell.map(|s| s.as_str()) {
+                    Some(actual) if actual.eq_ignore_ascii_case(name) => true,
+                    Some(actual) => match (actual.parse::<f64>(), name.parse::<f64>()) {
+                        (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => (a - b).abs() < 1e-12,
+                        _ => false,
+                    },
+                    None => false,
+                };
+                if !header_matches {
                     problems.push(
                         Problem::new(
                             Severity::Breaks,

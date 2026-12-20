@@ -63,7 +63,8 @@ print("OK")
     let v = parse(&excel_inspect(&path.to_string_lossy()));
     assert_eq!(v["status"], "success", "{v}");
     assert_eq!(v["data"]["sheet_names"], serde_json::json!(["Data"]));
-    assert_eq!(v["data"]["active_sheet"], "Data");
+    // One sheet: `active_sheet` would only repeat `sheet_names[0]`.
+    assert!(v["data"].get("active_sheet").is_none(), "{v}");
     assert_eq!(v["data"]["headers"], serde_json::json!(["id", "name"]));
     assert_eq!(v["data"]["max_rows"], 4);
     assert_eq!(v["data"]["max_cols"], 2);

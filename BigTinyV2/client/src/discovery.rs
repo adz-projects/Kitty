@@ -179,6 +179,8 @@ async fn validate(client: &reqwest::Client, handshake: &Handshake) -> Option<Str
     }
     let host = if handshake.host == "0.0.0.0" {
         "127.0.0.1".to_string()
+    } else if handshake.host == "::" {
+        "[::1]".to_string()
     } else if handshake.host.contains(':') && !handshake.host.starts_with('[') {
         format!("[{}]", handshake.host)
     } else {

@@ -616,38 +616,41 @@ pub fn apply_tool_mask(
     reserve_floor_rowid: i64,
     cfg: &TokenManagementConfig,
 ) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    tool_mask_in_place(&mut out, reserve_floor_rowid, cfg);
+    out
+}
+
+/// [`apply_tool_mask`] on messages the caller owns: only the masked ones are
+/// touched, where the copying version cloned every message of the tail.
+pub fn tool_mask_in_place(messages: &mut [Value], reserve_floor_rowid: i64, cfg: &TokenManagementConfig) {
     // Same `.max(0)` clamps `mask_code_block` has: a negative config value
     // (possible via env overrides) becomes a huge `usize` via `as usize`,
     // panicking the slice arithmetic below.
     let head = cfg.tool_mask_head.max(0) as usize;
     let tail = cfg.tool_mask_tail.max(0) as usize;
-    let mut out = Vec::new();
-
-    for msg in messages {
+    for msg in messages.iter_mut() {
         let role = msg.get("role").and_then(|v| v.as_str());
         let rowid = msg.get("rowid").and_then(|v| v.as_i64());
-
-        if role == Some("tool") && rowid.is_some() && rowid.unwrap() < reserve_floor_rowid {
-            if let Some(content) = msg.get("content").and_then(|v| v.as_str()) {
-                if let Some(masked_content) = mask_tool_content(content, head, tail) {
-                    let mut masked = msg.clone();
-                    if let Some(obj) = masked.as_object_mut() {
-                        obj.insert("content".to_string(), json!(masked_content));
-                    }
-                    // The content just changed, so the stored count no longer
-                    // describes it. Clearing forces a recount -- which is what
-                    // V1 always did, so forgetting this would cost accuracy,
-                    // not correctness. See `tokens::clear_token_hint`.
-                    crate::agent::tokens::clear_token_hint(&mut masked);
-                    out.push(masked);
-                    continue;
-                }
-            }
+        if role != Some("tool") || !rowid.is_some_and(|r| r < reserve_floor_rowid) {
+            continue;
         }
-        out.push(msg.clone());
+        let Some(masked_content) = msg
+            .get("content")
+            .and_then(|v| v.as_str())
+            .and_then(|content| mask_tool_content(content, head, tail))
+        else {
+            continue;
+        };
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("content".to_string(), json!(masked_content));
+        }
+        // The content just changed, so the stored count no longer
+        // describes it. Clearing forces a recount -- which is what
+        // V1 always did, so forgetting this would cost accuracy,
+        // not correctness. See `tokens::clear_token_hint`.
+        crate::agent::tokens::clear_token_hint(msg);
     }
-
-    out
 }
 
 /// Tier 1: deterministic masking of large fenced code blocks.
@@ -656,55 +659,46 @@ pub fn apply_content_mask(
     reserve_floor_rowid: i64,
     cfg: &TokenManagementConfig,
 ) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    content_mask_in_place(&mut out, reserve_floor_rowid, cfg);
+    out
+}
+
+/// [`apply_content_mask`] on messages the caller owns.
+pub fn content_mask_in_place(
+    messages: &mut [Value],
+    reserve_floor_rowid: i64,
+    cfg: &TokenManagementConfig,
+) {
     let head = cfg.message_mask_head_lines;
     let tail = cfg.message_mask_tail_lines;
-    let mut out = Vec::new();
-
-    for msg in messages {
+    for msg in messages.iter_mut() {
         let role = msg.get("role").and_then(|v| v.as_str());
         let rowid = msg.get("rowid").and_then(|v| v.as_i64());
-
         if role != Some("user") && role != Some("assistant") {
-            out.push(msg.clone());
             continue;
         }
-        if rowid.is_none() || rowid.unwrap() >= reserve_floor_rowid {
-            out.push(msg.clone());
+        if !rowid.is_some_and(|r| r < reserve_floor_rowid) {
             continue;
         }
-
-        let content = match msg.get("content").and_then(|v| v.as_str()) {
-            Some(c) => c,
-            None => {
-                out.push(msg.clone());
-                continue;
-            }
+        let Some(content) = msg.get("content").and_then(|v| v.as_str()) else {
+            continue;
         };
-
         if !content.contains("```") {
-            out.push(msg.clone());
             continue;
         }
-
-        let masked_content = FENCE_RE
-            .replace_all(content, |caps: &regex::Captures| {
-                mask_code_block(&caps[0], head, tail)
-            })
-            .to_string();
-
+        let masked_content = FENCE_RE.replace_all(content, |caps: &regex::Captures| {
+            mask_code_block(&caps[0], head, tail)
+        });
         if masked_content == content {
-            out.push(msg.clone());
-        } else {
-            let mut masked = msg.clone();
-            if let Some(obj) = masked.as_object_mut() {
-                obj.insert("content".to_string(), json!(masked_content));
-            }
-            crate::agent::tokens::clear_token_hint(&mut masked);
-            out.push(masked);
+            continue;
         }
+        let masked_content = masked_content.into_owned();
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("content".to_string(), json!(masked_content));
+        }
+        crate::agent::tokens::clear_token_hint(msg);
     }
-
-    out
 }
 
 /// Groups rows into exchanges: each exchange starts at a `role="user"` message.
@@ -764,7 +758,11 @@ pub fn find_reserve_floor_rowid_budgeted(
     reserve_exchanges: i32,
     budget_tokens: i32,
 ) -> i64 {
-    let exchanges = group_into_exchanges(rows);
+    // Exchange start indices, the same split `group_into_exchanges` makes,
+    // without cloning every row to find them.
+    let starts: Vec<usize> = (0..rows.len())
+        .filter(|&i| i == 0 || rows[i].get("role").and_then(|v| v.as_str()) == Some("user"))
+        .collect();
     let earliest = || {
         rows.first()
             .and_then(|r| r.get("rowid").and_then(|v| v.as_i64()))
@@ -772,32 +770,34 @@ pub fn find_reserve_floor_rowid_budgeted(
     };
     let rowid_of = |v: &Value| v.get("rowid").and_then(|r| r.as_i64()).unwrap_or(0);
 
-    if reserve_exchanges <= 0 {
+    if reserve_exchanges <= 0 || rows.is_empty() {
         return earliest();
     }
     if budget_tokens <= 0 {
         // Unbudgeted: historical behaviour, verbatim.
-        if exchanges.len() <= reserve_exchanges as usize {
+        if starts.len() <= reserve_exchanges as usize {
             return earliest();
         }
-        let reserved = &exchanges[exchanges.len() - reserve_exchanges as usize..];
-        return rowid_of(&reserved[0][0]);
+        return rowid_of(&rows[starts[starts.len() - reserve_exchanges as usize]]);
     }
 
-    // Widest reserve that fits, narrowing toward one exchange.
-    let max_n = (reserve_exchanges as usize).min(exchanges.len());
+    // Widest reserve that fits, narrowing toward one exchange. Each message
+    // is counted once; a reserve of `n` exchanges is the suffix from the
+    // n-th last start.
+    let max_n = (reserve_exchanges as usize).min(starts.len());
+    let first = starts[starts.len() - max_n];
+    let mut suffix = vec![0i32; rows.len() + 1];
+    for i in (first..rows.len()).rev() {
+        suffix[i] = suffix[i + 1].saturating_add(count_message_tokens(&rows[i]));
+    }
     for n in (1..=max_n).rev() {
-        let reserved = &exchanges[exchanges.len() - n..];
-        let tokens: i32 = reserved
-            .iter()
-            .map(|ex| count_messages_tokens(ex))
-            .sum::<i32>();
-        if tokens <= budget_tokens {
-            let floor = rowid_of(&reserved[0][0]);
+        let at = starts[starts.len() - n];
+        if suffix[at] <= budget_tokens {
+            let floor = rowid_of(&rows[at]);
             // Reserving every exchange means nothing is foldable, which is
             // the state we are trying to escape — only accept it when there
             // genuinely is nothing older to fold.
-            if n < exchanges.len() || exchanges.len() == 1 {
+            if n < starts.len() || starts.len() == 1 {
                 return floor;
             }
             return earliest();
@@ -975,14 +975,38 @@ pub fn mask_live_turn(
     budget_tokens: i32,
     cfg: &TokenManagementConfig,
 ) -> Option<Vec<Value>> {
-    if budget_tokens <= 0 || count_messages_tokens(messages) <= budget_tokens {
+    mask_live_turn_counted(messages, budget_tokens, cfg).map(|(out, _)| out)
+}
+
+/// [`mask_live_turn`], also returning the token count of what it returns,
+/// so the caller need not encode the whole turn again.
+pub fn mask_live_turn_counted(
+    messages: &[Value],
+    budget_tokens: i32,
+    cfg: &TokenManagementConfig,
+) -> Option<(Vec<Value>, i32)> {
+    if budget_tokens <= 0 {
+        return None;
+    }
+    let mut sizes: Vec<i32> = messages.iter().map(count_message_tokens).collect();
+    let mut current: i32 = sizes.iter().sum();
+    if current <= budget_tokens {
         return None;
     }
     let eligible = live_turn_eligible(messages)?;
     let mut out = messages.to_vec();
     let head = cfg.tool_mask_head.max(0) as usize;
     let tail = cfg.tool_mask_tail.max(0) as usize;
-    mask_groups(&mut out, &eligible, budget_tokens, head, tail).then_some(out)
+    let changed = mask_groups(
+        &mut out,
+        &mut sizes,
+        &mut current,
+        &eligible,
+        budget_tokens,
+        head,
+        tail,
+    );
+    changed.then_some((out, current))
 }
 
 /// The groups of a live turn that may be masked or dropped: not the first
@@ -1011,10 +1035,44 @@ fn live_turn_eligible(messages: &[Value]) -> Option<Vec<std::ops::Range<usize>>>
     )
 }
 
+/// Mask one tool result in place, keeping `sizes` and `current` in step.
+/// Only the masked message is counted again (it is small by then); the
+/// unmasked result's count comes from `sizes`, never a fresh encode.
+fn mask_one(
+    out: &mut [Value],
+    sizes: &mut [i32],
+    current: &mut i32,
+    idx: usize,
+    head: usize,
+    tail: usize,
+) -> bool {
+    if out[idx].get("role").and_then(|r| r.as_str()) != Some("tool") {
+        return false;
+    }
+    let Some(masked) = out[idx]
+        .get("content")
+        .and_then(|c| c.as_str())
+        .and_then(|c| mask_tool_content(c, head, tail))
+    else {
+        return false;
+    };
+    if let Some(obj) = out[idx].as_object_mut() {
+        obj.insert("content".to_string(), json!(masked));
+    }
+    crate::agent::tokens::clear_token_hint(&mut out[idx]);
+    let after = count_message_tokens(&out[idx]);
+    *current = current.saturating_sub(sizes[idx]).saturating_add(after);
+    sizes[idx] = after;
+    true
+}
+
 /// Mask the tool output of `eligible` groups, oldest first, stopping once
-/// `out` fits `budget_tokens`. Returns whether anything changed.
+/// `out` fits `budget_tokens`. Returns whether anything changed; `current`
+/// is kept as the running total of `sizes`.
 fn mask_groups(
     out: &mut [Value],
+    sizes: &mut [i32],
+    current: &mut i32,
     eligible: &[std::ops::Range<usize>],
     budget_tokens: i32,
     head: usize,
@@ -1022,23 +1080,11 @@ fn mask_groups(
 ) -> bool {
     let mut changed = false;
     for group in eligible {
-        if count_messages_tokens(out) <= budget_tokens {
+        if *current <= budget_tokens {
             break;
         }
         for idx in group.clone() {
-            if out[idx].get("role").and_then(|r| r.as_str()) != Some("tool") {
-                continue;
-            }
-            let Some(content) = out[idx].get("content").and_then(|c| c.as_str()) else {
-                continue;
-            };
-            if let Some(masked) = mask_tool_content(content, head, tail) {
-                if let Some(obj) = out[idx].as_object_mut() {
-                    obj.insert("content".to_string(), json!(masked));
-                }
-                crate::agent::tokens::clear_token_hint(&mut out[idx]);
-                changed = true;
-            }
+            changed |= mask_one(out, sizes, current, idx, head, tail);
         }
     }
     changed
@@ -1050,7 +1096,26 @@ pub fn shrink_live_turn(
     cfg: &TokenManagementConfig,
     note: Option<&str>,
 ) -> Option<Vec<Value>> {
-    if budget_tokens <= 0 || count_messages_tokens(messages) <= budget_tokens {
+    shrink_live_turn_counted(messages, budget_tokens, cfg, note).map(|(out, _)| out)
+}
+
+/// [`shrink_live_turn`], also returning the token count of what it returns.
+///
+/// Every message is counted once (a saved one from its stamped count); after
+/// that the total is kept as a running sum, where it used to be re-encoded
+/// once per group and once per tool message.
+pub fn shrink_live_turn_counted(
+    messages: &[Value],
+    budget_tokens: i32,
+    cfg: &TokenManagementConfig,
+    note: Option<&str>,
+) -> Option<(Vec<Value>, i32)> {
+    if budget_tokens <= 0 {
+        return None;
+    }
+    let mut sizes: Vec<i32> = messages.iter().map(count_message_tokens).collect();
+    let mut current: i32 = sizes.iter().sum();
+    if current <= budget_tokens {
         return None;
     }
     let eligible = live_turn_eligible(messages)?;
@@ -1060,15 +1125,23 @@ pub fn shrink_live_turn(
 
     // Phase 1 — mask tool output in place. Preserves the shape of the turn
     // (every call still has its result), just not the bulk.
-    let mut changed = mask_groups(&mut out, &eligible, budget_tokens, head, tail);
+    let mut changed = mask_groups(
+        &mut out,
+        &mut sizes,
+        &mut current,
+        &eligible,
+        budget_tokens,
+        head,
+        tail,
+    );
 
     // Phase 2 — drop whole groups. Only reached when masking every eligible
     // result still left the request over budget, which means the assistant's
     // own replies are the bulk.
-    if count_messages_tokens(&out) > budget_tokens {
+    if current > budget_tokens {
         let mut dropped: Vec<usize> = Vec::new();
         for group in &eligible {
-            if count_messages_tokens(&out) <= budget_tokens {
+            if current <= budget_tokens {
                 break;
             }
             for idx in group.clone() {
@@ -1076,6 +1149,8 @@ pub fn shrink_live_turn(
                 // `eligible` stay valid for the rest of the walk; the nulls
                 // are filtered out once at the end.
                 out[idx] = Value::Null;
+                current = current.saturating_sub(sizes[idx]);
+                sizes[idx] = 0;
                 dropped.push(idx);
             }
             changed = true;
@@ -1090,7 +1165,16 @@ pub fn shrink_live_turn(
                     note.map(|n| format!(" {n}")).unwrap_or_default()
                 )
             });
+            let notice_tokens = count_message_tokens(&notice);
+            current = current.saturating_add(notice_tokens);
+            sizes[dropped[0]] = notice_tokens;
             out[dropped[0]] = notice;
+            let mut i = 0;
+            sizes.retain(|_| {
+                let keep = !out[i].is_null();
+                i += 1;
+                keep
+            });
             out.retain(|m| !m.is_null());
         }
     }
@@ -1101,29 +1185,16 @@ pub fn shrink_live_turn(
     // turn structurally valid (each call still has its result) where dropping
     // the tail would strand the model with no idea what it just did, so this
     // is the last thing tried and the first thing that is still safe.
-    if count_messages_tokens(&out) > budget_tokens {
+    if current > budget_tokens {
         for idx in 0..out.len() {
-            if out[idx].get("role").and_then(|r| r.as_str()) != Some("tool") {
-                continue;
-            }
-            let masked = out[idx]
-                .get("content")
-                .and_then(|c| c.as_str())
-                .and_then(|c| mask_tool_content(c, head, tail));
-            if let Some(masked) = masked {
-                if let Some(obj) = out[idx].as_object_mut() {
-                    obj.insert("content".to_string(), json!(masked));
-                }
-                crate::agent::tokens::clear_token_hint(&mut out[idx]);
-                changed = true;
-            }
-            if count_messages_tokens(&out) <= budget_tokens {
+            changed |= mask_one(&mut out, &mut sizes, &mut current, idx, head, tail);
+            if current <= budget_tokens {
                 break;
             }
         }
     }
 
-    changed.then_some(out)
+    changed.then_some((out, current))
 }
 
 #[derive(Debug, Clone)]
@@ -1220,10 +1291,13 @@ const FILLER_QUESTION: &str = "Is this exchange only filler — thanks, okay, gr
 /// ranked key exchanges no better than chance (AUC 0.51): any reply carrying a
 /// result counted. This combination reached AUC 0.78; the one-off penalty is
 /// what does most of the work (0.63 without it).
+#[allow(dead_code)]
 const RULE_QUESTION: &str = "Does the user set a lasting rule, decision, constraint or preference \
      for the rest of the work (not a one-off request)?";
+#[allow(dead_code)]
 const FACT_QUESTION: &str =
     "Does the user state a fact about themselves, their project, their setup or their situation?";
+#[allow(dead_code)]
 const ONE_OFF_QUESTION: &str = "Is the user's message only a new one-off request, a question, \
      'continue' or 'try again', with no lasting rule, decision or fact in it?";
 /// The most exchanges rated per pass (two calls each).
@@ -1284,11 +1358,6 @@ async fn judge_exchanges(
     use crate::decider::{Feature, Question};
     let mut out = vec![None; exchanges.len()];
     let filler_q = vec![("filler".to_string(), Question::yes_no(FILLER_QUESTION))];
-    let key_q = vec![
-        ("rule".to_string(), Question::yes_no(RULE_QUESTION)),
-        ("fact".to_string(), Question::yes_no(FACT_QUESTION)),
-        ("one_off".to_string(), Question::yes_no(ONE_OFF_QUESTION)),
-    ];
     for (slot, ex) in out.iter_mut().zip(exchanges).take(JUDGE_MAX) {
         let Some(filler) = hub
             .ask(app_id, Feature::Compaction, &exchange_text(ex), &filler_q, JUDGE_BUDGET)
@@ -1299,9 +1368,8 @@ async fn judge_exchanges(
         let Some(p_filler) = filler.get("filler").and_then(|a| a.yes) else {
             break;
         };
-        // Skip the unused `key_q` decider calls (nothing consumes
-        // `MARK_KEY_EXCHANGE`). Keep `p_filler` to filter filler exchanges.
-        let _ = &key_q;
+        // `key_q` decider calls are skipped because nothing consumes
+        // `MARK_KEY_EXCHANGE`. Keep `p_filler` to filter filler exchanges.
         *slot = Some((p_filler, 0.0));
     }
     out
@@ -1609,10 +1677,12 @@ async fn run_compaction_inner(
     }
 
     let high_water = compaction_high_water(token_cfg, context_length);
-    // Guarantee hysteresis so 8k-60k windows do not have `high_water == low_water`
-    // and thrash the KV prefix cache by folding 1 exchange on every turn.
-    let low_water = ((context_length as f64 * token_cfg.compaction_target_ratio) as i32)
-        .min(high_water / 2);
+    // Guarantee hysteresis so small windows do not have `high_water == low_water`
+    // and thrash the KV prefix cache, without forcing large windows well below
+    // their configured `compaction_target_ratio`.
+    let target = (context_length as f64 * token_cfg.compaction_target_ratio) as i32;
+    let min_gap = (high_water / 8).max(1_000).min(high_water);
+    let low_water = target.min(high_water.saturating_sub(min_gap)).max(0);
 
     // Sum only the FOLDABLE rows' tokens, not `rows.iter()` as a whole. The
     // old `total_tokens` included the reserved live tail (never foldable) and

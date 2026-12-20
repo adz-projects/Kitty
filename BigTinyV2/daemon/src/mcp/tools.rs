@@ -79,8 +79,21 @@ pub fn truncate_output(content: &str) -> (String, bool) {
     if bytes.len() <= MAX_TOOL_OUTPUT_BYTES {
         return (content.to_string(), false);
     }
-    let truncated = String::from_utf8_lossy(&bytes[..MAX_TOOL_OUTPUT_BYTES]).into_owned();
-    (format!("{}\n{}", truncated, TRUNCATION_MESSAGE), true)
+    // On a char boundary: a byte cut through a multi-byte character used to
+    // end the text in a replacement character.
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &content[..end];
+    // A cut JSON result no longer parses, and its fields after the cut are
+    // gone: say so, so the model does not read the start as the whole.
+    let note = if head.trim_start().starts_with('{') {
+        "\n[The JSON result above was cut off here; it is not complete.]"
+    } else {
+        ""
+    };
+    (format!("{head}{note}\n{TRUNCATION_MESSAGE}"), true)
 }
 
 /// Extract text from a `tools/call` JSON-RPC result's `content` array — used
@@ -192,11 +205,32 @@ static VALIDATOR_CACHE: Lazy<ValidatorCache> = Lazy::new(DashMap::new);
 
 fn schema_fingerprint(schema: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
-    // `Value` is not `Hash`; its serialized form is a faithful stand-in, and
-    // hashing a few hundred bytes is orders of magnitude cheaper than the
-    // compile this avoids.
-    schema.to_string().hash(&mut hasher);
+    // `Value` is not `Hash`; this walks it in place, where serializing it
+    // first allocated the whole schema's text on every call.
+    hash_value(schema, &mut hasher);
     hasher.finish()
+}
+
+fn hash_value(v: &Value, h: &mut DefaultHasher) {
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => (1u8, b).hash(h),
+        Value::Number(n) => (2u8, n.to_string()).hash(h),
+        Value::String(s) => (3u8, s).hash(h),
+        Value::Array(a) => {
+            (4u8, a.len()).hash(h);
+            for x in a {
+                hash_value(x, h);
+            }
+        }
+        Value::Object(m) => {
+            (5u8, m.len()).hash(h);
+            for (k, x) in m {
+                k.hash(h);
+                hash_value(x, h);
+            }
+        }
+    }
 }
 
 /// `None` when the schema will not compile — callers fail open, matching the
@@ -248,21 +282,52 @@ pub fn validator_for(schema: &Value) -> Option<Arc<jsonschema::Validator>> {
 /// *panics* on a schema it can't compile, unwinding the whole turn task.
 /// The JSON types a schema node allows (`"type": "integer"` or
 /// `"type": ["integer", "null"]`, also through `anyOf`/`oneOf` branches).
-fn schema_types(schema: &Value) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn schema_types(schema: &Value) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    collect_schema_types(schema, &mut out);
+    out
+}
+
+fn collect_schema_types<'a>(schema: &'a Value, out: &mut Vec<&'a str>) {
     match schema.get("type") {
-        Some(Value::String(t)) => out.push(t.clone()),
-        Some(Value::Array(ts)) => out.extend(ts.iter().filter_map(|t| t.as_str().map(String::from))),
+        Some(Value::String(t)) => out.push(t),
+        Some(Value::Array(ts)) => out.extend(ts.iter().filter_map(Value::as_str)),
         _ => {}
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(Value::Array(branches)) = schema.get(key) {
             for b in branches {
-                out.extend(schema_types(b));
+                collect_schema_types(b, out);
             }
         }
     }
-    out
+}
+
+/// Whether [`coerce_value`] could change anything in `value`: a read-only
+/// walk, so the common call (nothing to convert, often a 30 KB `content`)
+/// is not deep-cloned just to find that out.
+fn may_coerce(schema: &Value, value: &Value) -> bool {
+    match value {
+        Value::String(_) => {
+            let types = schema_types(schema);
+            !types.is_empty() && !types.contains(&"string")
+        }
+        Value::Object(map) => {
+            let types = schema_types(schema);
+            if !types.is_empty() && types.iter().all(|t| *t == "string" || *t == "null") {
+                return true;
+            }
+            let Some(Value::Object(props)) = schema.get("properties") else {
+                return false;
+            };
+            map.iter()
+                .any(|(k, v)| props.get(k).is_some_and(|sub| may_coerce(sub, v)))
+        }
+        Value::Array(items) => schema
+            .get("items")
+            .is_some_and(|item| items.iter().any(|v| may_coerce(item, v))),
+        _ => false,
+    }
 }
 
 /// A scalar the model sent as text, converted to the type the schema asks
@@ -271,11 +336,11 @@ fn schema_types(schema: &Value) -> Vec<String> {
 /// not read cleanly as the wanted type.
 fn coerce_scalar(schema: &Value, text: &str) -> Option<Value> {
     let types = schema_types(schema);
-    if types.is_empty() || types.iter().any(|t| t == "string") {
+    if types.is_empty() || types.contains(&"string") {
         return None;
     }
     let t = text.trim();
-    if types.iter().any(|ty| ty == "integer") {
+    if types.contains(&"integer") {
         if let Ok(n) = t.parse::<i64>() {
             return Some(Value::from(n));
         }
@@ -286,14 +351,14 @@ fn coerce_scalar(schema: &Value, text: &str) -> Option<Value> {
             }
         }
     }
-    if types.iter().any(|ty| ty == "number") {
+    if types.contains(&"number") {
         if let Ok(f) = t.parse::<f64>() {
             if f.is_finite() {
                 return serde_json::Number::from_f64(f).map(Value::Number);
             }
         }
     }
-    if types.iter().any(|ty| ty == "boolean") {
+    if types.contains(&"boolean") {
         match t.to_ascii_lowercase().as_str() {
             "true" => return Some(Value::Bool(true)),
             "false" => return Some(Value::Bool(false)),
@@ -309,7 +374,7 @@ fn coerce_scalar(schema: &Value, text: &str) -> Option<Value> {
 /// was echoed back whole, and ended the turn at the context limit.
 fn coerce_json_text(schema: &Value, text: &str) -> Option<Value> {
     let types = schema_types(schema);
-    if types.iter().any(|t| t == "string") {
+    if types.contains(&"string") {
         return None;
     }
     let t = text.trim();
@@ -320,7 +385,7 @@ fn coerce_json_text(schema: &Value, text: &str) -> Option<Value> {
     } else {
         return None;
     };
-    if !types.iter().any(|ty| ty == wanted) {
+    if !types.contains(&wanted) {
         return None;
     }
     let v: Value = serde_json::from_str(t).ok()?;
@@ -352,7 +417,7 @@ fn coerce_value(schema: &Value, value: &mut Value) -> bool {
             // (`{"text": "Draft the summary", "done": false}`): its text.
             // Qwen does this with plan steps, and every such call failed.
             let types = schema_types(schema);
-            if !types.is_empty() && types.iter().all(|t| t == "string" || t == "null") {
+            if !types.is_empty() && types.iter().all(|t| *t == "string" || *t == "null") {
                 let text = ["text", "step", "description", "title", "content", "task", "name"]
                     .iter()
                     .find_map(|k| map.get(*k).and_then(Value::as_str))
@@ -399,6 +464,9 @@ fn coerce_value(schema: &Value, value: &mut Value) -> bool {
 /// the tool server receives, since its own parsing is just as strict.
 pub fn coerce_tool_args(tool: &ToolDefinition, args: &Value) -> Option<Value> {
     if !args.is_object() || tool.input_schema.get("properties").is_none() {
+        return None;
+    }
+    if !may_coerce(&tool.input_schema, args) {
         return None;
     }
     let mut out = args.clone();
@@ -451,7 +519,7 @@ fn json_text_hint(value: &Value) -> String {
         return String::new();
     }
     let Err(err) = serde_json::from_str::<Value>(text) else {
-        return String::new();
+        return ". It was sent as JSON text inside a string. Send it as JSON itself, not inside a string.".to_string();
     };
     let near = text
         .lines()

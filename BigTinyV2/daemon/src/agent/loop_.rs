@@ -200,13 +200,24 @@ const WRITE_TOOL_NAMES: &[&str] = &[
     "lean_cache_clear",
     "lean_scratchpad_set",
     "lean_scratchpad_delete",
-    "lean_web_scrape",
     "lean_shell",
 ];
 
 /// True if `tool_name` is a classified write-capable tool.
 pub fn is_write_tool(tool_name: &str) -> bool {
     WRITE_TOOL_NAMES.contains(&tool_name)
+}
+
+/// True if this specific tool call writes to disk (also catches
+/// `lean_web_scrape` when given a non-empty `path`, without marking read-only
+/// scraping as a write tool for specialists or strict-sandbox checks).
+fn is_write_call(tool_name: &str, tool_args: &Value) -> bool {
+    is_write_tool(tool_name)
+        || (tool_name == "lean_web_scrape"
+            && tool_args
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty()))
 }
 
 /// Convert ToolDefinitions to OpenAI function-calling format.
@@ -555,6 +566,7 @@ fn push_assistant(messages: &mut Vec<Value>, msg: Value) {
         messages.push(msg);
         return;
     };
+    crate::agent::tokens::clear_token_hint(prev);
     let (Some(prev_obj), Value::Object(next)) = (prev.as_object_mut(), msg) else {
         return;
     };
@@ -995,6 +1007,25 @@ fn decide_turn_mode(
     }
 }
 
+/// The `request_more_steps` tool definition. Offered from the first
+/// checkpoint to the end of the turn: adding it at step 20 and dropping it
+/// at step 21, as before, changed the tool list (the head of every request)
+/// twice per checkpoint, and each change missed the whole prompt cache.
+fn budget_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": BUDGET_TOOL,
+            "description": "Use for: continuing a task that still has work left, when the step checkpoint asks.\nNot for: a task that is done, or one you cannot move forward: give your answer instead.\nHow: say in two or three lines what is done and what remains, then call it with no arguments for 20 more steps.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    })
+}
+
+/// What `request_more_steps` returns when called with no checkpoint asking.
+const BUDGET_NOT_DUE: &str =
+    "Not needed yet: keep working. The step checkpoint will ask when it is time.";
+
 /// Synthetic tool result returned for `request_more_steps` so the transcript
 /// keeps a valid `assistant(tool_calls) -> tool(result)` exchange instead of
 /// ending on a bare assistant message (which providers reject or treat as
@@ -1236,8 +1267,26 @@ fn control_message(content: impl Into<Value>) -> Value {
     json!({"role": "user", "content": content.into(), "_ephemeral": true})
 }
 
-/// Remove the most recent ephemeral control message injected by this step
-/// (leaving any later `reasoning_exhausted` notice intact).
+fn control_message_tagged(content: impl Into<Value>, tag: &str) -> Value {
+    json!({"role": "user", "content": content.into(), "_ephemeral": true, "_ephemeral_tag": tag})
+}
+
+/// Remove the most recent ephemeral control message matching `tag`, leaving
+/// unrelated notices (such as `reasoning_exhausted`) intact.
+fn pop_control_message(messages: &mut Vec<Value>, tag: &str) {
+    if let Some(pos) = messages
+        .iter()
+        .rposition(|m| {
+            m.get("_ephemeral").and_then(|v| v.as_bool()) == Some(true)
+                && m.get("_ephemeral_tag").and_then(|v| v.as_str()) == Some(tag)
+        })
+    {
+        messages.remove(pos);
+    }
+}
+
+/// Remove the most recent ephemeral control message injected by this step.
+#[allow(dead_code)]
 fn pop_last_control_message(messages: &mut Vec<Value>) {
     if let Some(pos) = messages
         .iter()
@@ -1247,13 +1296,44 @@ fn pop_last_control_message(messages: &mut Vec<Value>) {
     }
 }
 
+/// A cheap identity for a tool list: its names in order. Within a turn a
+/// tool's schema does not change, so the names decide the encoded size.
+fn tools_fingerprint(tools: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in tools {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .hash(&mut h);
+    }
+    tools.len().hash(&mut h);
+    h.finish()
+}
+
+/// A call's arguments as JSON, whether the provider sent them as an object
+/// or as JSON text.
+fn call_args(tc: &ToolCall) -> Value {
+    tc.function
+        .get("arguments")
+        .and_then(|a| match a {
+            Value::String(s) => serde_json::from_str(s).ok(),
+            other => Some(other.clone()),
+        })
+        .unwrap_or(Value::Null)
+}
+
 /// The note appended to a tool result once the same tool has been called
 /// `REPEAT_TOOL_NUDGE_AFTER` steps in a row.
 fn repeat_tool_nudge(tool_name: &str, runs: u32) -> String {
     format!(
-        "
-
-[note] You have called `{tool_name}` {runs} times in a row this turn.          Before calling it again, check whether the results above already answer the          question — a paged reader returns a document_id and a window, so what you need          may already be in hand, and lean_doc_search can find a specific passage without          paging to it. If you have what you need, stop calling this tool and continue          with the task. If you genuinely need the next chunk, carry on: this is a          reminder, not a limit."
+        "\n\n[note] You have called `{tool_name}` {runs} times in a row this turn. Before \
+         calling it again, check whether the results above already answer the question — a \
+         paged reader returns a document_id and a window, so what you need may already be in \
+         hand, and lean_doc_search can find a specific passage without paging to it. If you \
+         have what you need, stop calling this tool and continue with the task. If you \
+         genuinely need the next chunk, carry on: this is a reminder, not a limit."
     )
 }
 
@@ -1262,7 +1342,7 @@ fn repeat_tool_nudge(tool_name: &str, runs: u32) -> String {
 /// different answer. In the A/B benchmark v3 made 58 calls straight after a
 /// failure, many of them the same call again.
 fn repeated_failure(
-    failed: &mut HashMap<String, u32>,
+    failed: &mut HashMap<u64, u32>,
     tc: &ToolCall,
     result: &str,
 ) -> Option<String> {
@@ -1271,12 +1351,20 @@ fn repeated_failure(
         return None;
     }
     let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let args = tc
-        .function
-        .get("arguments")
-        .map(|a| a.to_string())
-        .unwrap_or_default();
-    let times = failed.entry(format!("{name}\u{0}{args}")).or_insert(0);
+    // Keyed by a digest, so a turn of failing 30 KB writes does not keep
+    // every argument alive until the turn ends.
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        match tc.function.get("arguments") {
+            Some(Value::String(a)) => a.hash(&mut h),
+            Some(a) => a.to_string().hash(&mut h),
+            None => {}
+        }
+        h.finish()
+    };
+    let times = failed.entry(key).or_insert(0);
     *times += 1;
     (*times >= 2).then(|| {
         format!(
@@ -1290,31 +1378,46 @@ fn repeated_failure(
 /// Counts the pages a web read takes the turn to, and carries the note on the
 /// read that closes research (`agent::checkpoint`): enough pages, nothing
 /// saved in `outputs/` yet.
-fn research_note(
+fn research_note_at(
     pages_read: &mut u32,
     outputs: &crate::agent::checkpoint::OutputsWatch,
     tc: &ToolCall,
     result: &str,
+    gate_pages: u32,
 ) -> Option<String> {
     let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    if result.starts_with("[Tool '") || result.starts_with("Not run: web reading is closed") {
+    // Only a scrape reads pages: decide that before parsing anything.
+    if name != "lean_web_scrape"
+        || result.starts_with("[Tool '")
+        || result.starts_with("Not run: web reading is closed")
+        || reports_tool_error(result)
+    {
         return None;
     }
-    let args: Value = tc
-        .function
-        .get("arguments")
-        .and_then(|a| match a {
-            Value::String(s) => serde_json::from_str(s).ok(),
-            other => Some(other.clone()),
-        })
-        .unwrap_or(Value::Null);
+    let args = call_args(tc);
     let pages = crate::agent::checkpoint::pages_in_call(name, &args);
     if pages == 0 {
         return None;
     }
     let before = *pages_read;
     *pages_read += pages;
-    crate::agent::checkpoint::research_closing_note(before, *pages_read, outputs)
+    crate::agent::checkpoint::research_closing_note_at(before, *pages_read, outputs, gate_pages)
+}
+
+#[cfg(test)]
+fn research_note(
+    pages_read: &mut u32,
+    outputs: &crate::agent::checkpoint::OutputsWatch,
+    tc: &ToolCall,
+    result: &str,
+) -> Option<String> {
+    research_note_at(
+        pages_read,
+        outputs,
+        tc,
+        result,
+        crate::agent::checkpoint::RESEARCH_GATE_PAGES,
+    )
 }
 
 /// Keep at most [`MAX_TITLE_WORDS`] words, marking the cut with an ellipsis
@@ -2217,9 +2320,15 @@ impl AgentLoop {
         if let (Some(app_id), false) = (owner.as_deref(), self.cache_dir.is_empty()) {
             let cache_dir = self.cache_dir.clone();
             let app_id = app_id.to_string();
+            let grant_session = session_id.to_string();
             let dirs = allowed_dirs.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                crate::mcp::kitty_grants::publish(std::path::Path::new(&cache_dir), &app_id, &dirs);
+                crate::mcp::kitty_grants::publish_session(
+                    std::path::Path::new(&cache_dir),
+                    &app_id,
+                    &grant_session,
+                    &dirs,
+                );
             })
             .await;
         }
@@ -2229,17 +2338,32 @@ impl AgentLoop {
         // Orientation block for the prompt head. Rebuilt only when this
         // session's working directory differs from the one the cached listing
         // describes — see `Agent::workspace_snapshots`.
-        let workspace_snapshot: Option<String> = cwd.and_then(|dir| {
-            if let Some(hit) = self.workspace_snapshots.get(session_id) {
-                if hit.0 == dir {
-                    return Some(hit.1.clone());
-                }
-            }
-            let rendered = crate::agent::context::workspace_snapshot::block(dir)?;
+        let cached_snapshot = cwd.and_then(|dir| {
             self.workspace_snapshots
-                .insert(session_id.to_string(), (dir.to_string(), rendered.clone()));
-            Some(rendered)
+                .get(session_id)
+                .filter(|hit| hit.0 == dir)
+                .map(|hit| hit.1.clone())
         });
+        let workspace_snapshot: Option<String> = match (cached_snapshot, cwd) {
+            (Some(hit), _) => Some(hit),
+            (None, Some(dir)) => {
+                // A directory walk: off the async thread, since a cold or
+                // network folder can take a while to list.
+                let owned = dir.to_string();
+                let rendered = tokio::task::spawn_blocking(move || {
+                    crate::agent::context::workspace_snapshot::block(&owned)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(r) = &rendered {
+                    self.workspace_snapshots
+                        .insert(session_id.to_string(), (dir.to_string(), r.clone()));
+                }
+                rendered
+            }
+            (None, None) => None,
+        };
 
         // Only this app's own MCP servers, plus the shared pool. An
         // unresolvable owner falls through to `""`, which matches no private
@@ -2618,7 +2742,7 @@ impl AgentLoop {
             session_id,
             &pool,
             &allowed_dirs,
-            cwd,
+            cwd.or(chat_dir),
             effective_provider,
             model_override,
             messages,
@@ -3424,7 +3548,9 @@ impl AgentLoop {
         let mut repeat_tool: Option<String> = None;
         let mut repeat_runs: u32 = 0;
         // Calls that failed this turn, by name and arguments, and how often.
-        let mut failed_calls: HashMap<String, u32> = HashMap::new();
+        let mut failed_calls: HashMap<u64, u32> = HashMap::new();
+        // (fingerprint of `tools_for_turn`, its schemas' token count).
+        let mut schema_tokens_cache: Option<(u64, i32)> = None;
         let mut pages_read: u32 = 0;
         // `outputs/` from step to step, and whether the step just granted
         // more steps at a checkpoint (the turn is trimmed on the next one).
@@ -3447,6 +3573,9 @@ impl AgentLoop {
         // the very next iteration keeps offering `request_more_steps` instead
         // of dropping it because `step % 20` moved on to 21.
         let mut budget_pending = false;
+        // Set at the first checkpoint: `request_more_steps` stays offered
+        // from then on (`budget_tool_definition`).
+        let mut budget_tool_offered = false;
         // Reasoning spend across the whole run, and the latch it trips.
         //
         // Per *run*, not per response: `MAX_TURN_CONTENT_CHARS` already bounds
@@ -3727,20 +3856,31 @@ impl AgentLoop {
             // summarized its progress, so trim the turn's older tool output
             // down to a share of the window. Every later call resends less,
             // and the model forgets nothing its summary did not keep.
-            if std::mem::take(&mut trim_after_checkpoint) && !wrapup_issued {
+            // Only trim at a checkpoint when projected input is already high
+            // (so large cloud models keep their warm prompt cache and middle
+            // verbatim quotes when they have plenty of headroom).
+            let trim_trigger = (context_length as f64
+                * crate::agent::checkpoint::CHECKPOINT_TRIM_TRIGGER_RATIO)
+                as i32;
+            if std::mem::take(&mut trim_after_checkpoint)
+                && !wrapup_issued
+                && projected_input >= trim_trigger
+            {
                 let target = (context_length as f64
                     * crate::agent::checkpoint::CHECKPOINT_TRIM_RATIO)
                     as i32;
                 let overhead = projected_input
                     .saturating_sub(tokens::count_messages_tokens(&messages))
                     .max(0);
-                if let Some(shrunk) = crate::agent::compaction::mask_live_turn(
-                    &messages,
-                    target.saturating_sub(overhead),
-                    token_cfg,
-                ) {
+                if let Some((shrunk, shrunk_tokens)) =
+                    crate::agent::compaction::mask_live_turn_counted(
+                        &messages,
+                        target.saturating_sub(overhead),
+                        token_cfg,
+                    )
+                {
                     let before = projected_input;
-                    let after = tokens::count_messages_tokens(&shrunk) + overhead;
+                    let after = shrunk_tokens + overhead;
                     tracing::info!(
                         session_id,
                         step,
@@ -3778,17 +3918,19 @@ impl AgentLoop {
                 let overhead = projected_input
                     .saturating_sub(tokens::count_messages_tokens(&messages))
                     .max(0);
-                if let Some(shrunk) = crate::agent::compaction::shrink_live_turn(
-                    &messages,
-                    target.saturating_sub(overhead),
-                    token_cfg,
-                    task_plan
-                        .as_ref()
-                        .and_then(crate::plan::Plan::position)
-                        .as_deref(),
-                ) {
+                if let Some((shrunk, shrunk_tokens)) =
+                    crate::agent::compaction::shrink_live_turn_counted(
+                        &messages,
+                        target.saturating_sub(overhead),
+                        token_cfg,
+                        task_plan
+                            .as_ref()
+                            .and_then(crate::plan::Plan::position)
+                            .as_deref(),
+                    )
+                {
                     let before = projected_input;
-                    let after = tokens::count_messages_tokens(&shrunk) + overhead;
+                    let after = shrunk_tokens + overhead;
                     if !tokens::wrapup_due(after, context_length, wrapup_reserve) {
                         tracing::info!(
                             session_id,
@@ -3888,10 +4030,13 @@ impl AgentLoop {
                         event_tx,
                     )
                     .await;
-                    messages.push(control_message(match reason {
-                        WrapUpReason::Context => WRAPUP_SYSTEM_MESSAGE,
-                        WrapUpReason::Deadline => DEADLINE_SYSTEM_MESSAGE,
-                    }));
+                    messages.push(control_message_tagged(
+                        match reason {
+                            WrapUpReason::Context => WRAPUP_SYSTEM_MESSAGE,
+                            WrapUpReason::Deadline => DEADLINE_SYSTEM_MESSAGE,
+                        },
+                        "wrapup",
+                    ));
                     in_wrapup = true;
                     wrapup_issued = true;
                     tools_for_turn.clear();
@@ -3932,30 +4077,30 @@ impl AgentLoop {
                 // 20th, 40th, 60th... iteration reliably.
                 TurnMode::StepNudge => {
                     if !budget_pending {
-                        messages.push(control_message(crate::agent::checkpoint::message(
-                            step, pages_read, &outputs,
-                        )));
+                        let gate = crate::agent::checkpoint::gate_pages_for(context_length);
+                        messages.push(control_message_tagged(
+                            crate::agent::checkpoint::message_at(step, pages_read, &outputs, gate),
+                            "budget_nudge",
+                        ));
                         pushed_budget_nudge = true;
                     }
                     in_budget_check = true;
-                    let already_offered = tools_for_turn.iter().any(|t| {
-                        t.get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            == Some(BUDGET_TOOL)
-                    });
-                    if !already_offered {
-                        tools_for_turn.push(json!({
-                            "type": "function",
-                            "function": {
-                                "name": BUDGET_TOOL,
-                                "description": "Use for: continuing a task that still has work left, when the step checkpoint asks.\nNot for: a task that is done, or one you cannot move forward: give your answer instead.\nHow: say in two or three lines what is done and what remains, then call it with no arguments for 20 more steps.",
-                                "parameters": {"type": "object", "properties": {}}
-                            }
-                        }));
-                    }
+                    budget_tool_offered = true;
                 }
                 TurnMode::Normal => {}
+            }
+            // Offered from the first checkpoint on, in the same place every
+            // step, so the tool list (and the cached prefix) stays the same.
+            if budget_tool_offered && !in_wrapup {
+                let already_offered = tools_for_turn.iter().any(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(BUDGET_TOOL)
+                });
+                if !already_offered {
+                    tools_for_turn.push(budget_tool_definition());
+                }
             }
 
             // ----------------------------------------------------------------
@@ -3984,29 +4129,44 @@ impl AgentLoop {
                     // Tool schemas ride along on every request and are
                     // routinely 2-6k tokens, so a count of `messages` alone
                     // understates what the provider will bill.
+                    // Counted once per distinct tool list: the list only
+                    // changes when the gate grows or the budget tool joins,
+                    // and re-encoding every schema each step near the edge
+                    // was the single largest BPE cost of a long turn.
                     let schema_tokens = if in_wrapup {
                         0
                     } else {
-                        tokens::count_text_tokens(
-                            &serde_json::to_string(&tools_for_turn).unwrap_or_default(),
-                        )
+                        let key = tools_fingerprint(&tools_for_turn);
+                        match schema_tokens_cache {
+                            Some((k, n)) if k == key => n,
+                            _ => {
+                                let n = tokens::count_text_tokens(
+                                    &serde_json::to_string(&tools_for_turn).unwrap_or_default(),
+                                );
+                                schema_tokens_cache = Some((key, n));
+                                n
+                            }
+                        }
                     };
                     let budget = context_length
                         .saturating_sub(PREFLIGHT_OUTPUT_FLOOR)
                         .saturating_sub(schema_tokens);
 
-                    if tokens::count_messages_tokens(&messages) > budget {
-                        if let Some(shrunk) = crate::agent::compaction::shrink_live_turn(
-                            &messages,
-                            budget,
-                            token_cfg,
-                            task_plan
-                                .as_ref()
-                                .and_then(crate::plan::Plan::position)
-                                .as_deref(),
-                        ) {
-                            let before = tokens::count_messages_tokens(&messages);
-                            let after = tokens::count_messages_tokens(&shrunk);
+                    let mut msg_tokens = tokens::count_messages_tokens(&messages);
+                    if msg_tokens > budget {
+                        if let Some((shrunk, shrunk_tokens)) =
+                            crate::agent::compaction::shrink_live_turn_counted(
+                                &messages,
+                                budget,
+                                token_cfg,
+                                task_plan
+                                    .as_ref()
+                                    .and_then(crate::plan::Plan::position)
+                                    .as_deref(),
+                            )
+                        {
+                            let before = msg_tokens;
+                            let after = shrunk_tokens;
                             tracing::info!(
                                 session_id,
                                 step,
@@ -4034,7 +4194,8 @@ impl AgentLoop {
                             // recounts from scratch instead of adding a delta
                             // to a base that included what we just removed.
                             last_usage = None;
-                            projected_input = tokens::count_messages_tokens(&messages);
+                            msg_tokens = after;
+                            projected_input = after;
                         }
                     }
 
@@ -4042,7 +4203,7 @@ impl AgentLoop {
                     // take the smallest possible final reply. This is the same
                     // shape the wrap-up valve produces, reached from the other
                     // direction.
-                    if !in_wrapup && tokens::count_messages_tokens(&messages) > budget {
+                    if !in_wrapup && msg_tokens > budget {
                         // `decide_turn_mode` guarantees exactly one injected
                         // system message per iteration, and both branches rely
                         // on popping *the last* message to remove their own.
@@ -4054,12 +4215,12 @@ impl AgentLoop {
                         // window that has no room left anyway.
                         if in_budget_check {
                             if pushed_budget_nudge {
-                                messages.pop();
+                                pop_control_message(&mut messages, "budget_nudge");
                                 pushed_budget_nudge = false;
                             }
                             in_budget_check = false;
                         }
-                        messages.push(control_message(WRAPUP_SYSTEM_MESSAGE));
+                        messages.push(control_message_tagged(WRAPUP_SYSTEM_MESSAGE, "wrapup"));
                         in_wrapup = true;
                         wrapup_issued = true;
                         tools_for_turn.clear();
@@ -4636,7 +4797,7 @@ impl AgentLoop {
                     tc.function.get("name").and_then(|v| v.as_str()) != Some(BUDGET_TOOL)
                 });
                 if pushed_budget_nudge {
-                    pop_last_control_message(&mut messages);
+                    pop_control_message(&mut messages, "budget_nudge");
                 }
 
                 if has_other && !has_budget {
@@ -4744,7 +4905,7 @@ impl AgentLoop {
                 // `role == "system"` entirely. It is about not leaving a stale
                 // message to drift every later delta count, and about keeping
                 // that invariant one line long.
-                pop_last_control_message(&mut messages);
+                pop_control_message(&mut messages, "wrapup");
                 messages.push(annotate_assistant(
                     wrapup_persist_shape(&content_buf, &turn_tool_calls),
                     &timing,
@@ -4881,6 +5042,12 @@ impl AgentLoop {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
                 if name == BUDGET_TOOL {
+                    if !(in_budget_check || budget_granted_this_step) {
+                        // Offered between checkpoints only to keep the tool
+                        // list stable: no checkpoint asked, so no grant.
+                        answered.push(Some(BUDGET_NOT_DUE.to_string()));
+                        continue;
+                    }
                     if !budget_granted_this_step {
                         budget_pending = false;
                         budget_granted_this_step = true;
@@ -4890,7 +5057,11 @@ impl AgentLoop {
                     // Filled in below, once every grant this step is counted.
                     answered.push(Some(String::new()));
                 } else if crate::agent::checkpoint::reads_web(name)
-                    && crate::agent::checkpoint::research_closed(pages_read, &outputs)
+                    && crate::agent::checkpoint::research_closed_at(
+                        pages_read,
+                        &outputs,
+                        crate::agent::checkpoint::gate_pages_for(context_length),
+                    )
                     && metadata.get(crate::cartridges::runner::META_RUN).is_none()
                 {
                     let text = crate::agent::checkpoint::research_closed_refusal(pages_read);
@@ -4962,9 +5133,10 @@ impl AgentLoop {
                 .zip(answered)
                 .map(|(tc, answer)| match answer {
                     None => real_iter.next().unwrap_or_default(),
-                    Some(_)
-                        if tc.function.get("name").and_then(|v| v.as_str())
-                            == Some(BUDGET_TOOL) =>
+                    Some(text)
+                        if text.is_empty()
+                            && tc.function.get("name").and_then(|v| v.as_str())
+                                == Some(BUDGET_TOOL) =>
                     {
                         budget_reply.clone()
                     }
@@ -5014,7 +5186,11 @@ impl AgentLoop {
             }
             // A change to `outputs/` is progress too: the drift reminder
             // counts calls since the plan or the deliverable last moved.
-            let outputs_changed = outputs.after_step();
+            let could_write = real_calls.iter().any(|tc| {
+                let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                !crate::agent::checkpoint::cannot_write(name, &call_args(tc))
+            });
+            let outputs_changed = outputs.after_step_of(could_write);
             if budget_granted_this_step {
                 trim_after_checkpoint = true;
             }
@@ -5030,10 +5206,9 @@ impl AgentLoop {
             // A Word or Excel file saved this step that will not open
             // cleanly or has formulas in error (`office_notes`).
             let office_note = if real_calls.iter().any(|tc| {
-                tc.function
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(crate::agent::office_notes::may_write)
+                let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = call_args(tc);
+                crate::agent::office_notes::call_may_write(name, &args)
             }) && self.mcp.has_tool(
                 &self.app_scope(session_id).await.0.unwrap_or_default(),
                 crate::agent::office_notes::CHECK_TOOL,
@@ -5053,7 +5228,13 @@ impl AgentLoop {
                     Some(note) => format!("{result}{note}"),
                     None => result,
                 };
-                let result = match research_note(&mut pages_read, &outputs, tc, &result) {
+                let result = match research_note_at(
+                    &mut pages_read,
+                    &outputs,
+                    tc,
+                    &result,
+                    crate::agent::checkpoint::gate_pages_for(context_length),
+                ) {
                     Some(note) => format!("{result}{note}"),
                     None => result,
                 };
@@ -5067,11 +5248,22 @@ impl AgentLoop {
                 } else {
                     result
                 };
-                messages.push(json!({
-                    "role": "tool",
-                    "content": content,
-                    "tool_call_id": tc.id,
-                }));
+                // A figure's markup goes to the user, not back to the model:
+                // the row keeps the whole result (`viz_view`).
+                let msg = match crate::agent::viz_view::model_view(&content) {
+                    Some(view) => json!({
+                        "role": "tool",
+                        "content": view,
+                        "tool_call_id": tc.id,
+                        "_stored_content": content,
+                    }),
+                    None => json!({
+                        "role": "tool",
+                        "content": content,
+                        "tool_call_id": tc.id,
+                    }),
+                };
+                messages.push(msg);
             }
 
             // A `tool`-role message can't carry image blocks on every provider,
@@ -6516,7 +6708,7 @@ impl AgentLoop {
         // is a policy violation, not an ask-the-human question.
         // Not `lean_shell`: its paths are guessed from text, so outside the
         // folders it asks (below) rather than being refused.
-        if is_write_tool(&tool_name)
+        if is_write_call(&tool_name, &tool_args)
             && shell_judgement.is_none()
             && !check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
         {
@@ -6748,7 +6940,11 @@ impl AgentLoop {
                     }
                 }
             }
-            if ok {
+            if ok
+                && !shell_judgement
+                    .as_ref()
+                    .is_some_and(|j| j.kind == shell_policy::Kind::Read && !j.needs_person())
+            {
                 if let (Some(hub), Some(cmd)) = (
                     &self.decider,
                     crate::agent::approval_policy::ApprovalPolicy::command(&tool_args),
@@ -7118,17 +7314,19 @@ fn hitl_timeout_from(metadata: &Value) -> Duration {
 /// the model sees is unchanged.
 fn reports_tool_error(content: &str) -> bool {
     let trimmed = content.trim_start();
-    if !trimmed.starts_with('{') {
+    if !trimmed.starts_with('{') || !trimmed.contains("\"error\"") {
         return false;
     }
-    serde_json::from_str::<Value>(trimmed)
+    // Only `status` is wanted: no tree of a 100 KB result is built.
+    #[derive(serde::Deserialize)]
+    struct StatusProbe<'a> {
+        #[serde(borrow)]
+        status: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_str::<StatusProbe>(trimmed)
         .ok()
-        .and_then(|v| {
-            v.get("status")
-                .and_then(|s| s.as_str())
-                .map(|s| s == "error")
-        })
-        .unwrap_or(false)
+        .and_then(|p| p.status)
+        .is_some_and(|s| s == "error")
 }
 
 #[cfg(test)]

@@ -48,7 +48,7 @@ pub fn success_response(
         }
     }
 
-    serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Mirrors `error_response(code, message, detail=None, hint=None)`,
@@ -97,7 +97,7 @@ pub fn error_response(
         }
     }
 
-    serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Where kitty-web logs each download's source URL, beside the chat's
@@ -120,7 +120,8 @@ fn cleared_download_hint(path: &str) -> Option<String> {
         return None;
     }
     let name = path.file_name()?.to_str()?;
-    let url = std::fs::read_to_string(chat_dir.join(DOWNLOAD_SOURCES_FILE))
+    let sources_path = chat_dir.join(DOWNLOAD_SOURCES_FILE);
+    let url = std::fs::read_to_string(&sources_path)
         .ok()
         .and_then(|log| {
             log.lines()
@@ -129,6 +130,9 @@ fn cleared_download_hint(path: &str) -> Option<String> {
                 .find(|v| v["file"] == name)
                 .and_then(|v| v["url"].as_str().map(str::to_string))
         });
+    if url.is_none() && (downloads.is_dir() || !sources_path.is_file()) {
+        return None;
+    }
     Some(match url {
         Some(url) => format!(
             "This file was downloaded earlier and has been cleared: a chat's downloads are \

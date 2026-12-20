@@ -627,7 +627,11 @@ impl Runner {
                 records[i].status = "cancelled".into();
                 break;
             }
-            let text = strip_verify_plan(&outcome.text);
+            let text = if stage.id == "critique" || stage.id == "factcheck" || stage.id == "verify" {
+                strip_verify_plan(&outcome.text)
+            } else {
+                outcome.text.clone()
+            };
             // Only salvage partial output on timeout; a fatal stage error
             // (401/429/network/context limit) must fail the run rather than
             // posting pre-tool narration as the deliverable.
@@ -944,9 +948,9 @@ fn update_current(current: &mut Current, ev: &SSEEvent) -> bool {
 /// (emitted by `critique/factcheck` before its first search).
 fn strip_verify_plan(s: &str) -> String {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?is)VERIFY PLAN:.*?END PLAN\s*").unwrap()
+        regex::Regex::new(r"(?is)\A\s*VERIFY PLAN:.*?END PLAN\s*").unwrap()
     });
-    RE.replace_all(s, "").trim().to_string()
+    RE.replace(s, "").trim().to_string()
 }
 
 /// The last `max` characters of `s` (O(max) reverse scan instead of O(len)).

@@ -104,8 +104,23 @@ fn check_tree(part: &str, root: &Node, rel_ids: &BTreeSet<&str>, problems: &mut 
     for n in std::iter::once(root).chain(root.descendants()) {
         match n.local() {
             "tc" => {
-                let last = n.elems().filter(|c| c.local() != "tcPr").last();
-                if last.map(|c| c.local()) != Some("p") {
+                let last = n
+                    .elems()
+                    .filter(|c| {
+                        !matches!(
+                            c.local(),
+                            "tcPr"
+                                | "bookmarkStart"
+                                | "bookmarkEnd"
+                                | "commentRangeStart"
+                                | "commentRangeEnd"
+                                | "permStart"
+                                | "permEnd"
+                                | "proofErr"
+                        )
+                    })
+                    .last();
+                if !matches!(last.map(|c| c.local()), Some("p") | Some("sdt")) {
                     push(
                         "tc".into(),
                         Problem::new(
@@ -341,10 +356,11 @@ impl Layout<'_> {
         );
         let mut own = style.clone();
         read_ppr(ppr, None, &mut own);
+        // Collect descendants once per paragraph instead of walking the subtree 3 times.
+        let desc = p.descendants();
         // The first run's size and font speak for the paragraph.
-        let first_rpr = p
-            .descendants()
-            .into_iter()
+        let first_rpr = desc
+            .iter()
             .find(|n| n.local() == "rPr" && n.child("sz").is_some());
         let mut size = own.size.unwrap_or(10.0);
         let mut font = own.font.clone();
@@ -353,7 +369,7 @@ impl Layout<'_> {
                 size = sz / 2.0;
             }
         }
-        if let Some(f) = p.descendants().into_iter().find_map(|n| {
+        if let Some(f) = desc.iter().find_map(|n| {
             (n.local() == "rFonts")
                 .then(|| n.attr("ascii").or(n.attr("hAnsi")))
                 .flatten()
@@ -397,7 +413,7 @@ impl Layout<'_> {
             *chars = 0.0;
         };
         let mut pictures = 0.0;
-        for n in p.descendants() {
+        for n in desc {
             match n.local() {
                 "t" | "delText" => {
                     let t = n.text();
@@ -471,12 +487,13 @@ impl Layout<'_> {
                     .and_then(|g| g.attr("val"))
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(1);
-                let w = if grid.len() >= col + span && grid_total > 0.0 {
-                    grid[col..col + span].iter().sum::<f64>() * (width / grid_total).min(1.0)
+                let end = col.saturating_add(span);
+                let w = if grid.len() >= end && col <= end && grid_total > 0.0 {
+                    grid[col..end].iter().sum::<f64>() * (width / grid_total).min(1.0)
                 } else {
                     width / cells.len() as f64
                 };
-                col += span;
+                col = end;
                 let inner = (w - 216.0).max(300.0);
                 let mut h = 0.0;
                 for c in tc.elems() {

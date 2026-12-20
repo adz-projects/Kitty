@@ -287,19 +287,20 @@ pub fn excel_inspect(path: &str) -> String {
         _ => ("A1:A1".to_string(), 0, 0),
     };
 
-    success_response(
-        json!({
-            "sheet_names": sheet_names,
-            "active_sheet": active,
-            "headers": headers,
-            "dimensions": dimensions,
-            "max_rows": max_rows,
-            "max_cols": max_cols,
-        }),
-        None,
-        false,
-        None,
-    )
+    // Which sheet `headers` and the sizes describe: needed only when there
+    // is more than one, since with one it is `sheet_names[0]` again.
+    let active = (sheet_names.len() > 1).then_some(active);
+    let mut data = json!({
+        "sheet_names": sheet_names,
+        "headers": headers,
+        "dimensions": dimensions,
+        "max_rows": max_rows,
+        "max_cols": max_cols,
+    });
+    if let Some(active) = active {
+        data["active_sheet"] = json!(active);
+    }
+    success_response(data, None, false, None)
 }
 
 /// Cell → plain text for the envelope-free extractor. Empty cells become the
@@ -569,8 +570,13 @@ pub fn excel_read_rows(
                 json!(EXCEL_MAX_QUERY_SCAN_ROWS),
             );
         }
+        let data = if output_format == "csv" {
+            json!(page_csv(&headers, &page))
+        } else {
+            json!(page)
+        };
         return success_response(
-            json!(page),
+            data,
             message.as_deref(),
             truncated || scan_capped,
             Some(Value::Object(meta)),
@@ -617,18 +623,8 @@ pub fn excel_read_rows(
     }
 
     if output_format == "csv" {
-        let mut lines: Vec<String> = Vec::new();
-        lines.push(csv_line(&headers));
-        for r in &page {
-            let mut fields: Vec<String> = Vec::new();
-            for h in &headers {
-                let v = r.get(h).unwrap_or(&Value::Null);
-                fields.push(cell_to_csv(v));
-            }
-            lines.push(csv_line(&fields));
-        }
         return success_response(
-            json!(lines.join("\r\n")),
+            json!(page_csv(&headers, &page)),
             None,
             has_more,
             Some(Value::Object(meta)),
@@ -636,6 +632,20 @@ pub fn excel_read_rows(
     }
 
     success_response(json!(page), None, has_more, Some(Value::Object(meta)))
+}
+
+/// A page of row objects as CSV text, header line first.
+fn page_csv(headers: &[String], page: &[Value]) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(page.len() + 1);
+    lines.push(csv_line(headers));
+    for r in page {
+        let fields: Vec<String> = headers
+            .iter()
+            .map(|h| cell_to_csv(r.get(h).unwrap_or(&Value::Null)))
+            .collect();
+        lines.push(csv_line(&fields));
+    }
+    lines.join("\r\n")
 }
 
 /// Applies the range-box window to one calamine row slice, returning the

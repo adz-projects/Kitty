@@ -43,7 +43,9 @@ const PREFIX_CHARS: usize = 5;
 pub fn query_terms(query: &str) -> Vec<String> {
     // Only filter with English stopwords when the query looks primarily ASCII/English
     // (avoids dropping valid non-English queries like French/German/Spanish).
-    let ascii_words = query.is_ascii();
+    let letters = query.chars().filter(|c| c.is_alphabetic()).count();
+    let ascii_letters = query.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let ascii_words = letters > 0 && ascii_letters * 2 >= letters;
     let mut seen = HashSet::new();
     words(query)
         .into_iter()

@@ -8,7 +8,6 @@ use crate::doc_store::{self, Extraction};
 use crate::envelope::{error_response, success_response};
 use crate::paths::path_within_allowed;
 use crate::paths::resolve;
-use crate::query_filter::filter_by_query;
 use serde_json::json;
 
 const FILE_PAGE_SIZE: usize = 200;
@@ -282,24 +281,15 @@ pub fn file_read(
         // Score raw units (not `"N: "` prefixed lines, so searching `"42"`
         // never falsely matches line 42), then attach `"N: "` only to the
         // winning lines.
-        let mut result = filter_by_query(&doc.units, Some(q), 50, 0)
-            .fit_to_budget(0, doc_store::RESPONSE_BUDGET_BYTES);
+        let (mut result, indices) =
+            crate::query_filter::filter_by_query_with_indices(&doc.units, Some(q), 50, 0);
+        result = result.fit_to_budget(0, doc_store::RESPONSE_BUDGET_BYTES);
         if !result.no_match {
-            let mut search_from = 0usize;
             result.items = result
                 .items
                 .into_iter()
-                .map(|line| {
-                    if let Some(rel) = doc.units[search_from..].iter().position(|u| u == &line) {
-                        let idx = search_from + rel;
-                        search_from = idx + 1;
-                        format!("{}: {line}", idx + 1)
-                    } else if let Some(idx) = doc.units.iter().position(|u| u == &line) {
-                        format!("{}: {line}", idx + 1)
-                    } else {
-                        line
-                    }
-                })
+                .zip(indices)
+                .map(|(line, idx)| format!("{}: {line}", idx + 1))
                 .collect();
         }
         // If there were zero matches, do not advertise `next_offset` on the
@@ -408,7 +398,9 @@ pub fn file_read(
     meta.insert("start_line".into(), json!(start_line));
     meta.insert("end_line".into(), json!(served_end));
     meta.insert("total_lines".into(), json!(total_lines));
-    meta.insert("has_more".into(), json!(has_more));
+    if has_more {
+        meta.insert("has_more".into(), json!(true));
+    }
     meta.extend(doc.diagnostics.clone());
     success_response(
         json!(page.join("\n")),
@@ -762,7 +754,7 @@ fn target_not_found_hint(text: &str, old_str: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if text.contains(&stripped) {
+        if text.contains(&*with_file_eol(&stripped, text.contains("\r\n"))) {
             return "Remove the 'N: ' line-number prefixes copied from lean_file_read — \
                     old_str must contain only the raw file lines."
                 .to_string();
@@ -799,10 +791,12 @@ fn target_not_found_hint(text: &str, old_str: &str) -> String {
 
 /// A missing file's error, with similar names when there are any.
 fn not_found(resolved: &std::path::Path, extra_hint: Option<&str>) -> String {
-    let similar = crate::envelope::similar_names_hint(resolved);
-    let hint = match (similar, extra_hint) {
-        (Some(s), Some(e)) => Some(format!("{s} {e}")),
-        (s, e) => s.or_else(|| e.map(str::to_string)),
+    let hint = match extra_hint {
+        Some(e) => match crate::envelope::similar_names_hint(resolved) {
+            Some(s) => Some(format!("{s} {e}")),
+            None => Some(e.to_string()),
+        },
+        None => None,
     };
     error_response(
         "FILE_NOT_FOUND",
@@ -816,44 +810,47 @@ fn not_found(resolved: &std::path::Path, extra_hint: Option<&str>) -> String {
 /// stats size BEFORE reading (fixes OOM on huge files), sniffs the prefix
 /// first for BOM/ASCII, and only reads/decodes the full file for non-ASCII
 /// BOM-less files.
-fn encoding_for_rewrite(resolved: &std::path::Path, content: &str) -> &'static str {
+fn encoding_and_rewrite_note(resolved: &std::path::Path, content: &str) -> (&'static str, Option<String>) {
     let Ok((prefix, len)) = sniff_file_prefix(resolved) else {
-        return "utf-8";
+        return ("utf-8", None);
     };
     if len == 0 || len > MAX_FILE_BYTES as u64 {
-        return "utf-8";
+        return ("utf-8", None);
     }
     if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return "utf-8-bom";
+        let note = (len <= 2 * 1024 * 1024)
+            .then(|| std::fs::read(resolved).ok())
+            .flatten()
+            .and_then(|raw| rewrite_note_from_bytes(&raw, content));
+        return ("utf-8-bom", note);
     }
     if prefix.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
         || prefix.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
     {
-        return "utf-8";
+        return ("utf-8", None);
     }
     if prefix.starts_with(&[0xFF, 0xFE]) {
-        return "utf-16le";
+        return ("utf-16le", None);
     }
     if prefix.starts_with(&[0xFE, 0xFF]) {
-        return "utf-16be";
+        return ("utf-16be", None);
     }
     if prefix.len() as u64 == len && prefix.is_ascii() {
-        return "utf-8";
+        return ("utf-8", rewrite_note_from_bytes(&prefix, content));
     }
     let Ok(bytes) = std::fs::read(resolved) else {
-        return "utf-8";
+        return ("utf-8", None);
     };
+    let note = (bytes.len() <= 2 * 1024 * 1024)
+        .then(|| rewrite_note_from_bytes(&bytes, content))
+        .flatten();
     let (_, encoding, lossy) = decode_text(&bytes);
     let usable = match encoding {
         WINDOWS_1252 => !bytes.contains(&0) && encode_text(content, WINDOWS_1252).is_ok(),
         "utf-8-bom" | "utf-16le" | "utf-16be" => !lossy,
         _ => false,
     };
-    if usable {
-        encoding
-    } else {
-        "utf-8"
-    }
+    (if usable { encoding } else { "utf-8" }, note)
 }
 
 pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
@@ -885,8 +882,7 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
         }
     }
     let _guard = crate::file_lock::lock(&resolved);
-    let rewrite = rewrite_note(&resolved, content);
-    let encoding = encoding_for_rewrite(&resolved, content);
+    let (encoding, rewrite) = encoding_and_rewrite_note(&resolved, content);
     // Same-dir temp + rename (no fsync): a reader never sees a torn file,
     // without paying the scratchpad's durability cost on every save.
     let bytes_written = match write_back(&resolved, content, encoding) {
@@ -899,43 +895,49 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
     }
     // `content.len()` is O(1); the previous `split_whitespace().count()` paid
     // a full extra scan over the just-written bytes for a cosmetic field.
-    success_response(
-        data,
-        // The read path already tells the model what to do next
-        // (`lean_doc_read_chunk` to continue); the write path said nothing at
-        // all, which left "save as you go" with no reinforcement anywhere the
-        // model actually looks. A long revision task that batches its writes
-        // to the end loses everything if it is interrupted.
-        Some(&match (working_file_in_outputs(&resolved), rewrite) {
-            (Some(note), _) => format!("File saved. {note}"),
-            (None, Some(note)) => format!("File saved. {note}"),
-            (None, None) => "File saved. Save each piece of work as you finish it — don't batch writes to the end of a long task.".to_string(),
-        }),
-        false,
-        None,
-    )
+    // A message only when there is something to act on: a working file in
+    // outputs/, or a rewrite the replace tools would have done cheaply. The
+    // "save as you go" line every save used to carry reached a model that was
+    // already saving; the checkpoint states what is saved instead.
+    let note = working_file_in_outputs(&resolved)
+        .map(str::to_string)
+        .or(rewrite)
+        .map(|note| format!("File saved. {note}"));
+    success_response(data, note.as_deref(), false, None)
 }
 
 /// A note when a write resends a file that was mostly there already: the
 /// whole text costs output tokens, the slowest part of a turn, and in the
 /// A/B benchmark 38-50% of everything models wrote went to rewriting a file
 /// they had written before — usually a script resent whole to fix one line.
-fn rewrite_note(path: &std::path::Path, content: &str) -> Option<String> {
+fn rewrite_note_from_bytes(raw: &[u8], content: &str) -> Option<String> {
     const MIN_LINES: usize = 30;
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+    // Skip binary/UTF-16 files here rather than miscounting UTF-8-lossy bytes.
+    if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) || raw.contains(&0) {
         return None;
     }
-    let old = std::fs::read(path).ok()?;
-    let old = String::from_utf8_lossy(&old);
-    let old_lines: std::collections::HashSet<&str> =
-        old.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let old = std::str::from_utf8(raw).ok()?;
+    let old = old.strip_prefix('\u{FEFF}').unwrap_or(old);
+    let mut old_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut old_total = 0usize;
+    for l in old.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+        *old_counts.entry(l).or_insert(0) += 1;
+        old_total += 1;
+    }
     let new_lines: Vec<&str> =
         content.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
-    if new_lines.len() < MIN_LINES || old_lines.len() < MIN_LINES {
+    if new_lines.len() < MIN_LINES || old_total < MIN_LINES {
         return None;
     }
-    let kept = new_lines.iter().filter(|l| old_lines.contains(*l)).count();
+    let mut kept = 0usize;
+    for l in &new_lines {
+        if let Some(c) = old_counts.get_mut(l) {
+            if *c > 0 {
+                *c -= 1;
+                kept += 1;
+            }
+        }
+    }
     let changed = new_lines.len() - kept;
     (kept * 10 >= new_lines.len() * 7).then(|| {
         format!(
@@ -945,6 +947,16 @@ fn rewrite_note(path: &std::path::Path, content: &str) -> Option<String> {
             new_lines.len()
         )
     })
+}
+
+#[cfg(test)]
+fn rewrite_note(path: &std::path::Path, content: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    rewrite_note_from_bytes(&raw, content)
 }
 
 /// A note when a working file — a script, a probe or test file — was saved
@@ -1018,9 +1030,21 @@ pub fn file_append(path: &str, content: &str, dry_run: bool) -> String {
                 );
             }
             if prefix.starts_with(&[0xFF, 0xFE]) {
-                ("utf-16le", prefix.windows(4).any(|w| w == [b'\r', 0, b'\n', 0]))
+                let crlf = prefix[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w == [b'\r' as u16, b'\n' as u16]);
+                ("utf-16le", crlf)
             } else if prefix.starts_with(&[0xFE, 0xFF]) {
-                ("utf-16be", prefix.windows(4).any(|w| w == [0, b'\r', 0, b'\n']))
+                let crlf = prefix[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w == [b'\r' as u16, b'\n' as u16]);
+                ("utf-16be", crlf)
             } else if prefix.contains(&0) {
                 return error_response(
                     "FILE_NOT_TEXT",
@@ -1030,7 +1054,9 @@ pub fn file_append(path: &str, content: &str, dry_run: bool) -> String {
                 );
             } else if prefix.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 ("utf-8-bom", prefix.windows(2).any(|w| w == b"\r\n"))
-            } else if file_len <= MAX_FILE_BYTES as u64 && !prefix.is_ascii() {
+            } else if file_len <= MAX_FILE_BYTES as u64
+                && (!prefix.is_ascii() || file_len > prefix.len() as u64)
+            {
                 match read_for_edit(&resolved) {
                     Ok(t) => (t.encoding, t.crlf),
                     Err(e) => return e,
@@ -1092,7 +1118,7 @@ pub fn file_append(path: &str, content: &str, dry_run: bool) -> String {
     }
     success_response(
         json!({"path": resolved.to_string_lossy(), "appended_bytes": bytes.len()}),
-        Some("Appended and saved. Keep appending as you go so an interrupted task still leaves a record of what was done."),
+        None,
         false,
         None,
     )
@@ -1160,7 +1186,11 @@ pub fn file_replace_str(
     // (Bug #19).
     let exact_starts: Vec<usize> = text.match_indices(old_str).map(|(i, _)| i).collect();
     let (old, use_crlf_new, starts) = if !exact_starts.is_empty() {
-        let matched_crlf = old_str.contains("\r\n");
+        let matched_crlf = if old_str.contains('\n') {
+            old_str.contains("\r\n")
+        } else {
+            file.crlf
+        };
         (std::borrow::Cow::Borrowed(old_str), matched_crlf, exact_starts)
     } else {
         let adapted = with_file_eol(old_str, file.crlf);
@@ -1276,9 +1306,9 @@ pub fn file_replace_str(
             "new_total_lines": lines.len(),
             "changed_lines": changed_lines(&lines, &ranges),
         }),
-        Some(&format!(
-            "Replaced {occurrences} occurrence(s). changed_lines shows the edited lines as they now read."
-        )),
+        // `replacements_made` and `changed_lines` say it all; the message
+        // that repeated them on every edit is gone.
+        None,
         false,
         None,
     )
@@ -1373,7 +1403,11 @@ pub fn file_replace_lines(
             "new_total_lines": lines.len(),
             "changed_lines": changed_lines(&lines, &[(start_idx, shown_end)]),
         }),
-        Some("Line range replaced. changed_lines shows those lines as they now read, with their new numbers."),
+        // Said only when the edit moved the lines after it, which is when a
+        // following line edit needs the new numbers.
+        (removed != new_lines.len()).then_some(
+            "The lines after this edit have moved: use the numbers in changed_lines.",
+        ),
         false,
         None,
     )

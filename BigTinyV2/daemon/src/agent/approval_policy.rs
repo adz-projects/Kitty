@@ -105,7 +105,15 @@ impl ApprovalPolicy {
             return None;
         }
         let inside = match shell {
-            Some(j) => !j.needs_person(),
+            Some(j) => {
+                // Already-verified single allowlisted read command inside
+                // scope: skip the decider screen (saves latency/friction on
+                // cloud models and `locator`).
+                if j.kind == shell_policy::Kind::Read && !j.needs_person() {
+                    return Some(None);
+                }
+                !j.needs_person()
+            }
             None => crate::agent::sandbox::check_containment(args, allowed_dirs, false),
         };
         if !inside {

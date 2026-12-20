@@ -179,9 +179,8 @@ pub fn path_within_any(bases: &[String], target: &str) -> bool {
         let b_real = canonicalize_nearest(&b);
         let resolved = lexical_resolve(&b, target);
         let r_real = canonicalize_nearest(&resolved);
-        resolved == b
-            || resolved.starts_with(&format!("{b}/"))
-            || r_real == b_real
+        r_real == b_real
+            || (b_real == "/" && r_real.starts_with('/'))
             || r_real.starts_with(&format!("{b_real}/"))
     })
 }

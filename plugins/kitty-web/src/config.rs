@@ -77,6 +77,10 @@ pub struct InProcessConfig {
     pub decider_api_key: String,
     /// Model id for a hosted endpoint; empty for none.
     pub decider_model: String,
+    /// Additional session-granted directories (`KITTY_ALLOWED_DIRS`).
+    pub allowed_dirs: Vec<PathBuf>,
+    /// File containing JSON array of session-granted directories (`KITTY_ALLOWED_DIRS_FILE`).
+    pub allowed_dirs_file: Option<PathBuf>,
 }
 
 /// The hidden argument the engine names a call's chat with (the engine's
@@ -154,6 +158,14 @@ impl InProcessConfig {
             decider_thresholds: non_empty(DECIDER_THRESHOLDS_ENV).unwrap_or_default(),
             decider_api_key: non_empty(DECIDER_API_KEY_ENV).unwrap_or_default(),
             decider_model: non_empty(DECIDER_MODEL_ENV).unwrap_or_default(),
+            allowed_dirs: non_empty("KITTY_ALLOWED_DIRS")
+                .map(|v| {
+                    std::env::split_paths(&v)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            allowed_dirs_file: non_empty("KITTY_ALLOWED_DIRS_FILE").map(PathBuf::from),
         }
     }
 

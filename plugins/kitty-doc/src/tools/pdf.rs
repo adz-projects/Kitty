@@ -693,7 +693,9 @@ pub fn pdf_read_text(
         meta.insert("end_page".into(), json!(e_page));
         meta.insert("filtered_by_query".into(), json!(q));
         meta.insert("total_matches".into(), json!(result.total_matches));
-        meta.insert("offset".into(), json!(offset));
+        if offset > 0 {
+            meta.insert("offset".into(), json!(offset));
+        }
         if let Some(next) = result.next_offset {
             meta.insert("next_offset".into(), json!(next));
         }
@@ -757,8 +759,8 @@ pub fn pdf_read_text(
     meta.insert("end_page".into(), json!(served_end));
     meta.insert("total_pages".into(), json!(total_pages));
     meta.insert("pages_available".into(), json!(held_pages));
-    meta.insert("has_more".into(), json!(has_more));
     if has_more {
+        meta.insert("has_more".into(), json!(true));
         meta.insert("next_offset".into(), json!(served_end));
     }
     match outline {

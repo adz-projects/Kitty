@@ -41,6 +41,32 @@ pub fn may_write(tool: &str) -> bool {
     .any(|w| tool.contains(w))
 }
 
+/// Whether this call, with its arguments, can have written a Word or Excel
+/// file. Narrower than [`may_write`]: a file tool aimed at a `.md` or `.py`
+/// and a shell read cannot, so a step of those skips the folder walk.
+pub fn call_may_write(tool: &str, args: &serde_json::Value) -> bool {
+    if !may_write(tool) {
+        return false;
+    }
+    match tool {
+        "lean_file_write" | "lean_file_append" | "lean_file_replace_str"
+        | "lean_file_replace_lines" => args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|p| office_check::is_checkable(Path::new(p.trim()))),
+        "lean_shell" | "lean_shell_ro" => {
+            let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            let os = shell_policy::Os::current();
+            // A read under either `find` is a read under both.
+            !(shell_policy::as_read(cmd, os, false).is_ok()
+                && shell_policy::as_read(cmd, os, true).is_ok())
+        }
+        _ => true,
+    }
+}
+
 /// The note for files under `roots` changed since `since`, or `None` when
 /// none was changed or every one is sound.
 pub async fn after_step(roots: Vec<PathBuf>, since: SystemTime) -> Option<String> {
@@ -102,7 +128,13 @@ fn changed_files(roots: &[PathBuf], since: SystemTime) -> Vec<PathBuf> {
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mut budget = MAX_ENTRIES;
     let mut seen = std::collections::BTreeSet::new();
+    // The chat's folder is usually both the cwd and an allowed folder:
+    // walking it twice spent the budget twice.
+    let mut walked = std::collections::BTreeSet::new();
     for root in roots {
+        if !walked.insert(root.clone()) {
+            continue;
+        }
         walk(root, 0, since, &mut budget, &mut found, &mut seen);
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));

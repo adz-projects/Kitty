@@ -21,6 +21,7 @@ pub mod summarizer_chain;
 pub mod tokens;
 pub mod tool_gate;
 pub mod types;
+pub mod viz_view;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -191,6 +192,10 @@ pub struct TurnOutcome {
 }
 
 impl Agent {
+    /// BigTiny's own data root (for protected-path checks in clients).
+    pub fn data_root(&self) -> &str {
+        &self.cache_dir
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: SqlitePool,

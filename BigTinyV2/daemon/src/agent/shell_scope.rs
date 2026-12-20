@@ -151,7 +151,17 @@ pub fn judge(args: &Value, scope: &Scope) -> Judgement {
     if os == Os::Windows {
         let first = command.split_whitespace().next().unwrap_or("");
         if first.eq_ignore_ascii_case("find") || first.eq_ignore_ascii_case("find.exe") {
-            let alt = shell_policy::judge(command, cwd, scope, os, !*UNIX_FIND);
+            let mut alt = shell_policy::judge(command, cwd, scope, os, !*UNIX_FIND);
+            // When `primary` parsed Windows `find.exe` and `alt` is the Unix
+            // `find` guess, ignore `ReadOutside` on Windows single-letter
+            // switches (`/i`, `/v`, `/c`, `/n`, `/off`, `/offline`) that Unix
+            // `find` mistook for rooted paths (`C:/i`, etc.).
+            if !*UNIX_FIND && primary.kind == Kind::Read && !primary.needs_person() {
+                alt.concerns.retain(|c| match c {
+                    shell_policy::Concern::ReadOutside(p) => !is_windows_find_switch_path(p),
+                    _ => true,
+                });
+            }
             if alt.concerns.len() > primary.concerns.len()
                 || (alt.needs_person() && !primary.needs_person())
                 || (alt.kind == Kind::Write && primary.kind == Kind::Read)
@@ -161,6 +171,19 @@ pub fn judge(args: &Value, scope: &Scope) -> Judgement {
         }
     }
     primary
+}
+
+fn is_windows_find_switch_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let tail = lower
+        .strip_prefix("c:/")
+        .or_else(|| {
+            let bytes = lower.as_bytes();
+            (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+                .then(|| &lower[3..])
+        })
+        .unwrap_or(&lower);
+    matches!(tail, "i" | "v" | "c" | "n" | "off" | "offline")
 }
 
 /// The result for a write command in a run allowed only the shell's reads.

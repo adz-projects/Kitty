@@ -717,6 +717,7 @@ pub async fn fork_session(
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.remove(crate::plan::META_PLAN);
                     obj.remove(crate::agent::context::builder::META_MASKED_THROUGH_ROWID);
+                    obj.remove(crate::agent::context::builder::META_MASKED_THROUGH_BUDGET);
                 }
                 parsed.to_string()
             }
@@ -1309,6 +1310,7 @@ pub async fn allowed_dirs(
             &identity.app_id,
             &crate::agent::sandbox::tool_scope(&metadata, &id),
         ),
+        "data_root": state.agent.data_root(),
     }))
     .into_response()
 }

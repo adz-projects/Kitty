@@ -216,9 +216,6 @@ the background with its own context and tools. Delegate ONLY when all of these h
 documents);
 - it can be done without this conversation's context, from the request and refs you pass;
 - you have other work to do while it runs.
-Specialists: `researcher` (a question needing web sources; findings with citations), \
-`summarizer` (long documents; notes and anchors; one run per ref), `locator` (where something \
-is across files; paths only). `list_specialists` shows the others.
 
 Not for (NEVER delegate):
 - a single lookup, file read or command;
@@ -227,12 +224,15 @@ Not for (NEVER delegate):
 - a follow-up question about the user's last message.
 If unsure, do it yourself.
 
-How: pass `specialist` and `request`; put independent pieces in ONE call (several refs, or one \
-request covering them), not one call per small step. Pass document ids and paths in `refs`, never \
-pasted content; more refs than the limit is refused outright. Pass `host` only when you were told \
-to choose one. It returns a ticket at once and the report reaches you automatically when it \
-finishes: do not wait idly, carry on, and call `await_specialists` only when nothing else is \
-left. Every report is collected before your answer counts."
+How: specialists are `researcher` (web sources; findings with citations), `summarizer` (long \
+documents; notes and anchors; one run per ref), and `locator` (where something is across files; \
+paths only); `list_specialists` shows the others. Pass `specialist` and `request`; put \
+independent pieces in ONE call (several refs, or one request covering them), not one call per \
+small step. Pass document ids and paths in `refs`, never pasted content; more refs than the \
+limit is refused outright. Pass `host` only when you were told to choose one. It returns a \
+ticket at once and the report reaches you automatically when it finishes: do not wait idly, \
+carry on, and call `await_specialists` only when nothing else is left. Every report is \
+collected before your answer counts."
     )]
     pub async fn call_specialist(&self, Parameters(req): Parameters<CallRequest>) -> String {
         let Some(app_id) = self.app_for(req.session_id.as_deref()).await else {
@@ -395,8 +395,7 @@ left. Every report is collected before your answer counts."
             "ticket": ticket,
             "specialist": specialist,
             "status": "running",
-            "note": "Keep working on the rest of the task. This specialist's report will be \
-                     delivered to you as soon as it is ready — you do not need to ask for it.",
+            "note": "Keep working; the report reaches you on its own when ready.",
         })
         .to_string()
     }
@@ -570,20 +569,24 @@ impl SpecialistServer {
             // own.
             host.tokens = batch_tokens;
 
-            return json!({
+            // `summary` already names the host, model and tokens, so the
+            // structured `ran_on` copy of them is not sent; nor are empty
+            // `notes`. This goes to the model, whose context pays for both.
+            let mut report = json!({
                 "ok": succeeded > 0,
                 "specialist": specialist,
                 "summary": format!(
                     "{} · {} of {} sources · {} ({}) · {} tokens",
                     specialist, succeeded, refs.len(), host.model, host.provider, host.tokens
                 ),
-                "ran_on": host,
                 "succeeded": succeeded,
                 "failed": failed,
-                "notes": notes,
                 "results": results,
-            })
-            .to_string();
+            });
+            if !notes.is_empty() {
+                report["notes"] = json!(notes);
+            }
+            return report.to_string();
         }
 
         match orchestrator.run(run).await {
@@ -594,19 +597,20 @@ impl SpecialistServer {
                 // not have to parse a string out of a parsed object.
                 let result = serde_json::from_str::<serde_json::Value>(&outcome.answer)
                     .unwrap_or_else(|_| json!(outcome.answer));
-                json!({
+                // A plain sentence rather than the structured host, because
+                // the question it answers — what did this actually cost me —
+                // should be readable at a glance in the transcript; the
+                // structured copy said the same again in the model's context.
+                let mut report = json!({
                     "ok": true,
                     "specialist": specialist,
-                    // A plain sentence as well as the structured host, because
-                    // the question it answers — what did this actually cost me —
-                    // should be readable at a glance in the transcript rather
-                    // than assembled from an object.
                     "summary": summarize(&specialist, &outcome),
-                    "ran_on": outcome.host,
-                    "notes": outcome.notes,
                     "result": result,
-                })
-                .to_string()
+                });
+                if !outcome.notes.is_empty() {
+                    report["notes"] = json!(outcome.notes);
+                }
+                report.to_string()
             }
             Ok(Err(why)) => json!({
                 "ok": false,

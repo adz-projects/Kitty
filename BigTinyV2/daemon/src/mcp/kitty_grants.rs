@@ -85,43 +85,98 @@ pub fn grants_file(data_dir: &Path, app_id: &str) -> PathBuf {
     data_dir.join("apps").join(app_id).join("allowed-dirs.json")
 }
 
-/// Write the volatile grants for `app_id`, unioning across concurrent sessions
-/// so one session starting does not wipe another session's attached files or
-/// working directories from `allowed-dirs.json`.
+/// One app's live grants: each session's folders, and what was last written
+/// to its file (the JSON and the file's length and mtime right after).
+#[derive(Default)]
+struct AppGrants {
+    sessions: std::collections::HashMap<String, Vec<String>>,
+    written: Option<(String, u64, Option<std::time::SystemTime>)>,
+}
+
+/// In-process map of live directory grants, keyed by `(data_dir, app_id)`.
+/// Protected by a mutex so concurrent sessions never race on read-modify-write
+/// and revoked/shrunk session grants are removed immediately instead of
+/// growing monotonically on disk forever.
+fn live_grants() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), AppGrants>>
+{
+    static GRANTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), AppGrants>>,
+    > = std::sync::OnceLock::new();
+    GRANTS.get_or_init(Default::default)
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.len(), md.modified().ok()))
+}
+
+/// Write the volatile grants for `app_id`, replacing `session_id`'s entry with
+/// `dirs` and publishing the exact union of all active sessions for that app.
 ///
 /// Best-effort and idempotent: an unchanged set is not rewritten, so a
 /// long-running turn does not churn the file the child stats on every call.
-pub fn publish(data_dir: &Path, app_id: &str, dirs: &[String]) {
+/// The common case, every turn start with nothing changed, costs one `stat`:
+/// the file is read only when this process has not written it yet.
+pub fn publish_session(data_dir: &Path, app_id: &str, session_id: &str, dirs: &[String]) {
     if data_dir.as_os_str().is_empty() || app_id.is_empty() {
         return;
     }
-    let path = grants_file(data_dir, app_id);
-    let mut merged: Vec<String> = dirs
+    let clean: Vec<String> = dirs
         .iter()
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .collect();
-    let existing_raw = std::fs::read_to_string(&path).ok();
-    if let Some(raw) = existing_raw.as_deref() {
-        if let Ok(existing) = serde_json::from_str::<Vec<String>>(raw) {
-            merged.extend(existing.into_iter().filter(|s| !s.trim().is_empty()));
-        }
+    let Ok(mut all) = live_grants().lock() else {
+        return;
+    };
+    let app = all
+        .entry((data_dir.to_path_buf(), app_id.to_string()))
+        .or_default();
+    if clean.is_empty() {
+        app.sessions.remove(session_id);
+    } else {
+        app.sessions.insert(session_id.to_string(), clean);
     }
+    let mut merged: Vec<String> = app.sessions.values().flatten().cloned().collect();
     merged.sort_unstable();
     merged.dedup();
 
     let Ok(json) = serde_json::to_string(&merged) else {
         return;
     };
+    let path = grants_file(data_dir, app_id);
     // Skip a no-op write: `kitty-tools` caches on (mtime, len), so rewriting
     // identical content would drop its cache on every turn for nothing.
-    if existing_raw.as_deref() == Some(json.as_str()) {
+    let stamp = file_stamp(&path);
+    let unchanged = match &app.written {
+        Some((last, len, mtime)) => {
+            *last == json && stamp.as_ref() == Some(&(*len, *mtime))
+        }
+        None => std::fs::read_to_string(&path).ok().as_deref() == Some(json.as_str()),
+    };
+    if unchanged {
+        if app.written.is_none() {
+            if let Some((len, mtime)) = stamp {
+                app.written = Some((json, len, mtime));
+            }
+        }
         return;
     }
+    // Still under the lock: a write happens only when the set changed, which
+    // is rare, and holding it keeps two writers from landing out of order.
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = write_atomic(&path, &json);
+    if write_atomic(&path, &json).is_ok() {
+        app.written = file_stamp(&path).map(|(len, mtime)| (json, len, mtime));
+    } else {
+        app.written = None;
+    }
+}
+
+/// Legacy single-slot wrapper (tests / callers without a session id).
+pub fn publish(data_dir: &Path, app_id: &str, dirs: &[String]) {
+    publish_session(data_dir, app_id, "", dirs);
 }
 
 /// Replace `path`'s contents in one step.

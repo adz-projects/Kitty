@@ -1415,6 +1415,15 @@ mod tests {
             std::fs::create_dir_all(chats.join(chat).join("searches")).unwrap();
             std::fs::write(chats.join(chat).join("downloads").join("a.pdf"), b"x").unwrap();
             std::fs::write(chats.join(chat).join("download-sources.jsonl"), b"{}\n").unwrap();
+            // Written an hour ago: the sweep leaves alone a file touched in
+            // the last 15 minutes (a download the running turn just made).
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            std::fs::File::options()
+                .write(true)
+                .open(chats.join(chat).join("downloads").join("a.pdf"))
+                .unwrap()
+                .set_modified(hour_ago)
+                .unwrap();
         }
         let manager = MCPManager::new(pool.clone(), None);
         manager

@@ -214,19 +214,36 @@ async fn join_all<'a>(
 }
 
 /// One reply for several pages: each page's own reply under `pages`, in the
-/// order asked.
+/// order asked, with its `url` on the page itself (not a wrapper object, and
+/// not again in its metadata).
 fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> String {
+    use serde_json::{json, Map, Value};
     let mut ok = 0;
-    let pages: Vec<serde_json::Value> = urls
+    let pages: Vec<Value> = urls
         .iter()
         .zip(replies)
         .map(|(u, r)| {
-            let v: serde_json::Value =
-                serde_json::from_str(&r).unwrap_or_else(|_| serde_json::json!({"raw": r}));
+            let v: Value = serde_json::from_str(&r).unwrap_or_else(|_| json!({"raw": r}));
             if v.get("status").and_then(|s| s.as_str()) == Some("success") {
                 ok += 1;
             }
-            serde_json::json!({"url": u, "reply": v})
+            let mut page = Map::new();
+            page.insert("url".into(), json!(u));
+            match v {
+                Value::Object(mut obj) => {
+                    if let Some(Value::Object(meta)) = obj.get_mut("metadata") {
+                        if meta.get("url").and_then(Value::as_str) == Some(u.as_str()) {
+                            meta.remove("url");
+                        }
+                    }
+                    obj.remove("url");
+                    page.extend(obj);
+                }
+                other => {
+                    page.insert("reply".into(), other);
+                }
+            }
+            Value::Object(page)
         })
         .collect();
     let mut message = format!("Read {ok} of {} pages.", urls.len());
@@ -235,12 +252,23 @@ fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> St
             " {skipped} more were not read: at most {MAX_PAGES_PER_CALL} pages a call."
         ));
     }
-    crate::envelope::success_response(
-        serde_json::json!({ "pages": pages }),
-        Some(&message),
-        false,
-        None,
-    )
+    if ok == 0 && !urls.is_empty() {
+        let err = crate::envelope::error_response(
+            "SCRAPE_ALL_FAILED",
+            &message,
+            None,
+            Some("Check the URLs or search with lean_web_search for working links."),
+        );
+        // The pages as JSON, not as JSON text escaped into a string.
+        return match serde_json::from_str::<Value>(&err) {
+            Ok(Value::Object(mut obj)) => {
+                obj.insert("pages".into(), Value::Array(pages));
+                serde_json::to_string(&obj).unwrap_or(err)
+            }
+            _ => err,
+        };
+    }
+    crate::envelope::success_response(json!({ "pages": pages }), Some(&message), false, None)
 }
 
 #[tool_router(router = web_tool_router)]
@@ -273,10 +301,18 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or reading more pages once you have enough to write: save a first version of the deliverable, then fill gaps.\nHow: pass `url`; continue with the reply's metadata.next_offset as offset, or pass `query` for only the matching parts. Up to 5 more pages in `urls` are fetched together, each shorter. Pass `path` to save the page or document to a file directly, which is faster and exact. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
+        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or downloading via curl, wget or Invoke-WebRequest in lean_shell (use this tool with `path` instead).\nHow: pass `url`; continue with the reply's metadata.next_offset as offset, or pass `query` for only the matching parts. Up to 5 more pages in `urls` are fetched together, each shorter. Pass `path` to save the page or document to a file directly, which is faster and exact. Once you have enough to write, save a first version of the deliverable before reading more pages to fill gaps. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
         if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
+            if req.urls.as_ref().is_some_and(|u| u.iter().any(|x| !x.trim().is_empty())) {
+                return crate::envelope::error_response(
+                    "INVALID_ARGUMENT",
+                    "`path` cannot be combined with `urls`",
+                    None,
+                    Some("Save one URL per call when passing `path`, or omit `path` to read multiple `urls`."),
+                );
+            }
             return guarded_async(scrape::web_scrape_to_file(
                 &req.url,
                 path,
@@ -286,16 +322,20 @@ impl KittyWebServer {
             ))
             .await;
         }
-        let mut urls: Vec<String> = vec![req.url.clone()];
+        let mut urls: Vec<String> = Vec::new();
+        let primary = req.url.trim();
+        if !primary.is_empty() {
+            urls.push(primary.to_string());
+        }
         for u in req.urls.iter().flatten() {
             let u = u.trim();
             if !u.is_empty() && !urls.iter().any(|x| x == u) {
                 urls.push(u.to_string());
             }
         }
-        if urls.len() == 1 {
+        if urls.len() <= 1 {
             return guarded_async(scrape::web_scrape(
-                &req.url,
+                urls.first().map(String::as_str).unwrap_or(&req.url),
                 req.query.as_deref(),
                 req.output_format.as_deref().unwrap_or("markdown"),
                 req.offset.unwrap_or(0) as usize,
@@ -403,10 +443,20 @@ mod tests {
         let urls = vec!["https://a".to_string(), "https://b".to_string()];
         let v: serde_json::Value = serde_json::from_str(&multi_page_reply(&urls, replies, 1)).unwrap();
         assert_eq!(v["data"]["pages"][0]["url"], "https://a");
-        assert_eq!(v["data"]["pages"][0]["reply"]["data"], "a");
-        assert_eq!(v["data"]["pages"][1]["reply"]["error_code"], "X");
+        assert_eq!(v["data"]["pages"][0]["data"], "a");
+        assert_eq!(v["data"]["pages"][1]["error_code"], "X");
         let msg = v["message"].as_str().unwrap_or_default();
         assert!(msg.contains("Read 1 of 2") && msg.contains("1 more"), "{v}");
+    }
+
+    #[test]
+    fn when_every_page_fails_the_pages_are_json_not_text() {
+        let urls = vec!["https://a".to_string()];
+        let replies = vec![r#"{"status":"error","error_code":"X"}"#.to_string()];
+        let v: serde_json::Value = serde_json::from_str(&multi_page_reply(&urls, replies, 0)).unwrap();
+        assert_eq!(v["error_code"], "SCRAPE_ALL_FAILED");
+        assert_eq!(v["pages"][0]["error_code"], "X");
+        assert_eq!(v["pages"][0]["url"], "https://a");
     }
 
     #[test]

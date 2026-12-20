@@ -184,14 +184,9 @@ fn allowed_save_roots() -> Vec<PathBuf> {
     if let Some(h) = home_dir() {
         roots.push(h);
     }
-    if let Ok(env_dirs) = std::env::var("KITTY_ALLOWED_DIRS") {
-        for p in std::env::split_paths(&env_dirs) {
-            if !p.as_os_str().is_empty() {
-                roots.push(p);
-            }
-        }
-    }
-    if let Ok(file) = std::env::var("KITTY_ALLOWED_DIRS_FILE") {
+    let cfg = crate::config::current();
+    roots.extend(cfg.allowed_dirs.iter().cloned());
+    if let Some(file) = cfg.allowed_dirs_file.as_ref() {
         if let Ok(raw) = std::fs::read_to_string(file) {
             if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                 for s in list {

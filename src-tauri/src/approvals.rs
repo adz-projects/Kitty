@@ -304,6 +304,9 @@ pub(crate) fn judge_shell(
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
         .map(|h| h.replace('\\', "/"));
     let mut protected: Vec<String> = protected_extra.to_vec();
+    if let Some(root) = text("data_root") {
+        protected.push(root);
+    }
     // Other chats' tool folders: the folder that holds this chat's.
     for store in &stores {
         if let Some(parent) = Path::new(store).parent() {
@@ -331,7 +334,13 @@ pub(crate) fn judge_shell(
     if os == shell_policy::Os::Windows {
         let first = command.split_whitespace().next().unwrap_or("");
         if first.eq_ignore_ascii_case("find") || first.eq_ignore_ascii_case("find.exe") {
-            let alt = shell_policy::judge(command, cwd, &scope, os, !unix_find);
+            let mut alt = shell_policy::judge(command, cwd, &scope, os, !unix_find);
+            if !unix_find && primary.kind == shell_policy::Kind::Read && !primary.needs_person() {
+                alt.concerns.retain(|c| match c {
+                    shell_policy::Concern::ReadOutside(p) => !is_windows_find_switch_path(p),
+                    _ => true,
+                });
+            }
             if alt.concerns.len() > primary.concerns.len()
                 || (alt.needs_person() && !primary.needs_person())
                 || (alt.kind == shell_policy::Kind::Write
@@ -342,6 +351,20 @@ pub(crate) fn judge_shell(
         }
     }
     primary
+}
+
+fn is_windows_find_switch_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let tail = if lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[2] == b'/'
+    {
+        &lower[3..]
+    } else {
+        lower.as_str()
+    };
+    matches!(tail, "i" | "v" | "c" | "n" | "off" | "offline")
 }
 
 /// [`decide`] for a shell call: where the command reaches, then whether it
@@ -477,9 +500,11 @@ pub fn always_scope(tool_name: &str, args: &Value) -> AlwaysScope {
     let json_prefix = json_prefix.strip_suffix('"').unwrap_or(&json_prefix);
     AlwaysScope {
         // Restrict trailing arguments so `git status` never matches
-        // `git status && ssh box` or `git status; rm -rf /`.
+        // `git status && ssh box`, `git status; rm -rf /`, `$(...)`, or
+        // JSON-escaped newlines (`\n`/`\r`/`\u`), while still allowing Windows
+        // path separators (`\\`).
         args_pattern: Some(format!(
-            r#""command":{}(?:"|(?:\s|\\[nt])[^"&|;<>`\n\r]*(?:"$|"[^a-zA-Z]|$))"#,
+            r#""command":{}(?:"|(?:\s|\\[nt])(?:[^"&|;<>`$%\\\n\r]|\\\\)*(?:"$|"[^a-zA-Z]|$))"#,
             regex::escape(json_prefix)
         )),
         label: format!("{prefix} …"),

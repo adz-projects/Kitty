@@ -115,13 +115,16 @@ impl SearchItem {
     /// Inline projection: drops `snippet_full` so the uncapped text can never
     /// leak into an inline response by omission (Python's `_inline_view`).
     fn to_inline_json(&self) -> Value {
+        // No `domain` (the URL holds it), no `engine` (counted once in
+        // `metadata.results_by_engine`) and no empty `date`: every result
+        // repeated them, and the model has no use for them.
         let mut m = Map::new();
         m.insert("title".into(), json!(self.title));
-        m.insert("domain".into(), json!(self.domain));
         m.insert("url".into(), json!(self.url));
-        m.insert("date".into(), json!(self.date));
+        if let Some(d) = self.date.as_deref().filter(|d| !d.trim().is_empty()) {
+            m.insert("date".into(), json!(d));
+        }
         m.insert("snippet".into(), json!(self.snippet));
-        m.insert("engine".into(), json!(self.engine));
         m.insert("id".into(), json!(self.id));
         Value::Object(m)
     }
@@ -861,7 +864,6 @@ pub fn build_index(results: &[SearchItem]) -> Value {
                     "id": r.id,
                     "title": r.title.chars().take(MANIFEST_TITLE_MAX_CHARS).collect::<String>(),
                     "domain": r.domain,
-                    "engine": r.engine,
                     "keywords": extract_keywords(&format!("{} {}", r.title, source_text), KEYWORDS_PER_ITEM),
                 })
             })
@@ -1595,23 +1597,20 @@ async fn free_search(
     outcome: &mut SearchOutcome,
 ) -> Vec<SearchItem> {
     let deadline = tokio::time::Instant::now() + SEARCH_DEADLINE;
-    let mut fc_fut = Box::pin(crate::firecrawl::search(query, count, locale, freshness));
-    let mut wiki_fut = Box::pin(wikipedia_search(query, locale, freshness));
-    let (fc_res, wiki_res) = tokio::time::timeout_at(deadline, async {
-        tokio::join!(&mut fc_fut, &mut wiki_fut)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            crate::firecrawl::FirecrawlOutcome {
-                results: Err(crate::firecrawl::FirecrawlFailure::Network(
-                    "search deadline exceeded".into(),
-                )),
-                key_failure: None,
-            },
-            Some(Err("timeout")),
-        )
+    let fc_budget = SEARCH_DEADLINE / 2;
+    let fc_fut = tokio::time::timeout(
+        fc_budget,
+        crate::firecrawl::search(query, count, locale, freshness),
+    );
+    let wiki_fut = tokio::time::timeout_at(deadline, wikipedia_search(query, locale, freshness));
+    let (fc_res, wiki_res) = tokio::join!(fc_fut, wiki_fut);
+    let fc_res = fc_res.unwrap_or_else(|_| crate::firecrawl::FirecrawlOutcome {
+        results: Err(crate::firecrawl::FirecrawlFailure::Network(
+            "firecrawl search deadline exceeded".into(),
+        )),
+        key_failure: None,
     });
+    let wiki_res = wiki_res.unwrap_or(Some(Err("timeout")));
     let mut primary = record_firecrawl(fc_res, outcome);
     let articles = record_wikipedia(query, wiki_res, outcome);
     if primary.is_empty() && tokio::time::Instant::now() + Duration::from_secs(2) < deadline {
@@ -1864,9 +1863,15 @@ pub async fn web_search(
             );
         }
     }
-    let base_metadata = Value::Object(base_metadata);
-
     let shown: Vec<SearchItem> = results.iter().take(count).cloned().collect();
+    // Which engine each shown result came from, once, instead of on every
+    // result.
+    let mut by_engine: std::collections::BTreeMap<&str, usize> = Default::default();
+    for r in &shown {
+        *by_engine.entry(r.engine.as_str()).or_default() += 1;
+    }
+    base_metadata.insert("results_by_engine".into(), json!(by_engine));
+    let base_metadata = Value::Object(base_metadata);
 
     if mode == "normal" || mode == "expanded" {
         let inline_response = success_response(

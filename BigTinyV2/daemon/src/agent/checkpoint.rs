@@ -16,8 +16,26 @@
 use std::path::{Path, PathBuf};
 
 /// Pages read with nothing saved, after which web reading closes until a
-/// file is saved in `outputs/`.
+/// file is saved in `outputs/` (for small/medium context windows).
 pub const RESEARCH_GATE_PAGES: u32 = 30;
+/// Higher ceiling for large-context cloud models so legitimate chat-only
+/// deep research is not cut off prematurely.
+pub const RESEARCH_GATE_PAGES_LARGE: u32 = 80;
+/// Context-length threshold above which the larger research gate applies.
+pub const LARGE_CONTEXT_TOKENS: i32 = 128_000;
+
+/// Effective page gate for a given context window size.
+pub fn gate_pages_for(context_length: i32) -> u32 {
+    if context_length >= LARGE_CONTEXT_TOKENS {
+        RESEARCH_GATE_PAGES_LARGE
+    } else {
+        RESEARCH_GATE_PAGES
+    }
+}
+
+/// Only trim at a checkpoint once projected input reaches this share of the
+/// context window, avoiding unnecessary prompt-cache breaks on large windows.
+pub const CHECKPOINT_TRIM_TRIGGER_RATIO: f64 = 0.65;
 
 /// At a checkpoint the turn's older tool output is trimmed down to this
 /// share of the model's context window (only when it is over it). The
@@ -94,6 +112,16 @@ impl OutputsWatch {
     }
 
     /// Account one step. Returns whether `outputs/` changed during it.
+    /// Like [`after_step`](Self::after_step), but a step of calls that
+    /// cannot write a file skips the folder scan.
+    pub fn after_step_of(&mut self, could_write: bool) -> bool {
+        if !could_write {
+            self.steps_since_change += 1;
+            return false;
+        }
+        self.after_step()
+    }
+
     pub fn after_step(&mut self) -> bool {
         let now = self.scan();
         let changed = now != self.files;
@@ -135,9 +163,54 @@ fn human_size(n: u64) -> String {
     }
 }
 
+/// Whether a call certainly writes no file: the readers, searches and
+/// in-chat tools. Anything else (including tools of other servers, and
+/// specialists, which work in the chat's folder) may.
+pub fn cannot_write(tool: &str, args: &serde_json::Value) -> bool {
+    const READS: &[&str] = &[
+        "lean_file_read",
+        "lean_doc_read_chunk",
+        "lean_doc_search",
+        "lean_word_read_text",
+        "lean_word_read_outline",
+        "lean_pdf_read_text",
+        "lean_pdf_read_outline",
+        "lean_excel_inspect",
+        "lean_excel_read_rows",
+        "lean_analyze_workspace",
+        "lean_cache_list",
+        "lean_read_image",
+        "lean_office_check",
+        "lean_web_search",
+        "lean_web_search_read_chunk",
+        "lean_web_find_document",
+        "plan",
+        "list_specialists",
+        "memorabilia_search",
+        "memorabilia_read_item",
+        "generate_accessible_table",
+        "generate_accessible_chart",
+        "generate_accessible_svg",
+        "generate_accessible_mermaid",
+    ];
+    if READS.contains(&tool) {
+        return true;
+    }
+    tool == "lean_web_scrape"
+        && args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|p| p.trim().is_empty())
+}
+
+/// Whether web reading is closed for the rest of the turn, for now.
+pub fn research_closed_at(pages_read: u32, outputs: &OutputsWatch, gate_pages: u32) -> bool {
+    pages_read >= gate_pages && outputs.is_empty() && outputs.dir.is_some()
+}
+
 /// Whether web reading is closed for the rest of the turn, for now.
 pub fn research_closed(pages_read: u32, outputs: &OutputsWatch) -> bool {
-    pages_read >= RESEARCH_GATE_PAGES && outputs.is_empty() && outputs.dir.is_some()
+    research_closed_at(pages_read, outputs, RESEARCH_GATE_PAGES)
 }
 
 /// The answer to a web read made while research is closed.
@@ -151,8 +224,13 @@ pub fn research_closed_refusal(pages_read: u32) -> String {
 }
 
 /// The note on the web read that closes research.
-pub fn research_closing_note(before: u32, after: u32, outputs: &OutputsWatch) -> Option<String> {
-    (before < RESEARCH_GATE_PAGES && research_closed(after, outputs)).then(|| {
+pub fn research_closing_note_at(
+    before: u32,
+    after: u32,
+    outputs: &OutputsWatch,
+    gate_pages: u32,
+) -> Option<String> {
+    (before < gate_pages && research_closed_at(after, outputs, gate_pages)).then(|| {
         format!(
             "\n\n[note] That makes {after} web pages this turn with nothing saved in outputs/. \
              Web reading is now closed until the deliverable is saved there: write it from \
@@ -161,20 +239,43 @@ pub fn research_closing_note(before: u32, after: u32, outputs: &OutputsWatch) ->
     })
 }
 
-/// Pages a web call reads: a scrape reads one, plus each of its `urls`.
+/// The note on the web read that closes research.
+pub fn research_closing_note(before: u32, after: u32, outputs: &OutputsWatch) -> Option<String> {
+    research_closing_note_at(before, after, outputs, RESEARCH_GATE_PAGES)
+}
+
+/// Most pages one `lean_web_scrape` call actually fetches (mirrors kitty-web).
+const MAX_PAGES_PER_CALL: usize = 6;
+
+/// Pages a web call reads: unique non-empty URLs across `url` and `urls`,
+/// capped at `MAX_PAGES_PER_CALL`.
 pub fn pages_in_call(tool: &str, args: &serde_json::Value) -> u32 {
     if tool != "lean_web_scrape" {
         return 0;
     }
-    1 + args
-        .get("urls")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, |u| u.len() as u32)
+    let mut seen: Vec<&str> = Vec::new();
+    if let Some(u) = args.get("url").and_then(serde_json::Value::as_str) {
+        let u = u.trim();
+        if !u.is_empty() {
+            seen.push(u);
+        }
+    }
+    if let Some(arr) = args.get("urls").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(u) = item.as_str() {
+                let u = u.trim();
+                if !u.is_empty() && !seen.contains(&u) {
+                    seen.push(u);
+                }
+            }
+        }
+    }
+    seen.len().min(MAX_PAGES_PER_CALL) as u32
 }
 
 /// The checkpoint message: the turn's facts, advice that follows from them,
 /// and the request to summarize and ask for more steps.
-pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
+pub fn message_at(step: i64, pages_read: u32, outputs: &OutputsWatch, gate_pages: u32) -> String {
     let mut lines = vec![format!("[System: Checkpoint after {step} steps.")];
     lines.push(format!("- Web pages read this turn: {pages_read}."));
     if outputs.dir.is_some() {
@@ -187,7 +288,7 @@ pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
                 outputs.steps_since_change
             ));
         }
-        if research_closed(pages_read, outputs) {
+        if research_closed_at(pages_read, outputs, gate_pages) {
             lines.push(
                 "Web reading is closed until the deliverable is saved in outputs/. Write it \
                  now from what you have."
@@ -213,6 +314,11 @@ pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
             .to_string(),
     );
     lines.join("\n")
+}
+
+/// The checkpoint message using the default `RESEARCH_GATE_PAGES` threshold.
+pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
+    message_at(step, pages_read, outputs, RESEARCH_GATE_PAGES)
 }
 
 #[cfg(test)]

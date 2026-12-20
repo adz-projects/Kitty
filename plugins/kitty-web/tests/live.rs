@@ -27,11 +27,12 @@ fn assert_no_parser_drift(v: &Value) -> HashSet<String> {
     let engines = v["metadata"]["engines"]
         .as_object()
         .expect("metadata.engines present");
-    let contributed: HashSet<String> = v["data"]
-        .as_array()
-        .expect("data is an array")
+    let contributed: HashSet<String> = v["metadata"]["results_by_engine"]
+        .as_object()
+        .expect("metadata.results_by_engine present")
         .iter()
-        .filter_map(|r| r["engine"].as_str().map(str::to_string))
+        .filter(|(_, n)| n.as_u64().unwrap_or(0) > 0)
+        .map(|(e, _)| e.clone())
         .collect();
 
     for (engine, status) in engines {

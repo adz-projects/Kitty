@@ -9,7 +9,9 @@ use serde_json::json;
 
 const WORKSPACE_MAX_DEPTH: u32 = 10;
 const WORKSPACE_MAX_FILES: usize = 150;
-const WORKSPACE_MAX_DIRS: usize = 500;
+// A tree with this many folders is listed in part either way; 500 folder
+// names cost the model more than the listing was worth.
+const WORKSPACE_MAX_DIRS: usize = 200;
 
 fn blacklisted(name: &str) -> bool {
     let lower = if cfg!(windows) {
@@ -126,7 +128,7 @@ pub fn analyze_workspace(path: &str, max_depth: Option<i64>) -> String {
     // file would be a plain lie to the model about what it is looking at.
     let mut data = serde_json::Map::new();
     data.insert("files".into(), json!(files));
-    data.insert("directories".into(), json!(dirs));
+    data.insert("directories".into(), json!(leaf_dirs(&dirs, &files)));
     if !symlinks.is_empty() {
         data.insert("symlinks".into(), json!(symlinks));
     }
@@ -148,6 +150,20 @@ pub fn analyze_workspace(path: &str, max_depth: Option<i64>) -> String {
         abort,
         Some(serde_json::Value::Object(meta)),
     )
+}
+
+/// The folders a listing must name: those with nothing listed inside them.
+/// A folder that holds a listed file or folder is already in that path, so
+/// naming it again only repeated it (`a`, `a/b`, `a/b/c.txt`).
+fn leaf_dirs<'a>(dirs: &'a [String], files: &[String]) -> Vec<&'a str> {
+    let sep = std::path::MAIN_SEPARATOR;
+    dirs.iter()
+        .filter(|d| {
+            let prefix = format!("{d}{sep}");
+            !files.iter().chain(dirs.iter()).any(|p| p.starts_with(&prefix))
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 /// What the walk has collected so far, plus whether it stopped early.
@@ -300,6 +316,19 @@ mod tests {
             "depth not clamped: walked {total} levels with clamp {WORKSPACE_MAX_DEPTH}"
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn folders_already_in_a_listed_path_are_not_named_again() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let dirs = vec![
+            "a".to_string(),
+            format!("a{sep}b"),
+            "empty".to_string(),
+            "ab".to_string(),
+        ];
+        let files = vec![format!("a{sep}b{sep}c.txt"), format!("ab{sep}x.txt")];
+        assert_eq!(leaf_dirs(&dirs, &files), vec!["empty"]);
     }
 
     #[test]

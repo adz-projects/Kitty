@@ -69,7 +69,11 @@ const SHOWN_TAIL: usize = 2_000;
 /// `stdout` as the reply shows it: whole when short; otherwise its head and
 /// tail, with the whole of it saved in the chat's `work/` folder (when the
 /// code has one) and the file named.
-fn shorten_stdout(stdout: &str, workspace: Option<&std::path::Path>) -> String {
+fn shorten_stdout(
+    stdout: &str,
+    workspace: Option<&std::path::Path>,
+    capture_truncated: bool,
+) -> String {
     let n = stdout.chars().count();
     if n <= SHOWN_HEAD + SHOWN_TAIL + 200 {
         return stdout.to_string();
@@ -77,20 +81,27 @@ fn shorten_stdout(stdout: &str, workspace: Option<&std::path::Path>) -> String {
     let head: String = stdout.chars().take(SHOWN_HEAD).collect();
     let tail: String = stdout.chars().skip(n - SHOWN_TAIL).collect();
     let saved = workspace.and_then(|w| {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = w.join("work");
         std::fs::create_dir_all(&dir).ok()?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or_default();
-        let path = dir.join(format!("python-output-{stamp}.txt"));
+        let path = dir.join(format!("python-output-{stamp}-{seq}.txt"));
         std::fs::write(&path, stdout).ok()?;
         Some(path)
     });
     let left_out = n - SHOWN_HEAD - SHOWN_TAIL;
+    let label = if capture_truncated {
+        "the captured head and tail of the output are"
+    } else {
+        "the whole output is"
+    };
     let middle = match saved {
         Some(p) => format!(
-            "... [{left_out} characters not shown; the whole output is in {} — read the part \
+            "... [{left_out} characters not shown; {label} in {} — read the part \
              you need from it with a query, rather than printing it again] ...",
             p.display()
         ),
@@ -418,7 +429,8 @@ pub fn run_python(
     };
 
     let output = sandbox::run_module(&module, &request)?;
-    let stdout = shorten_stdout(&output.stdout.contents(), workspace);
+    let stdout_raw = output.stdout.contents();
+    let stdout = shorten_stdout(&stdout_raw, workspace, output.stdout.truncated());
     let stderr = output.stderr.contents();
     let elapsed_ms = output.duration.as_millis() as u64;
 
@@ -498,20 +510,28 @@ pub fn run_python(
     let result_truncated = guest_truncated || host_truncated;
     let result_size_bytes = guest_size.unwrap_or(host_size);
 
+    // Only what says something: no empty `stdout`, no `error: null`, no
+    // truncation figures for a result that was not cut, and the folder map
+    // only for a failed run (where the hint below names them). A run that
+    // succeeded quietly used to come back as eight fields, five of them empty.
+    let failed = status != "success";
     let mut out = Map::new();
     out.insert("status".into(), json!(status));
     out.insert("result".into(), result);
-    out.insert("stdout".into(), json!(stdout));
+    if !stdout.is_empty() {
+        out.insert("stdout".into(), json!(stdout));
+    }
     if !stderr.is_empty() {
         out.insert("stderr".into(), json!(stderr));
     }
     out.insert("execution_time_ms".into(), json!(elapsed_ms));
-    out.insert(
-        "error".into(),
-        envelope.get("error").cloned().unwrap_or(Value::Null),
-    );
-    out.insert("result_truncated".into(), json!(result_truncated));
-    out.insert("result_size_bytes".into(), json!(result_size_bytes));
+    if let Some(error) = envelope.get("error").filter(|e| !e.is_null()) {
+        out.insert("error".into(), error.clone());
+    }
+    if result_truncated {
+        out.insert("result_truncated".into(), json!(true));
+        out.insert("result_size_bytes".into(), json!(result_size_bytes));
+    }
     if output.stdout.truncated() {
         out.insert("stdout_truncated".into(), json!(true));
         out.insert(
@@ -519,7 +539,7 @@ pub fn run_python(
             json!(output.stdout.total_bytes()),
         );
     }
-    if !folders.is_empty() {
+    if failed && !folders.is_empty() {
         let map: Map<String, Value> = folders
             .iter()
             .map(|(host, guest)| (guest.to_string(), json!(host)))
@@ -628,17 +648,19 @@ mod tests {
 
     #[test]
     fn long_output_is_shortened_and_saved_whole() {
-        assert_eq!(shorten_stdout("short", None), "short");
+        assert_eq!(shorten_stdout("short", None, false), "short");
         let long: String = (0..2000).map(|i| format!("line {i}\n")).collect();
         let dir = tempfile::tempdir().unwrap();
-        let shown = shorten_stdout(&long, Some(dir.path()));
+        let shown = shorten_stdout(&long, Some(dir.path()), false);
         assert!(shown.len() < 4_600, "{}", shown.len());
         assert!(shown.starts_with("line 0\n") && shown.trim_end().ends_with("line 1999"));
         let saved: Vec<_> = std::fs::read_dir(dir.path().join("work")).unwrap().flatten().collect();
         assert_eq!(saved.len(), 1);
         assert_eq!(std::fs::read_to_string(saved[0].path()).unwrap(), long);
         assert!(shown.contains(&saved[0].path().display().to_string()));
-        assert!(shorten_stdout(&long, None).contains("print less"));
+        assert!(shorten_stdout(&long, None, false).contains("print less"));
+        let truncated_note = shorten_stdout(&long, Some(dir.path()), true);
+        assert!(truncated_note.contains("captured head and tail"));
     }
 
     #[test]

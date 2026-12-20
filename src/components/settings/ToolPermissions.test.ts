@@ -18,6 +18,10 @@ describe('ruleScope', () => {
     expect(ruleScope({ tool_name: 'shell', args_pattern: escaped })).toBe(
       'commands starting “npm run-build”'
     );
+    const current = String.raw`"command":"git status(?:"|(?:\s|\\[nt])(?:[^"&|;<>\`$%\\\n\r]|\\\\)*(?:"$|"[^a-zA-Z]|$))`;
+    expect(ruleScope({ tool_name: 'shell', args_pattern: current })).toBe(
+      'commands starting “git status”'
+    );
   });
 
   it('falls back to the raw pattern', () => {

@@ -683,9 +683,11 @@ mod tests {
                 .await
                 .unwrap();
         // a0..a5 are compacted and all older than the newest three
-        // (a7..a9), so all six go; a6 is past the watermark and stays.
-        assert_eq!(gone, 6);
-        assert_eq!(left, ["a6", "a7", "a8", "a9"]);
+        // (a7..a9), so they go, except a0: the session's first user
+        // message, which the context builder anchors as the original
+        // request. a6 is past the watermark and stays.
+        assert_eq!(gone, 5);
+        assert_eq!(left, ["a0", "a6", "a7", "a8", "a9"]);
         let b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 'b'")
             .fetch_one(&pool)
             .await
@@ -698,7 +700,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(super::prune_compacted_messages(&pool, 8).await.unwrap(), 2);
+        // b0 and b1 are past the newest eight; b0 is b's first user message.
+        assert_eq!(super::prune_compacted_messages(&pool, 8).await.unwrap(), 1);
     }
 
     /// Regression test for the "unable to open database file" bug: connect

@@ -3,20 +3,28 @@ import { ipc } from '@/lib/ipc';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import type { AllowRule, ShellReadScope } from '@/lib/types';
 
-const COMMAND_PATTERN = /^"command":"(.*)\(\?:"\|\\s\|\\\\\[nt\]\)$/;
+const COMMAND_PREFIX = '"command":"';
+const COMMAND_SUFFIXES = [
+  String.raw`(?:"|(?:\s|\\[nt])(?:[^"&|;<>\`$%\\\n\r]|\\\\)*(?:"$|"[^a-zA-Z]|$))`,
+  String.raw`(?:"|(?:\s|\\[nt])[^"&|;<>\`\n\r]*(?:"$|"[^a-zA-Z]|$))`,
+  String.raw`(?:"|\s|\\[nt])`,
+];
 
 /** What an "Always allow" rule covers, in words: the command it starts with
     for a shell rule (reversing `approvals::always_scope`'s pattern), else
     every use of the tool. Pure. */
 export function ruleScope(rule: Pick<AllowRule, 'tool_name' | 'args_pattern'>): string {
   if (!rule.args_pattern) return `every use of ${rule.tool_name}`;
-  const m = COMMAND_PATTERN.exec(rule.args_pattern);
-  if (!m) return rule.args_pattern;
+  const raw = rule.args_pattern;
+  if (!raw.startsWith(COMMAND_PREFIX)) return raw;
+  const suffix = COMMAND_SUFFIXES.find((s) => raw.endsWith(s));
+  if (!suffix) return raw;
   try {
-    const jsonBody = m[1].replace(/\\(.)/g, '$1');
+    const escaped = raw.slice(COMMAND_PREFIX.length, raw.length - suffix.length);
+    const jsonBody = escaped.replace(/\\(.)/g, '$1');
     return `commands starting “${JSON.parse(`"${jsonBody}"`) as string}”`;
   } catch {
-    return rule.args_pattern;
+    return raw;
   }
 }
 

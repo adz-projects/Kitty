@@ -115,6 +115,7 @@ pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
     let mut field = String::new();
     let mut quoted = false;
     let mut was_quoted = false;
+    let mut after_quote = false;
     let mut chars = text.chars().peekable();
     let mut line = 1;
     let push_field = |row: &mut Vec<Value>, field: &mut String, was_quoted: bool| {
@@ -132,12 +133,39 @@ pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
                     chars.next();
                     field.push('"');
                 }
-                '"' => quoted = false,
+                '"' => {
+                    quoted = false;
+                    after_quote = true;
+                }
                 '\n' => {
                     line += 1;
                     field.push(ch);
                 }
                 _ => field.push(ch),
+            }
+            continue;
+        }
+        if after_quote {
+            match ch {
+                ',' => {
+                    push_field(&mut row, &mut field, was_quoted);
+                    was_quoted = false;
+                    after_quote = false;
+                }
+                '\r' => {}
+                '\n' => {
+                    push_field(&mut row, &mut field, was_quoted);
+                    was_quoted = false;
+                    after_quote = false;
+                    rows.push(std::mem::take(&mut row));
+                    line += 1;
+                }
+                c if c.is_whitespace() => {}
+                _ => {
+                    return Err(format!(
+                        "csv: unexpected character '{ch}' after closing quote on line {line}"
+                    ));
+                }
             }
             continue;
         }
@@ -183,6 +211,9 @@ pub fn csv_rows(text: &str) -> Result<Vec<Vec<Value>>, String> {
 
 fn csv_value(raw: &str) -> Value {
     let t = raw.trim();
+    if t.starts_with('+') {
+        return Value::String(t.to_string());
+    }
     let digits = t.trim_start_matches('-');
     let leading_zero = digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0.");
     let numeric = !t.is_empty()
@@ -441,6 +472,9 @@ fn fill_sheet(model: &mut UserModel, spec: &SheetSpec) -> Result<SheetSummary, S
         apply_style(model, sheet, st)?;
     }
     for (cols, w) in &spec.widths {
+        if !w.is_finite() {
+            return Err(format!("column width for \"{cols}\" must be a finite number"));
+        }
         if let Some((a, b)) = columns(cols) {
             model.set_columns_width(sheet, a, b, w.clamp(0.5, 255.0) * 9.0)?;
         }
@@ -505,6 +539,9 @@ fn apply_style(model: &mut UserModel, sheet: u32, st: &StyleSpec) -> Result<(), 
         model.update_range_style(&area, "alignment.horizontal", a)?;
     }
     if let Some(s) = st.font_size {
+        if !s.is_finite() {
+            return Err(format!("font_size for \"{}\" must be a finite number", st.range));
+        }
         model.update_range_style(&area, "font.size", &s.clamp(6.0, 72.0).to_string())?;
     }
     Ok(())
@@ -598,7 +635,9 @@ fn drop_unreadable_errors(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     for (name, data) in parts.iter_mut() {
         if name == "xl/workbook.xml" {
             if let Ok(text) = std::str::from_utf8(data) {
-                let t = if text.contains("<calcPr/>") {
+                let t = if text.contains("fullCalcOnLoad") {
+                    text.to_string()
+                } else if text.contains("<calcPr/>") {
                     text.replacen("<calcPr/>", "<calcPr fullCalcOnLoad=\"1\"/>", 1)
                 } else {
                     text.replacen("<calcPr ", "<calcPr fullCalcOnLoad=\"1\" ", 1)
@@ -651,7 +690,7 @@ fn strip_error_values(xml: &str) -> Option<String> {
                 if body.contains("<f")
                     && !crate::xlsx::EXCEL_ERRORS.contains(&body[a + 3..b].trim()) =>
             {
-                out.push_str(&tag.replacen(" t=\"e\"", "", 1));
+                out.push_str(&tag.replacen(" t=\"e\"", " t=\"n\"", 1));
                 out.push_str(&body[..a]);
                 out.push_str(&body[b + 4..]);
                 out.push_str("</c>");
@@ -806,7 +845,7 @@ mod tests {
         let y = strip_error_values(x).unwrap();
         assert_eq!(
             y,
-            r#"<sheetData><row r="1"><c r="A1" s="2"><f>B1</f></c><c r="B1" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="C1"/></row></sheetData>"#
+            r#"<sheetData><row r="1"><c r="A1" t="n" s="2"><f>B1</f></c><c r="B1" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="C1"/></row></sheetData>"#
         );
         assert!(strip_error_values(r#"<c r="A1" t="e"><f>1/0</f><v>#N/A</v></c>"#).is_none());
     }

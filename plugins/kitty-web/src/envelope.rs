@@ -65,7 +65,7 @@ pub fn success_response(
         }
     }
 
-    serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Mirrors `error_response(code, message, detail=None, hint=None)`,
@@ -97,7 +97,7 @@ pub fn error_response(
         }
     }
 
-    serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn auto_hint(code: &str) -> Option<String> {

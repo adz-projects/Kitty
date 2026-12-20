@@ -906,9 +906,9 @@ pub async fn web_scrape(
                 Some(&format!("{url}: HTTP {status}")),
                 Some(&match (status.as_u16() == 404).then(|| guessed_misses(url)).flatten() {
                     Some((host, n)) => format!(
-                        "{n} addresses on {host} in the last half hour did not exist. Stop \
-                         guessing paths on this site: find the page with lean_web_search \
-                         (\"site:{host}\" and what it is about) and scrape a result's URL."
+                        "{n} addresses on {host} in the last half hour returned 404. If you are \
+                         constructing URLs by hand, stop guessing paths and use lean_web_search \
+                         (\"site:{host}\" and what it is about) to find a working URL."
                     ),
                     None => "The page may be behind a login wall, blocked, or deleted. Try \
                              lean_web_search for an alternative source."
@@ -1577,7 +1577,7 @@ fn mark_source(
         };
         obj.insert("message".into(), json!(combined));
     }
-    serde_json::to_string_pretty(&v).unwrap_or(envelope)
+    serde_json::to_string(&v).unwrap_or(envelope)
 }
 
 /// Put the page's document candidates on its envelope: under `metadata` on
@@ -1637,7 +1637,7 @@ fn attach_documents(envelope: String, documents: &[crate::discover::DocCandidate
         };
         obj.insert("message".into(), json!(message));
     }
-    serde_json::to_string_pretty(&v).unwrap_or(envelope)
+    serde_json::to_string(&v).unwrap_or(envelope)
 }
 
 /// How much raw HTML the page check keeps for a page that extracted to
@@ -1803,12 +1803,22 @@ pub fn render_scrape_result(
     let blocks = split_markdown_blocks(&body_md);
     let cap = max_chars.unwrap_or(SCRAPE_MAX_CHARS_DEFAULT);
 
+    // Only fields that say something: no `final_url` equal to `url`, no
+    // empty title, site name or date. Every page read carried them.
     let mut base_meta = Map::new();
     base_meta.insert("url".into(), json!(url));
-    base_meta.insert("final_url".into(), json!(final_url));
-    base_meta.insert("title".into(), json!(page_meta.title));
-    base_meta.insert("sitename".into(), json!(page_meta.sitename));
-    base_meta.insert("date".into(), json!(page_meta.date));
+    if final_url != url {
+        base_meta.insert("final_url".into(), json!(final_url));
+    }
+    for (key, value) in [
+        ("title", &page_meta.title),
+        ("sitename", &page_meta.sitename),
+        ("date", &page_meta.date),
+    ] {
+        if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
+            base_meta.insert(key.into(), json!(v));
+        }
+    }
     base_meta.insert("content_type".into(), json!(content_type));
     if extracted_from != "html" {
         base_meta.insert("extracted_from".into(), json!(extracted_from));
@@ -1828,7 +1838,9 @@ pub fn render_scrape_result(
         let mut meta = base_meta;
         meta.insert("filtered_by_query".into(), json!(q));
         meta.insert("total_matches".into(), json!(result.total_matches));
-        meta.insert("offset".into(), json!(offset));
+        if offset > 0 {
+            meta.insert("offset".into(), json!(offset));
+        }
         meta.insert(
             "char_count_returned".into(),
             json!(capped_text.chars().count()),
@@ -1857,12 +1869,17 @@ pub fn render_scrape_result(
     let full_len: usize = blocks.join("\n\n").chars().count();
 
     let mut meta = base_meta;
-    meta.insert(
-        "char_count_returned".into(),
-        json!(returned_text.chars().count()),
-    );
+    // What was returned equals the total unless the page continues.
+    if has_more || offset > 0 {
+        meta.insert(
+            "char_count_returned".into(),
+            json!(returned_text.chars().count()),
+        );
+    }
     meta.insert("char_count_total".into(), json!(full_len));
-    meta.insert("offset".into(), json!(offset));
+    if offset > 0 {
+        meta.insert("offset".into(), json!(offset));
+    }
     if has_more {
         meta.insert("next_offset".into(), json!(end_idx));
     }
@@ -2049,10 +2066,11 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
             .collect::<String>()
             + "…";
     }
+    let body_chars = body.chars().count();
     let mut data = json!({
         "path": shown,
         "url": url,
-        "chars": body.chars().count(),
+        "chars": body_chars,
         "lines": body.lines().count(),
         "beginning": preview,
     });
@@ -2060,8 +2078,7 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
         data["title"] = json!(title);
     }
     let mut message = format!(
-        "Saved the page's text to {shown} ({} characters). Read it with lean_file_read.",
-        body.chars().count()
+        "Saved the page's text to {shown} ({body_chars} characters). Read it with lean_file_read."
     );
     // Say so when the text came from an archived copy, or another stand-in.
     if let Some(m) = v["message"].as_str().filter(|m| !m.is_empty()) {
@@ -2328,7 +2345,8 @@ mod tests {
             .as_u64()
             .expect("next_offset present");
         assert!(next > 0);
-        assert_eq!(v["metadata"]["offset"], json!(0));
+        // The first window: no `offset: 0`.
+        assert!(v["metadata"].get("offset").is_none());
         assert_eq!(v["metadata"]["final_url"], json!("fu"));
 
         // Paging from next_offset returns different content.
@@ -2936,13 +2954,29 @@ fn guessed_misses(url: &str) -> Option<(String, u32)> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static MISSES: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+    static MISSES: OnceLock<Mutex<HashMap<(String, String), (Instant, u32)>>> = OnceLock::new();
     const WINDOW: Duration = Duration::from_secs(30 * 60);
-    let host = reqwest::Url::parse(url).ok()?.host_str()?.trim_start_matches("www.").to_string();
+    const MAX_ENTRIES: usize = 256;
+    let host = reqwest::Url::parse(url)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let chat = crate::config::current().chat.clone().unwrap_or_default();
     let mut map = MISSES.get_or_init(Default::default).lock().ok()?;
     let now = Instant::now();
     map.retain(|_, (first, _)| now.duration_since(*first) < WINDOW);
-    let entry = map.entry(host.clone()).or_insert((now, 0));
+    let key = (chat, host.clone());
+    if !map.contains_key(&key) && map.len() >= MAX_ENTRIES {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (first, _))| *first)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    let entry = map.entry(key).or_insert((now, 0));
     entry.1 += 1;
     (entry.1 >= 3).then_some((host, entry.1))
 }

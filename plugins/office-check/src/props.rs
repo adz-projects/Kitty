@@ -253,6 +253,7 @@ fn is_w3cdtf(s: &str) -> bool {
             digits(h, 2)
                 && digits(m, 2)
                 && digits(whole, 2)
+                && !frac.is_empty()
                 && frac.bytes().all(|b| b.is_ascii_digit())
         }
         _ => false,

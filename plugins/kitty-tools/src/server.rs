@@ -207,7 +207,8 @@ pub struct ExcelReadRowsRequest {
     pub sheet: Option<String>,
     /// Excel-style cell range, e.g. "A1:C3"; defaults to the whole sheet.
     pub range_box: Option<String>,
-    /// "json" (default, list of row objects) or "csv" (raw CSV text).
+    /// "csv" (default: CSV text, header line first, the most compact) or "json" (a list of
+    /// row objects keyed by header).
     pub output_format: Option<String>,
     /// Optional keyword filter over row contents.
     pub query: Option<String>,
@@ -323,11 +324,6 @@ pub struct FileWriteRequest {
     /// The complete new contents of the file, at most about 20,000
     /// characters; for a longer file, the first part (then add the rest with
     /// lean_file_append).
-    ///
-    /// Write each finished piece of work as you finish it rather than holding
-    /// results in your reply and saving everything at the end. Work that only
-    /// exists in the conversation is lost if the task is interrupted; work on
-    /// disk is not.
     pub content: String,
     /// Kept for callers that send it, not offered: used once in 146 real
     /// calls, it cost every turn its description.
@@ -345,9 +341,6 @@ pub struct FileAppendRequest {
     /// Text to add at the end of the file, at most about 20,000 characters
     /// a call. Include your own leading newline if you want the addition to
     /// start on a new line.
-    ///
-    /// This is the tool for a running log: append each step's outcome as you
-    /// go, so an interrupted task leaves a record of what was already done.
     pub content: String,
     /// Kept for callers that send it, not offered: used once in 146 real
     /// calls, it cost every turn its description.
@@ -945,10 +938,15 @@ impl KittyToolsServer {
                     "read_method": "xml_scan",
                     "document_id": doc.document_id,
                     "unit": doc.unit,
-                    "offset": offset,
                     "total_paragraphs": total,
-                    "has_more": has_more,
                 });
+                // Defaults are left out: `offset: 0`, `has_more: false`.
+                if offset > 0 {
+                    metadata["offset"] = json!(offset);
+                }
+                if has_more {
+                    metadata["has_more"] = json!(true);
+                }
                 match outline {
                     Some(outline) => metadata["outline"] = outline,
                     None if !doc.outline.is_empty() => {
@@ -1010,16 +1008,23 @@ impl KittyToolsServer {
                 let next = offset.min(doc.stored_units()) + page.len();
                 let has_more = next < doc.stored_units();
 
+                // Only what the model does not already have: no
+                // `source_path` (it opened the file and holds the id), no
+                // `offset: 0`, `units_available` only when the extraction
+                // held fewer than the document has, `has_more` only when true.
                 let mut metadata = json!({
                     "document_id": doc.document_id,
-                    "source_path": doc.source_path,
                     "unit": doc.unit,
-                    "offset": offset,
                     "total_units": doc.total_units,
-                    "units_available": doc.stored_units(),
-                    "has_more": has_more,
                 });
+                if offset > 0 {
+                    metadata["offset"] = json!(offset);
+                }
+                if doc.stored_units() != doc.total_units {
+                    metadata["units_available"] = json!(doc.stored_units());
+                }
                 if has_more {
+                    metadata["has_more"] = json!(true);
                     metadata["next_offset"] = json!(next);
                 }
                 if let Some(meta) = metadata.as_object_mut() {
@@ -1046,7 +1051,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_search",
-        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet, or searching many files at once (lean_shell's findstr or grep).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
+        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet (open it first with lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline), or searching many files at once (lean_shell with the search command listed in its description).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
     )]
     pub async fn doc_search(&self, Parameters(req): Parameters<DocSearchRequest>) -> String {
         offload(move || guarded(move || {
@@ -1076,13 +1081,14 @@ impl KittyToolsServer {
             });
             let mut metadata = json!({
                 "document_id": doc.document_id,
-                "source_path": doc.source_path,
                 "unit": doc.unit,
                 "filtered_by_query": req.query,
                 "total_matches": result.total_matches,
                 "total_units": doc.total_units,
-                "offset": offset,
             });
+            if offset > 0 {
+                metadata["offset"] = json!(offset);
+            }
             if let Some(next) = result.next_offset {
                 metadata["next_offset"] = json!(next);
             }
@@ -1150,7 +1156,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_write_doc",
-        description = "Use for: creating a Word document (.docx), or appending to one, from Markdown-style text: headings, lists, tables, bold, italic and links. It is built accessible (real headings, table headers, a language).\nNot for: a script that builds the .docx: the Python sandbox has no Word library, and this tool needs none. Not for plain text or Markdown files (lean_file_write).\nHow: pass `path` (in outputs/ for a deliverable) and `doc_text`; for a long document, create it with the first part and append the rest with write_mode \"append\". Check it with lean_office_check before handing it over."
+        description = "Use for: creating a Word document (.docx), or appending to one, from Markdown-style text: headings, lists, tables, bold, italic and links. It is built accessible (real headings, table headers, a language).\nNot for: writing a Python or shell script to build a .docx (call this tool directly instead), or plain text and Markdown files (lean_file_write).\nHow: pass `path` (in outputs/ for a deliverable), `doc_text`, and optional `title` and `language` (defaults to \"en-US\"). `write_mode` is \"create\" (default) for a new file; for a long document, create it with the first part and add the rest with `write_mode` \"append\". Check it with lean_office_check before handing it over."
     )]
     pub async fn word_write_doc(&self, Parameters(req): Parameters<WordWriteDocRequest>) -> String {
         offload(move || guarded(move || {
@@ -1236,7 +1242,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_write",
-        description = "Use for: making an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, fonts, column widths and frozen panes. Formulas are checked, computed and saved with their values.\nNot for: a script that builds the .xlsx: the Python sandbox has no openpyxl or other Excel library, and this tool needs none. No charts, Excel tables, data validation or merged cells.\nHow: pass `path` (in outputs/ for a deliverable) and `sheets`, each with `rows` or `csv` text. For several sheets or many rows, write one sheet per call: the first with mode \"create\", each further one with mode \"update\". Pass `read_back` with the key cells (totals, results) to see their computed values; the file is already checked, so there is no need to open it again. A formula Excel could not read stops the write and is named."
+        description = "Use for: making an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, fonts, column widths and frozen panes. Formulas are checked, computed and saved with their values.\nNot for: writing a Python or shell script to build a .xlsx (call this tool directly instead), or reading a spreadsheet (lean_excel_inspect + lean_excel_read_rows). Regular data tables with header rows work normally; only embedded charts, structured Excel Table objects (ListObjects), data validation and merged cells are unsupported — if the user wants a chart, keep the data and formulas here and show the chart inline with generate_accessible_chart (group \"viz\") rather than writing a script.\nHow: pass `path` (in outputs/ for a deliverable) and `sheets`, each with `rows` or `csv` text. For several sheets or many rows, write one sheet per call: the first with mode \"create\", each further one with mode \"update\". Pass `read_back` with the key cells (totals, results) to see their computed values; the file is already checked, so there is no need to open it again. A formula Excel could not read stops the write and is named."
     )]
     pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
         offload(move || guarded(move || tools::office::excel_write(req))).await
@@ -1244,7 +1250,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_office_check",
-        description = "Use for: checking a Word or Excel file the way Word and Excel will meet it: whether it opens or needs repair (and why), formulas Excel cannot parse, formulas that end in an error after recalculating, and a document's estimated page count (a range; a PDF's is exact).\nNot for: reading a document's text (the readers do that), or a workbook lean_excel_write just wrote, which it has already checked.\nHow: run it before handing over a .docx or .xlsx you made another way; pass `cells` to read recalculated values. Do not rework a document for a fraction of a page."
+        description = "Use for: checking a Word or Excel file the way Word and Excel will meet it: whether it opens or needs repair (and why), formulas Excel cannot parse, formulas that end in an error after recalculating, and a document's estimated page count (a range; a PDF's is exact).\nNot for: reading a document's text (lean_word_read_text, lean_excel_read_rows, lean_pdf_read_text), or a workbook lean_excel_write just wrote, which it has already checked.\nHow: run it before handing over a .docx from lean_word_write_doc, or any existing or modified .docx or .xlsx; pass `cells` to read recalculated values. Do not rework a document for a fraction of a page."
     )]
     pub async fn office_check(&self, Parameters(req): Parameters<OfficeCheckRequest>) -> String {
         offload(move || {
@@ -1265,7 +1271,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_read_rows",
-        description = "Use for: reading rows from a spreadsheet (.xlsx, .xls, .ods) as JSON objects or CSV, 500 at a time: one sheet, a cell range, or only the rows containing `query`.\nNot for: recalculated formula values in a workbook you wrote (lean_office_check with `cells`), or CSV text files (lean_file_read).\nHow: run lean_excel_inspect first, then read by sheet, range or `query`; continue a long sheet with `offset`."
+        description = "Use for: reading rows from a spreadsheet (.xlsx, .xls, .ods) as CSV text (or JSON objects with `output_format`), 500 at a time: one sheet, a cell range, or only the rows containing `query`.\nNot for: recalculated formula values in a workbook you wrote (lean_office_check with `cells`), or input CSV text files (lean_file_read).\nHow: run lean_excel_inspect first, then read by sheet, range or `query`; continue a long sheet with `offset`."
     )]
     pub async fn excel_read_rows(
         &self,
@@ -1277,7 +1283,7 @@ impl KittyToolsServer {
                     &req.path,
                     req.sheet.as_deref(),
                     req.range_box.as_deref(),
-                    req.output_format.as_deref().unwrap_or("json"),
+                    req.output_format.as_deref().unwrap_or("csv"),
                     req.query.as_deref(),
                     req.offset.unwrap_or(0) as usize,
                 )
@@ -1288,7 +1294,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_text",
-        description = "Use for: reading a PDF's text page by page: a page range, or only the pages containing `query`.\nNot for: Word files or text files, which have their own readers, or images of pages (lean_read_image).\nHow: for a long PDF, read lean_pdf_read_outline first; continue with lean_doc_read_chunk by the reply's document_id."
+        description = "Use for: reading a PDF's text page by page: a page range, or only the pages containing `query`.\nNot for: Word files (lean_word_read_text), plain text files (lean_file_read), or images of pages (lean_read_image).\nHow: for a long PDF, read lean_pdf_read_outline first; continue with lean_doc_read_chunk by the reply's document_id."
     )]
     pub async fn pdf_read_text(&self, Parameters(req): Parameters<PdfReadTextRequest>) -> String {
         offload(move || {
@@ -1318,7 +1324,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_analyze_workspace",
-        description = "Use for: seeing which files and folders a folder holds before reading anything, or a file's details.\nNot for: reading what a file says (use the reader for its type) or searching inside files (lean_shell's findstr or grep).\nHow: pass `path`, or omit it for the chat's folder."
+        description = "Use for: seeing which files and folders a folder holds before reading anything, or a file's details.\nNot for: reading what a file says (lean_file_read, lean_word_read_text, lean_pdf_read_text, lean_excel_inspect — group \"office\" for the last three) or searching inside files (lean_shell with the search command listed in its description).\nHow: pass `path`, or omit it for the chat's folder."
     )]
     pub async fn analyze_workspace(
         &self,
@@ -1337,7 +1343,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_read",
-        description = "Use for: reading a text file (code, Markdown, CSV, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`.\nNot for: PDFs, Word files, spreadsheets or images, which have their own readers (lean_pdf_read_text, lean_word_read_text, lean_excel_read_rows, lean_read_image).\nHow: read the first page, then continue with lean_doc_read_chunk by the reply's document_id; the line numbers are the ones lean_file_replace_lines takes."
+        description = "Use for: reading or inspecting a text file (code, Markdown, CSV rows, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`.\nNot for: PDFs (lean_pdf_read_text), Word files (lean_word_read_text), spreadsheets (lean_excel_inspect + lean_excel_read_rows), images (lean_read_image), or summing/filtering CSV data with code (execute_math_python).\nHow: read the first page, then continue with lean_doc_read_chunk by the reply's document_id; the line numbers are the ones lean_file_replace_lines takes."
     )]
     pub async fn file_read(&self, Parameters(req): Parameters<FileReadRequest>) -> String {
         offload(move || {
@@ -1395,7 +1401,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_write",
-        description = "Use for: creating a text file, or replacing one entirely, with the content given; missing folders are created.\nNot for: changing part of a file (lean_file_replace_str or lean_file_replace_lines), Word or Excel files (lean_word_write_doc, lean_excel_write), or content over about 20,000 characters in one call.\nHow: write a longer file in parts, the first with this tool and each next one with lean_file_append. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
+        description = "Use for: creating a text file, or replacing one entirely, with the content given; missing folders are created.\nNot for: changing part of a file (lean_file_replace_str or lean_file_replace_lines), Word or Excel files and the scripts that would build them (lean_word_write_doc, lean_excel_write: group \"office\"), or more than about 20,000 characters in one call.\nHow: write a longer file in parts, the first with this tool and each next one with lean_file_append. outputs/ holds only files the user asked for; notes, scratch files and scripts go in work/."
     )]
     pub async fn file_write(&self, Parameters(req): Parameters<FileWriteRequest>) -> String {
         offload(move || {
@@ -1421,7 +1427,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_str",
-        description = "Use for: changing part of a text file by replacing exact text; the usual way to edit a file.\nNot for: rewriting most of a file (lean_file_write) or Word and Excel files.\nHow: old_str must match one place in the file (or pass replace_all to change every match); copy it exactly from what you read. The result shows the edited lines as they now read."
+        description = "Use for: changing part of a text file by replacing exact text; the usual way to edit a file.\nNot for: rewriting most of a file (lean_file_write), or Word and Excel files (lean_word_write_doc, lean_excel_write — group \"office\").\nHow: old_str must match one place in the file (or pass replace_all to change every match); copy it exactly from what you read. The result shows the edited lines as they now read."
     )]
     pub async fn file_replace_str(
         &self,
@@ -1443,7 +1449,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_lines",
-        description = "Use for: replacing a range of lines in a text file with new text, when you know the line numbers.\nNot for: an edit you can describe by its text (lean_file_replace_str is safer), or Word and Excel files.\nHow: number lines as lean_file_read shows them. The result shows the new lines with their new numbers; use those for the next edit, not the old ones."
+        description = "Use for: replacing a range of lines in a text file with new text, when you know the line numbers.\nNot for: an edit you can describe by its text (lean_file_replace_str is safer), or Word and Excel files (lean_word_write_doc, lean_excel_write — group \"office\").\nHow: number lines as lean_file_read shows them. The result shows the new lines with their new numbers; use those for the next edit, not the old ones."
     )]
     pub async fn file_replace_lines(
         &self,
@@ -1569,7 +1575,7 @@ impl KittyToolsServer {
 impl KittyToolsServer {
     #[tool(
         name = "generate_accessible_table",
-        description = "Use for: showing a table inline in the chat (WCAG 2.2 AA compliant HTML) when the individual values matter: comparisons across more than two dimensions, or data a reader needs to read exactly.\nNot for: a file the user asked for (lean_excel_write or lean_word_write_doc), or numbers whose shape is the point (generate_accessible_chart).\nHow: every row must have exactly as many values as there are headers."
+        description = "Use for: showing a table inline in the chat (WCAG 2.2 AA compliant HTML) when the individual values matter: comparisons across more than two dimensions, or data a reader needs to read exactly.\nNot for: a file the user asked for (lean_excel_write or lean_word_write_doc), numbers whose shape is the point (generate_accessible_chart), or hand-built HTML/Python scripts.\nHow: every row must have exactly as many values as there are headers."
     )]
     pub fn generate_accessible_table(
         &self,
@@ -1587,7 +1593,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_svg",
-        description = "Use for: a process, hierarchy or user-journey diagram shown in the chat as an accessible SVG: anything with steps, actors, branches or stages.\nNot for: numeric data (generate_accessible_chart, or generate_accessible_table for raw values), or a diagram type steps cannot express (generate_accessible_mermaid).\nHow: pick diagram_type by the shape of your data (see its description); every node comes from `steps`, with no built-in content. Example: {\"diagram_type\":\"flowchart\",\"title\":\"Login\",\"description\":\"How a login request is authenticated.\",\"steps\":[{\"id\":\"a\",\"text\":\"Receive request\",\"type\":\"start\",\"next\":[\"b\"]},{\"id\":\"b\",\"text\":\"Credentials valid?\",\"type\":\"decision\",\"next\":[\"c\",\"d\"]},{\"id\":\"c\",\"text\":\"Issue token\",\"type\":\"end\"},{\"id\":\"d\",\"text\":\"Return 401\",\"type\":\"end\"}]}"
+        description = "Use for: simple structured processes, hierarchies or user journeys built from a `steps` list (when you do not already have Mermaid source), shown inline as an accessible SVG.\nNot for: numeric data (generate_accessible_chart, or generate_accessible_table for raw values), sequence/class/state/ER/gantt/mindmap/gitGraph/timeline/pie diagrams or existing Mermaid source (generate_accessible_mermaid), or raw SVG/Python drawing scripts.\nHow: pick diagram_type by the shape of your data (see its description); every node comes from `steps`, with no built-in content. Example: {\"diagram_type\":\"tree\",\"title\":\"Support escalation\",\"description\":\"How support tickets route from triage to specialist or billing.\",\"steps\":[{\"id\":\"a\",\"text\":\"Tier 1 triage\",\"type\":\"start\",\"next\":[\"b\",\"c\"]},{\"id\":\"b\",\"text\":\"Tier 2 specialist\",\"type\":\"process\",\"next\":[\"d\"]},{\"id\":\"c\",\"text\":\"Billing team\",\"type\":\"end\"},{\"id\":\"d\",\"text\":\"Tier 3 engineering\",\"type\":\"end\"}]}"
     )]
     pub fn generate_accessible_svg(
         &self,
@@ -1606,7 +1612,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_chart",
-        description = "Use for: a bar or line chart shown in the chat, as an accessible SVG with a hidden data table for screen readers, when you have numbers per category and want to show comparison or trend.\nNot for: exact values (generate_accessible_table), steps or processes (generate_accessible_svg), or a chart inside an Excel file, which lean_excel_write cannot make.\nHow: every series needs one value per category. Example: {\"chart_type\":\"bar\",\"title\":\"Revenue by quarter\",\"description\":\"Revenue rose each quarter, with the largest jump in Q3.\",\"categories\":[\"Q1\",\"Q2\",\"Q3\",\"Q4\"],\"series\":[{\"name\":\"Revenue\",\"values\":[12.4,15.1,22.8,24.0]}],\"y_label\":\"USD millions\"}"
+        description = "Use for: a bar or line chart shown in the chat, as an accessible SVG with a hidden data table for screen readers, when you have numbers per category and want to show comparison or trend.\nNot for: exact values (generate_accessible_table), steps or processes (generate_accessible_svg), matplotlib/Python chart scripts, or embedding a chart inside an Excel file (show the chart here in chat and put the numbers/formulas in the workbook with lean_excel_write).\nHow: every series needs one value per category. Example: {\"chart_type\":\"bar\",\"title\":\"Revenue by quarter\",\"description\":\"Revenue rose each quarter, with the largest jump in Q3.\",\"categories\":[\"Q1\",\"Q2\",\"Q3\",\"Q4\"],\"series\":[{\"name\":\"Revenue\",\"values\":[12.4,15.1,22.8,24.0]}],\"y_label\":\"USD millions\"}"
     )]
     pub fn generate_accessible_chart(
         &self,
@@ -1636,7 +1642,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_mermaid",
-        description = "Use for: a Mermaid diagram shown in the chat: flowcharts, sequence, class, state and ER diagrams, gantt, journey maps, pie, mindmap, gitGraph and timeline, from one source string. Prefer it to generate_accessible_svg when you already have Mermaid source or need a type steps cannot express.\nNot for: numeric charts (generate_accessible_chart) or tables (generate_accessible_table).\nHow: it is rendered into a static SVG; invalid or unsupported source returns an error instead of a blank frame. Example: {\"title\":\"Login flow\",\"description\":\"The login flow branches on whether the credentials are valid.\",\"mermaid\":\"flowchart TD\\n  A[Receive request] --> B{Credentials valid?}\\n  B -->|Yes| C[Issue token]\\n  B -->|No| D[Return 401]\"}"
+        description = "Use for: Mermaid diagrams shown in the chat — the default for sequence, class, state, ER, gantt, mindmap, gitGraph, timeline and pie diagrams, or whenever you already have Mermaid source (also supports flowcharts and journey maps).\nNot for: numeric bar/line charts (generate_accessible_chart), raw-value tables (generate_accessible_table), simple `steps`-based hierarchies/journeys without Mermaid source (generate_accessible_svg), or raw SVG/Python drawing scripts.\nHow: rendered server-side into a static SVG; invalid or unsupported source returns an error instead of a blank frame. Example: {\"title\":\"Token request\",\"description\":\"The client requests a token from the auth server and receives a JWT.\",\"mermaid\":\"sequenceDiagram\\n  Client->>Auth: POST /token\\n  Auth-->>Client: 200 JWT\"}"
     )]
     pub fn generate_accessible_mermaid(
         &self,

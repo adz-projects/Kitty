@@ -307,6 +307,19 @@ impl Report {
                 if text_formulas == 1 { "s" } else { "" }
             ));
         }
+        let other_wrong = self
+            .problems
+            .iter()
+            .filter(|p| {
+                p.severity == Severity::Wrong && !p.what.starts_with("text that looks like")
+            })
+            .count();
+        if other_wrong > 0 {
+            parts.push(format!(
+                "{other_wrong} formula warning{}",
+                if other_wrong == 1 { "" } else { "s" }
+            ));
+        }
         if parts.is_empty() {
             return None;
         }

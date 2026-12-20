@@ -2,8 +2,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use crate::agent::compaction::{
-    apply_content_mask, apply_tool_mask, emergency_trim, find_reserve_floor_rowid_budgeted,
-    live_tail_budget, render_memory_block, stored_content_as_text,
+    apply_tool_mask, content_mask_in_place, emergency_trim, find_reserve_floor_rowid_budgeted,
+    live_tail_budget, render_memory_block, stored_content_as_text, tool_mask_in_place,
 };
 use crate::agent::tokens::count_messages_tokens;
 use crate::config::TokenManagementConfig;
@@ -264,24 +264,59 @@ impl ContextBuilder {
             self.reserve_exchanges,
             live_tail_budget,
         );
-        let prev_masked = session
+        let parsed_meta = session
             .metadata
             .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|m| m.get(META_MASKED_THROUGH_ROWID)?.as_i64())
-            .unwrap_or(0);
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let prev_budget = parsed_meta
+            .as_ref()
+            .and_then(|m| m.get(META_MASKED_THROUGH_BUDGET)?.as_i64())
+            .unwrap_or(0) as i32;
+        // If the session moved to a significantly larger context window (e.g.
+        // from a small local model to a cloud model), drop the old mask floor
+        // so the larger window gets full unmasked history again.
+        let window_grew = prev_budget > 0 && live_tail_budget > prev_budget.saturating_mul(2);
+        let prev_masked = if window_grew {
+            0
+        } else {
+            parsed_meta
+                .as_ref()
+                .and_then(|m| m.get(META_MASKED_THROUGH_ROWID)?.as_i64())
+                .unwrap_or(0)
+        };
         // Apply the currently latched floor first so we measure the real
         // token size of the live tail before deciding whether to advance.
-        let mut live_messages = apply_tool_mask(&live_messages, prev_masked, &self.config);
-        live_messages = apply_content_mask(&live_messages, prev_masked, &self.config);
-        let live_tokens = self.count_tokens(&live_messages);
+        // A floor of 0 masks nothing (rowids start at 1), so it is skipped.
+        let mut live_messages = live_messages;
+        if prev_masked > 0 {
+            tool_mask_in_place(&mut live_messages, prev_masked, &self.config);
+            content_mask_in_place(&mut live_messages, prev_masked, &self.config);
+        }
+        let mut live_tokens = self.count_tokens(&live_messages);
         let mask_floor = choose_mask_floor(prev_masked, reserve_floor, live_tokens, live_tail_budget);
-        if mask_floor > prev_masked {
-            live_messages = apply_tool_mask(&live_messages, mask_floor, &self.config);
-            live_messages = apply_content_mask(&live_messages, mask_floor, &self.config);
+        let latch = if mask_floor > prev_masked {
+            tool_mask_in_place(&mut live_messages, mask_floor, &self.config);
+            content_mask_in_place(&mut live_messages, mask_floor, &self.config);
+            live_tokens = self.count_tokens(&live_messages);
+            true
+        } else {
+            // The window grew and the floor stays at 0: nothing to mask, only
+            // the stale latch to clear.
+            window_grew
+        };
+        if latch {
             if let Err(e) = sessions::update_metadata_with(&self.pool, session_id, |mut meta| {
                 if let Some(obj) = meta.as_object_mut() {
-                    obj.insert(META_MASKED_THROUGH_ROWID.to_string(), json!(mask_floor));
+                    if mask_floor == 0 {
+                        obj.remove(META_MASKED_THROUGH_ROWID);
+                        obj.remove(META_MASKED_THROUGH_BUDGET);
+                    } else {
+                        obj.insert(META_MASKED_THROUGH_ROWID.to_string(), json!(mask_floor));
+                        obj.insert(
+                            META_MASKED_THROUGH_BUDGET.to_string(),
+                            json!(live_tail_budget),
+                        );
+                    }
                 }
                 meta
             })
@@ -290,8 +325,12 @@ impl ContextBuilder {
                 tracing::debug!(session_id, "failed to latch masked_through_rowid: {e}");
             }
         }
-        let live_messages =
-            self.enforce_live_tail_budget(&live_messages, reserve_floor, live_tail_budget);
+        let live_messages = self.enforce_live_tail_budget(
+            live_messages,
+            live_tokens,
+            reserve_floor,
+            live_tail_budget,
+        );
 
         // Re-emit each stored memory block (Adaptive Pathway + Memorabilia
         // recall) as a `system` message right before the user message it was
@@ -474,7 +513,7 @@ impl ContextBuilder {
         use crate::storage::messages::MessageRow;
 
         let mut rows = Vec::new();
-        let mut ids: Vec<(usize, String)> = Vec::new();
+        let mut ids: Vec<(usize, String, i32)> = Vec::new();
         for (idx, msg) in message_dicts.iter().enumerate() {
             // Skip system messages, ephemeral control notices, and already-persisted messages
             if msg.get("role").and_then(|r| r.as_str()) == Some("system") {
@@ -488,7 +527,6 @@ impl ContextBuilder {
             }
 
             let id = uuid::Uuid::new_v4().to_string();
-            ids.push((idx, id.clone()));
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
 
             let (content, content_format) = if let Some(c) = msg.get("content") {
@@ -498,7 +536,13 @@ impl ContextBuilder {
                         Some("blocks".to_string()),
                     )
                 } else if let Some(s) = c.as_str() {
-                    (Some(s.to_string()), Some("text".to_string()))
+                    // A visualization result's model copy is a stub; the row
+                    // keeps the figure for the chat to render (`viz_view`).
+                    let stored = msg
+                        .get("_stored_content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(s);
+                    (Some(stored.to_string()), Some("text".to_string()))
                 } else {
                     (None, Some("text".to_string()))
                 }
@@ -516,6 +560,7 @@ impl ContextBuilder {
                 .map(|s| s.to_string());
 
             let token_count = count_messages_tokens(std::slice::from_ref(msg));
+            ids.push((idx, id.clone(), token_count));
             // Per-turn bookkeeping the loop attaches to an assistant message
             // (see `agent::loop_::annotate_assistant`). `_`-prefixed, so it
             // never reaches a provider.
@@ -556,16 +601,22 @@ impl ContextBuilder {
             // below, so a message that never reached the DB isn't silently
             // skipped forever. (Each storage save is atomic, so on error
             // nothing was committed and reverting is always safe.)
-            for (idx, id) in &ids {
+            // The count is stamped too: every later budget check in the turn
+            // would otherwise re-encode these messages (tool results up to
+            // 100 KB) on every step. It is the value `count_messages_tokens`
+            // just produced, so reuse is exact.
+            for (idx, id, tokens) in &ids {
                 if let Some(obj) = message_dicts[*idx].as_object_mut() {
                     obj.insert("id".to_string(), Value::String(id.clone()));
                 }
+                crate::agent::tokens::stamp_token_hint(&mut message_dicts[*idx], *tokens);
             }
             if let Err(e) = messages::save_messages(&self.pool, session_id, &rows).await {
-                for (idx, _) in &ids {
+                for (idx, _, _) in &ids {
                     if let Some(obj) = message_dicts[*idx].as_object_mut() {
                         obj.remove("id");
                     }
+                    crate::agent::tokens::clear_token_hint(&mut message_dicts[*idx]);
                 }
                 return Err(format!("Failed to save messages: {}", e));
             }
@@ -582,13 +633,15 @@ impl ContextBuilder {
     /// Per-turn budget check for the live tail.
     fn enforce_live_tail_budget(
         &self,
-        live_messages: &[Value],
+        live_messages: Vec<Value>,
+        live_tokens: i32,
         reserve_floor: i64,
         budget: i32,
     ) -> Vec<Value> {
-        if self.count_tokens(live_messages) <= budget {
-            return live_messages.to_vec();
+        if live_tokens <= budget {
+            return live_messages;
         }
+        let live_messages = live_messages.as_slice();
 
         // Phase A: collapse tool messages to bare markers
         let zero_mask_cfg = TokenManagementConfig {
@@ -612,6 +665,7 @@ impl ContextBuilder {
 /// byte-identical across turns instead of shifting the mask boundary forward
 /// by one exchange on every turn.
 pub(crate) const META_MASKED_THROUGH_ROWID: &str = "masked_through_rowid";
+pub(crate) const META_MASKED_THROUGH_BUDGET: &str = "masked_through_budget";
 const MASK_ADVANCE_WATERMARK: f64 = 0.70;
 
 /// Choose the rowid cutoff for Tier-1 masking this turn.
@@ -734,6 +788,7 @@ fn merge_adjacent_assistant_text(messages: Vec<Value>) -> Vec<Value> {
 
 fn row_to_message(row: &crate::storage::messages::MessageRow) -> Value {
     let mut msg = serde_json::Map::new();
+    let mut viewed = false;
     msg.insert("id".to_string(), json!(row.id));
     msg.insert("rowid".to_string(), json!(row.rowid));
     msg.insert("role".to_string(), json!(row.role));
@@ -744,6 +799,17 @@ fn row_to_message(row: &crate::storage::messages::MessageRow) -> Value {
                 msg.insert("content".to_string(), parsed);
             } else {
                 msg.insert("content".to_string(), json!(content));
+            }
+        } else if row.role == "tool" {
+            // The model's copy of a stored figure (`viz_view`).
+            match crate::agent::viz_view::model_view(content) {
+                Some(view) => {
+                    msg.insert("content".to_string(), json!(view));
+                    viewed = true;
+                }
+                None => {
+                    msg.insert("content".to_string(), json!(content));
+                }
             }
         } else {
             msg.insert("content".to_string(), json!(content));
@@ -766,7 +832,10 @@ fn row_to_message(row: &crate::storage::messages::MessageRow) -> Value {
     //
     // Only stamped when the row actually has one: a row written before this
     // existed, or by a path that did not compute it, simply recounts.
-    if let Some(tokens) = row.token_count.filter(|t| *t > 0) {
+    //
+    // Not for a figure cut to its stub: a row saved before the cut counted
+    // the whole payload, so its count would not describe the stub.
+    if let Some(tokens) = row.token_count.filter(|t| *t > 0 && !viewed) {
         msg.insert(
             crate::agent::tokens::TOKEN_HINT_KEY.to_string(),
             json!(tokens),

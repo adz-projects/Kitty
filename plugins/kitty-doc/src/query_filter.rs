@@ -113,23 +113,27 @@ fn page(
 /// descending preserves original order among ties. Do **not** sort ascending
 /// then reverse — that flips tie order (see the base plan's warning on this
 /// exact trap).
-pub fn filter_by_query(
+pub fn filter_by_query_with_indices(
     items: &[String],
     query: Option<&str>,
     max_results: usize,
     offset: usize,
-) -> QueryFilterResult {
+) -> (QueryFilterResult, Vec<usize>) {
     let query = query.map(str::trim).filter(|q| !q.is_empty());
 
     let Some(query) = query else {
         let (p, truncated, next_offset) = page(items, offset, max_results, items.len());
-        return QueryFilterResult {
-            items: p,
-            truncated,
-            total_matches: items.len(),
-            next_offset,
-            no_match: false,
-        };
+        let indices: Vec<usize> = (0..items.len()).skip(offset).take(max_results).collect();
+        return (
+            QueryFilterResult {
+                items: p,
+                truncated,
+                total_matches: items.len(),
+                next_offset,
+                no_match: false,
+            },
+            indices,
+        );
     };
 
     let query_words = words_lower(query);
@@ -144,8 +148,6 @@ pub fn filter_by_query(
     } else {
         let mut r = rank(items, &query_words);
         if r.is_empty() {
-            // Fall back to case-insensitive substring match so e.g. `"tokens"`
-            // finds `max_tokens` and `"auth"` finds `authenticate`.
             let q_lower = query.to_lowercase();
             let q_words_vec: Vec<&str> = query_words.iter().map(String::as_str).collect();
             r = items
@@ -163,25 +165,43 @@ pub fn filter_by_query(
 
     if ranked.is_empty() {
         let (p, truncated, _) = page(items, offset, max_results, items.len());
-        return QueryFilterResult {
-            items: p,
-            truncated,
-            total_matches: 0,
-            next_offset: None,
-            no_match: true,
-        };
+        let indices: Vec<usize> = (0..items.len()).skip(offset).take(max_results).collect();
+        return (
+            QueryFilterResult {
+                items: p,
+                truncated,
+                total_matches: 0,
+                next_offset: None,
+                no_match: true,
+            },
+            indices,
+        );
     }
 
     let total_matches = ranked.len();
-    let ordered: Vec<String> = ranked.into_iter().map(|idx| items[idx].clone()).collect();
-    let (p, truncated, next_offset) = page(&ordered, offset, max_results, total_matches);
-    QueryFilterResult {
-        items: p,
-        truncated,
-        total_matches,
-        next_offset,
-        no_match: false,
-    }
+    let page_indices: Vec<usize> = ranked.iter().copied().skip(offset).take(max_results).collect();
+    let p: Vec<String> = page_indices.iter().map(|&idx| items[idx].clone()).collect();
+    let has_more = offset + p.len() < total_matches;
+    let next_offset = has_more.then_some(offset + p.len());
+    (
+        QueryFilterResult {
+            items: p,
+            truncated: has_more,
+            total_matches,
+            next_offset,
+            no_match: false,
+        },
+        page_indices,
+    )
+}
+
+pub fn filter_by_query(
+    items: &[String],
+    query: Option<&str>,
+    max_results: usize,
+    offset: usize,
+) -> QueryFilterResult {
+    filter_by_query_with_indices(items, query, max_results, offset).0
 }
 
 /// Index-based sibling of `filter_by_query` for callers whose haystacks are

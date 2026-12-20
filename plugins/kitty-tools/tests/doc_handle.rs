@@ -239,7 +239,7 @@ async fn walking_to_the_end_terminates_instead_of_erroring() {
             .await,
     );
     assert_eq!(last["data"].as_array().unwrap().len(), 50);
-    assert_eq!(last["metadata"]["has_more"], false);
+    assert!(last["metadata"].get("has_more").is_none());
     assert!(last["metadata"].get("next_offset").is_none());
 
     let past = json(
@@ -253,7 +253,7 @@ async fn walking_to_the_end_terminates_instead_of_erroring() {
     );
     assert_eq!(past["status"], "success", "{past}");
     assert!(past["data"].as_array().unwrap().is_empty());
-    assert_eq!(past["metadata"]["has_more"], false);
+    assert!(past["metadata"].get("has_more").is_none());
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -103,14 +103,12 @@ fn is_schema_rejection_error(err: &str) -> bool {
     {
         return false;
     }
-    lower.contains("400")
-        || lower.contains("422")
-        || lower.contains("response_format")
+    lower.contains("response_format")
         || lower.contains("json_schema")
         || lower.contains("output_config")
         || lower.contains("structured")
         || lower.contains("grammar")
-        || lower.contains("unsupported")
+        || lower.contains("schema")
 }
 
 impl SummarizerChain {

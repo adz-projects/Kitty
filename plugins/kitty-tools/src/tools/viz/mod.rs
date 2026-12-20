@@ -78,7 +78,7 @@ pub(crate) fn success_payload(
     if !warnings.is_empty() {
         payload.insert("warnings".to_string(), json!(warnings));
     }
-    serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&Value::Object(payload)).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub fn generate_accessible_table(

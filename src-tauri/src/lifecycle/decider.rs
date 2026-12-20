@@ -27,12 +27,14 @@ pub fn tool_groups() -> Value {
             "name": "core",
             "description": "working with files, the workspace, notes or shell commands",
             "tools": ["lean_analyze_workspace", "lean_file_*", "lean_scratchpad_*",
-                      "lean_cache_*", "lean_doc_*", "lean_shell*"],
+                      "lean_doc_*", "lean_shell*"],
             "always": true,
         },
         {
             "name": "office",
-            "description": "reading or writing Word, Excel or PDF documents",
+            "description": "reading, creating, editing, or checking Word (.docx), Excel (.xlsx, spreadsheets, workbooks), or PDF documents",
+            // `lean_office_check` stays ungated so post-step Office notes always
+            // point at a tool the model can call.
             "tools": ["lean_word_*", "lean_excel_*", "lean_pdf_*"],
             // An attached file of these types loads the group outright.
             "file_types": [".docx", ".doc", ".xlsx", ".xls", ".xlsm", ".csv", ".pdf"],
@@ -45,23 +47,30 @@ pub fn tool_groups() -> Value {
         },
         {
             "name": "viz",
-            "description": "drawing a chart, diagram, table or Mermaid graph",
+            "description": "showing a chart, plot, graph, diagram, flowchart, formatted table, or Mermaid diagram inline in chat",
             "tools": ["generate_accessible_*"],
         },
         {
             "name": "web",
-            "description": "searching the web or reading a web page or online document",
-            "tools": ["lean_web_*"],
+            "description": "searching the web, reading a web page, or downloading a URL or online document",
+            // The download list only lists what a scrape downloaded.
+            "tools": ["lean_web_*", "lean_cache_*"],
         },
         {
             "name": "code_exec",
             "description": "running Python or other code to compute or test something",
-            "tools": ["wasm_*"],
+            "tools": ["execute_math_python"],
             // Always on: the chat model reaches for Python to compute things
             // no message asks for in so many words (power and noise estimates,
             // a deploy script) -- four of nine misses in a replay of 17 real
-            // chats, for three tool schemas.
+            // chats. Python alone: the misses were all Python.
             "always": true,
+        },
+        {
+            "name": "wasm",
+            "description": "running a compiled WebAssembly (.wasm) module, or checking the Python sandbox's status",
+            "tools": ["wasm_*"],
+            "file_types": [".wasm"],
         },
     ])
 }
@@ -412,6 +421,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(group("code_exec")["always"], true);
+        assert_eq!(group("code_exec")["tools"], json!(["execute_math_python"]));
+        assert!(group("wasm").get("always").is_none());
+        assert!(group("web")["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lean_cache_*")));
         assert!(group("office")["file_types"]
             .as_array()
             .unwrap()

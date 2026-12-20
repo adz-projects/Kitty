@@ -61,7 +61,8 @@ timeout_secs = 600
 
 [stages.wave1]
 session = "new"
-prompt = "prompts/wave1.md"
+prompt = "prompts/search.md"
+vars = { wave = "1", max_waves = "2" }
 tools = "@oneshot"
 max_steps = 12
 max_tool_calls = 12
@@ -70,7 +71,8 @@ collect = "evidence"
 
 [stages.wave2]
 session = "wave1"
-prompt = "prompts/wave2.md"
+prompt = "prompts/search.md"
+vars = { wave = "2", max_waves = "2" }
 tools = "@oneshot"
 max_steps = 12
 max_tool_calls = 12

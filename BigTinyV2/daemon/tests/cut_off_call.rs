@@ -159,7 +159,8 @@ async fn a_cut_off_call_is_explained_and_its_text_is_not_kept() {
         .unwrap()
         .to_string();
     assert!(
-        result.contains("output limit") && result.contains("lean_file_append"),
+        // A replace is not continued by appending: the advice is smaller edits.
+        result.contains("output limit") && result.contains("smaller, targeted edits"),
         "{result}"
     );
     assert!(

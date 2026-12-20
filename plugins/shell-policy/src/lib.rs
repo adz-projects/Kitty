@@ -500,21 +500,109 @@ pub fn as_read(command: &str, os: Os, unix_find: bool) -> Result<ReadCall, Strin
     parse_read(command, os, unix_find).map(|(call, _)| call)
 }
 
+fn arg_takes_value(spec: &ArgSpec, opt: &str) -> bool {
+    spec.value_options.contains(&opt) || spec.path_options.contains(&opt)
+}
+
+fn short_takes_value(spec: &ArgSpec, ch: char) -> bool {
+    spec.value_options
+        .iter()
+        .chain(spec.path_options.iter())
+        .any(|o| {
+            let mut cs = o.chars();
+            cs.next() == Some('-') && cs.next() == Some(ch) && cs.next().is_none()
+        })
+}
+
 /// Whether a read command traverses subdirectories recursively (so a protected
 /// folder inside one of its target paths could be read even without a wildcard).
 fn is_recursive_read(program: &str, args: &[Word], windows_native: bool) -> bool {
     match program {
-        "find" | "tree" | "du" | "rg" => true,
-        "grep" => args.iter().any(|a| {
-            let t = a.text.as_str();
-            t == "--recursive"
-                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('r'))
-        }),
-        "ls" => args.iter().any(|a| {
-            let t = a.text.as_str();
-            t == "--recursive"
-                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('R'))
-        }),
+        "tree" | "du" | "rg" => true,
+        "find" => !windows_native,
+        "grep" => {
+            let mut i = 0;
+            let spec = unix_spec("grep");
+            while i < args.len() {
+                let t = args[i].text.as_str();
+                if t == "--" {
+                    break;
+                }
+                if t == "--recursive" || t == "--directories=recurse" {
+                    return true;
+                }
+                if t == "--directories" || t == "-d" {
+                    if args.get(i + 1).is_some_and(|n| n.text == "recurse") {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(rest) = t.strip_prefix("-d") {
+                    if !rest.is_empty() {
+                        if rest == "recurse" {
+                            return true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+                if t.starts_with("--") {
+                    i += if arg_takes_value(&spec, t) { 2 } else { 1 };
+                    continue;
+                }
+                if t.starts_with('-') && t.len() > 1 {
+                    let mut takes_next = false;
+                    for (pos, ch) in t[1..].char_indices() {
+                        if ch == 'r' || ch == 'R' {
+                            return true;
+                        }
+                        if short_takes_value(&spec, ch) {
+                            // Rest of this token is the option value (or next arg if at end).
+                            takes_next = pos + ch.len_utf8() == t.len() - 1;
+                            break;
+                        }
+                    }
+                    i += if takes_next { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+            false
+        }
+        "ls" => {
+            let mut i = 0;
+            let spec = unix_spec("ls");
+            while i < args.len() {
+                let t = args[i].text.as_str();
+                if t == "--" {
+                    break;
+                }
+                if t == "--recursive" {
+                    return true;
+                }
+                if t.starts_with("--") {
+                    i += if arg_takes_value(&spec, t) { 2 } else { 1 };
+                    continue;
+                }
+                if t.starts_with('-') && t.len() > 1 {
+                    let mut takes_next = false;
+                    for (pos, ch) in t[1..].char_indices() {
+                        if ch == 'R' {
+                            return true;
+                        }
+                        if short_takes_value(&spec, ch) {
+                            takes_next = pos + ch.len_utf8() == t.len() - 1;
+                            break;
+                        }
+                    }
+                    i += if takes_next { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+            false
+        }
         "dir" | "findstr" if windows_native => args.iter().any(|a| {
             windows_switch_any(&a.text)
                 .is_some_and(|(n, _)| n.eq_ignore_ascii_case("s"))
@@ -1001,41 +1089,40 @@ pub fn write_paths(command: &str, os: Os) -> (Vec<String>, Vec<String>) {
                 continue;
             }
             // A bare drive (`D:`) or drive-relative (`D:x`) as a top-level
-            // shell word (NOT split out from inside a quoted script like
-            // `python -c "if x: print(1)"`).
-            if os == Os::Windows && !word.was_quoted && is_bare_or_relative_drive(&word.text) {
+            // shell word, or a quoted path-shaped one (NOT split out from
+            // inside a quoted script like `python -c "if x: print(1)"`).
+            let quoted_drive_relative = word.was_quoted
+                && !word.text.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, ';' | '|' | '<' | '>' | '\'' | '"' | '=')
+                });
+            if os == Os::Windows
+                && (!word.was_quoted || quoted_drive_relative)
+                && is_bare_or_relative_drive(&word.text)
+            {
                 if !unresolved.iter().any(|u| u == &word.text) {
                     unresolved.push(word.text.clone());
                 }
                 continue;
             }
-            let has_delims = word.text.chars().any(|c| {
+            let has_shell_meta = word.text.chars().any(|c| {
                 matches!(
                     c,
-                    ';' | '&'
-                        | '|'
-                        | '<'
-                        | '>'
-                        | '\n'
-                        | '\r'
-                        | ','
-                        | '='
-                        | '+'
-                        | '\''
-                        | '"'
-                        | '('
-                        | ')'
-                        | '{'
-                        | '}'
-                        | '$'
-                        | '%'
-                        | '`'
+                    ';' | '|' | '<' | '>' | '\n' | '\r' | '`' | '$' | '%' | '"' | '='
                 )
             });
-            // Keep the whole word only for a clean path (possibly with spaces).
-            // Anything containing delimiters (e.g. a quoted script or `a,b`)
-            // is split so every path inside it is inspected.
-            let pieces: Vec<String> = if looks_like_path(&word.text, os) && !has_delims {
+            let has_delims = has_shell_meta
+                || word.text.chars().any(|c| {
+                    matches!(
+                        c,
+                        '&' | ',' | '+' | '\'' | '(' | ')' | '{' | '}'
+                    )
+                });
+            // Keep the whole word for a clean path (possibly with spaces), or
+            // for a quoted path containing harmless path punctuation like
+            // `OneDrive (Work)` or `Program Files (x86)`. Anything else is
+            // split so every path inside it is inspected.
+            let quoted_clean_path = word.was_quoted && looks_like_path(&word.text, os) && !has_shell_meta;
+            let pieces: Vec<String> = if (looks_like_path(&word.text, os) && !has_delims) || quoted_clean_path {
                 vec![word.text.clone()]
             } else {
                 word.text
@@ -1683,7 +1770,10 @@ pub fn judge(
     };
     match cwd.as_deref() {
         Some(c) => {
-            push_target(&mut targets, c.to_string(), recursive);
+            // Only mark `cwd` as expanding when the command has no explicit
+            // target paths (so `rg TODO src` does not falsely flag protected
+            // siblings of `src` under `cwd`).
+            push_target(&mut targets, c.to_string(), recursive && raw.is_empty());
             for p in &raw {
                 let expands = recursive || has_wildcard(p);
                 match resolve(p, c, os, home) {

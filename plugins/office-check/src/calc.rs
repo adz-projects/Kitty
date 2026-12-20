@@ -155,13 +155,17 @@ pub fn recalculate(
             || m.contains("Not implemented");
         if unknown && is_self(e, &names) {
             unchecked_origins.insert(normalize_origin(&place(e)));
-            let name = m.rsplit([':', ' ']).next().unwrap_or("").trim().to_string();
-            if !name.is_empty()
-                && name
+            let extracted = m
+                .strip_prefix("Invalid function:")
+                .or_else(|| m.strip_prefix("Unknown function:"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !extracted.is_empty()
+                && extracted
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
             {
-                unknown_functions.insert(name.to_ascii_uppercase());
+                unknown_functions.insert(extracted.to_ascii_uppercase());
             } else if let Some(f) = formula(e) {
                 unknown_functions.insert(clip(&f, 40));
             }
@@ -418,6 +422,27 @@ fn top_level_args(f: &[char]) -> Vec<String> {
 /// the formulas read the wrong sheet or column and all compute 0 (in the
 /// A/B benchmark, a report whose every summary read another summary
 /// instead of the data).
+/// Decode a single balanced Excel string literal (`"foo""bar"` -> `foo"bar`).
+/// Returns `None` for expressions like `"Q"&"1"`.
+fn single_string_literal(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                out.push('"');
+            } else {
+                return None;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 fn unmatched_criteria(model: &Model, names: &[String]) -> Vec<Problem> {
     // (sheet, criteria range) -> (formulas, unmatched, example cell, formula, criterion, distinct criteria)
     #[allow(clippy::type_complexity)]
@@ -425,6 +450,8 @@ fn unmatched_criteria(model: &Model, names: &[String]) -> Vec<Problem> {
         (u32, String),
         (usize, usize, String, String, String, BTreeSet<String>),
     > = BTreeMap::new();
+    let mut range_cache: std::collections::HashMap<(u32, String), std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     let resolve = |range: &str, here: u32| -> Option<(u32, String)> {
         let (sheet_name, area) = match range.rsplit_once('!') {
             Some((s, a)) => (s.trim_matches('\'').replace("''", "'"), a.replace('$', "")),
@@ -457,11 +484,8 @@ fn unmatched_criteria(model: &Model, names: &[String]) -> Vec<Problem> {
             continue;
         };
         for (_func, range, criterion) in criteria_lookups(&f) {
-            let wanted = if let Some(lit) = criterion
-                .strip_prefix('"')
-                .and_then(|t| t.strip_suffix('"'))
-            {
-                lit.to_string()
+            let wanted = if let Some(lit) = single_string_literal(&criterion) {
+                lit
             } else if parse_range(&criterion.replace('$', "")).is_some_and(|(a, b)| a == b)
                 || criterion
                     .rsplit_once('!')
@@ -499,18 +523,27 @@ fn unmatched_criteria(model: &Model, names: &[String]) -> Vec<Problem> {
             if cells > 20_000 {
                 continue;
             }
-            let mut found = false;
-            'scan: for r in r0..=r1 {
-                for col in c0..=c1 {
-                    let v = model
-                        .get_formatted_cell_value(sheet, r as i32, col as i32)
-                        .unwrap_or_default();
-                    if v.trim().eq_ignore_ascii_case(w) {
-                        found = true;
-                        break 'scan;
+            let cache_key = (sheet, area.clone());
+            let values = range_cache.entry(cache_key).or_insert_with(|| {
+                let mut set = std::collections::HashSet::new();
+                for r in r0..=r1 {
+                    for col in c0..=c1 {
+                        let v = model
+                            .get_formatted_cell_value(sheet, r as i32, col as i32)
+                            .unwrap_or_default();
+                        let t = v.trim();
+                        if !t.is_empty() {
+                            set.insert(t.to_lowercase());
+                        }
                     }
                 }
+                set
+            });
+            // Skip completely empty criteria ranges (e.g. template workbooks).
+            if values.is_empty() {
+                continue;
             }
+            let found = values.contains(&w.to_lowercase());
             let key = (
                 c.index,
                 format!("{}!{}", quote_sheet(&names[sheet as usize]), area),
@@ -652,7 +685,7 @@ fn read_values(model: &Model, names: &[String], asked: &[String]) -> Vec<CellVal
     let mut out = Vec::new();
     for spec in asked {
         let (sheet_name, range) = match spec.rsplit_once('!') {
-            Some((s, r)) => (s.trim_matches('\'').to_string(), r.to_string()),
+            Some((s, r)) => (s.trim_matches('\'').replace("''", "'"), r.to_string()),
             None => (names.first().cloned().unwrap_or_default(), spec.clone()),
         };
         let Some(sheet) = names

@@ -119,7 +119,7 @@ fn guarded(f: impl FnOnce() -> String) -> String {
 }
 
 fn error_json(kind: &str, message: &str) -> String {
-    serde_json::to_string_pretty(&json!({
+    serde_json::to_string(&json!({
         "status": "error",
         "result": null,
         "error": {"error_type": kind, "message": message},
@@ -229,7 +229,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
     .await;
 
     match joined {
-        Ok(Ok(value)) => serde_json::to_string_pretty(&value)
+        Ok(Ok(value)) => serde_json::to_string(&value)
             .unwrap_or_else(|e| error_json("SerializationError", &e.to_string())),
         Ok(Err(e)) => error_json("SandboxError", &format!("{e:#}")),
         Err(e) => error_json("SandboxPanicked", &format!("sandbox task failed: {e}")),
@@ -240,7 +240,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
 impl KittyWasmServer {
     #[tool(
         name = "execute_math_python",
-        description = "Use for: Python 3 whenever a figure must be exact (arithmetic, counting, totals and averages, statistics, dates) and for parsing or searching text and data with code; working these out in prose is error-prone.\nNot for: making .xlsx or .docx files: only the standard library is available (no openpyxl, xlsxwriter or python-docx), so use lean_excel_write or lean_word_write_doc, and never write an Excel or Word file format by hand. Not for searching at length for a better answer before the deliverable exists: save one that meets the requirements, then refine. No network.\nHow: assign the answer to `result` (returned as JSON); anything printed comes back separately. The chat's folder is open at /work (the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Small data can go in the code itself or in `variables`. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
+        description = "Use for: exact figures (arithmetic, counting, totals, averages, statistics, dates, unit conversions, simulations) and transforms of data you already have; working them out in prose is error-prone.\nNot for: making .xlsx or .docx files (lean_excel_write, lean_word_write_doc; never build Office XML or ZIPs by hand), reading files a reader handles (lean_file_read, lean_pdf_read_text, lean_word_read_text, lean_excel_read_rows), or charts and tables in the chat (generate_accessible_*). If a tool named here is not listed, load its group with load_tool_group. Standard library only; no network.\nHow: assign the answer to `result` (returned as JSON); printed output comes back separately. The chat's folder is /work and the web downloads are readable in /cache. Scripts and scratch files go in work/; outputs/ holds only files the user asked for."
     )]
     pub async fn execute_math_python(
         &self,
@@ -251,7 +251,7 @@ impl KittyWasmServer {
 
     #[tool(
         name = "wasm_run_module",
-        description = "Use for: running a WebAssembly program (a .wasm or .wat WASI command) you were given or built, and getting its output and exit code.\nNot for: ordinary scripting or calculation (execute_math_python). No network.\nHow: pass `module_path`, and `args` if it takes any; the only folder it can reach is `workspace`, opened at /work."
+        description = "Use for: running a WebAssembly program (a .wasm or .wat WASI command) you were given or built, and getting its output and exit code.\nNot for: ordinary scripting or calculation (execute_math_python), or host CLI tools (lean_shell). No network.\nHow: pass `module_path`, and `args` if it takes any; the only folder it can reach is `workspace`, opened at /work."
     )]
     pub async fn wasm_run_module(&self, Parameters(req): Parameters<RunModuleRequest>) -> String {
         // Blocking sandbox work off the reactor — see `execute_python` above
@@ -299,7 +299,7 @@ impl KittyWasmServer {
                             sandbox::Outcome::Exited { code } => Some(*code),
                             _ => None,
                         };
-                        serde_json::to_string_pretty(&json!({
+                        serde_json::to_string(&json!({
                             "status": if output.outcome.is_success() { "success" } else { "error" },
                             "outcome": output.outcome.label(),
                             "exit_code": exit_code,
@@ -335,7 +335,7 @@ impl KittyWasmServer {
                 return error_json("GuestInstallFailed", &format!("{e:#}"));
             }
         }
-        serde_json::to_string_pretty(&json!({
+        serde_json::to_string(&json!({
             "status": "success",
             "data": guest::python_guest_status(),
         }))

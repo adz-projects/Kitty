@@ -434,16 +434,16 @@ pub async fn tool_scope_idle_secs_all(
 ) -> Result<std::collections::HashMap<String, i64>, StorageError> {
     let rows: Vec<(String, Option<f64>)> = sqlx::query_as(
         r#"SELECT
-               COALESCE(
-                   CASE WHEN json_valid(s.metadata)
-                        THEN NULLIF(json_extract(s.metadata, '$.tool_scope'), '')
-                   END,
-                   s.id
-               ) AS scope,
-               (julianday('now') - MAX(COALESCE(
-                   MAX(julianday(s.updated_at), COALESCE(m.last_msg, 0.0)),
-                   julianday(s.updated_at)
-               ))) * 86400.0 AS idle_secs
+                COALESCE(
+                    CASE WHEN json_valid(s.metadata)
+                         THEN NULLIF(TRIM(json_extract(s.metadata, '$.tool_scope')), '')
+                    END,
+                    s.id
+                ) AS scope,
+                (julianday('now') - NULLIF(MAX(MAX(
+                    COALESCE(julianday(s.updated_at), 0.0),
+                    COALESCE(m.last_msg, 0.0)
+                )), 0.0)) * 86400.0 AS idle_secs
            FROM sessions s
            LEFT JOIN (
                SELECT session_id, MAX(julianday(created_at)) AS last_msg

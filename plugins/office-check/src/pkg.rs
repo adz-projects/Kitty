@@ -59,15 +59,18 @@ impl Package {
                 continue;
             }
             let name = entry.name().trim_start_matches('/').replace('\\', "/");
-            if entry.size() > MAX_PART_BYTES || total + entry.size() > MAX_TOTAL_BYTES {
+            if entry.size() > MAX_PART_BYTES
+                || total.saturating_add(entry.size()) > MAX_TOTAL_BYTES
+            {
                 return Err(Problem::new(
                     Severity::Check,
                     name,
                     "this part is too large to check",
                 ));
             }
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            if let Err(e) = (&mut entry).take(MAX_PART_BYTES).read_to_end(&mut buf) {
+            let cap = (entry.size() as usize).min(1024 * 1024);
+            let mut buf = Vec::with_capacity(cap);
+            if let Err(e) = (&mut entry).take(MAX_PART_BYTES + 1).read_to_end(&mut buf) {
                 problems.push(Problem::new(
                     Severity::Breaks,
                     name,
@@ -75,7 +78,16 @@ impl Package {
                 ));
                 continue;
             }
-            total += buf.len() as u64;
+            if buf.len() as u64 > MAX_PART_BYTES
+                || total.saturating_add(buf.len() as u64) > MAX_TOTAL_BYTES
+            {
+                return Err(Problem::new(
+                    Severity::Check,
+                    name,
+                    "this part is too large to check",
+                ));
+            }
+            total = total.saturating_add(buf.len() as u64);
             parts.insert(name, buf);
         }
         let mut pkg = Package {
@@ -167,7 +179,9 @@ impl Package {
             problems.push(p);
             return None;
         }
-        match xml::parse(bytes) {
+        let decoded = decode_utf16_if_bom(bytes);
+        let xml_bytes = decoded.as_deref().unwrap_or(bytes);
+        match xml::parse(xml_bytes) {
             Ok(n) => Some(n),
             Err(e) => {
                 problems.push(
@@ -189,12 +203,16 @@ impl Package {
             }
             if let Some(p) = encoding_problem(name, bytes) {
                 problems.push(p);
-            } else if let Err(e) = xml::parse(bytes) {
-                problems.push(Problem::new(
-                    Severity::Breaks,
-                    name.clone(),
-                    format!("not well-formed XML: {e}"),
-                ));
+            } else {
+                let decoded = decode_utf16_if_bom(bytes);
+                let xml_bytes = decoded.as_deref().unwrap_or(bytes);
+                if let Err(e) = xml::parse(xml_bytes) {
+                    problems.push(Problem::new(
+                        Severity::Breaks,
+                        name.clone(),
+                        format!("not well-formed XML: {e}"),
+                    ));
+                }
             }
         }
     }
@@ -286,8 +304,60 @@ fn encoding_problem(name: &str, bytes: &[u8]) -> Option<Problem> {
     )
 }
 
+fn decode_utf16_if_bom(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (rest, le) = if let Some(r) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        (r, true)
+    } else if let Some(r) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        (r, false)
+    } else {
+        return None;
+    };
+    let units = rest.chunks_exact(2).map(|c| {
+        if le {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    let text: String = char::decode_utf16(units)
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+    Some(text.into_bytes())
+}
+
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Resolves a relationship target against the source part's folder.
 fn resolve(dir: &str, target: &str) -> String {
+    let target = percent_decode(target);
     let joined = if let Some(abs) = target.strip_prefix('/') {
         abs.to_string()
     } else {
@@ -326,5 +396,9 @@ mod tests {
             "xl/tables/table1.xml"
         );
         assert_eq!(resolve("xl/", "/xl/styles.xml"), "xl/styles.xml");
+        assert_eq!(
+            resolve("xl/", "media/my%20image.png"),
+            "xl/media/my image.png"
+        );
     }
 }

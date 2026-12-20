@@ -125,34 +125,42 @@ fn sheet(bytes: &[u8]) -> Option<Vec<u8>> {
     // The cell being collected: its events until it closes.
     let mut cell: Option<Vec<Event<'static>>> = None;
     loop {
-        let ev = reader.read_event_into(&mut buf).ok()?.into_owned();
-        match &ev {
+        let ev = reader.read_event_into(&mut buf).ok()?;
+        match ev {
             Event::Eof => break,
             Event::Decl(_) => {
-                writer.write_event(ev.clone()).ok()?;
+                writer.write_event(ev).ok()?;
             }
-            Event::Start(e) | Event::Empty(e) => {
+            Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_start = matches!(ev, Event::Start(_));
-                let name = e.name();
-                let local = xml::local(std::str::from_utf8(name.as_ref()).unwrap_or(""));
+                let local_is_kept_root = depth == 1 && {
+                    let name = e.name();
+                    let local = xml::local(std::str::from_utf8(name.as_ref()).unwrap_or(""));
+                    matches!(local, "sheetData" | "tableParts")
+                };
+                let is_cell = depth == 3 && {
+                    let name = e.name();
+                    let local = xml::local(std::str::from_utf8(name.as_ref()).unwrap_or(""));
+                    local == "c"
+                };
                 if depth == 0 {
-                    writer.write_event(ev.clone()).ok()?;
+                    writer.write_event(ev).ok()?;
                 } else if depth == 1 {
-                    keeping = matches!(local, "sheetData" | "tableParts");
+                    keeping = local_is_kept_root;
                     if keeping {
-                        writer.write_event(ev.clone()).ok()?;
+                        writer.write_event(ev).ok()?;
                     }
                 } else if keeping {
                     if let Some(c) = cell.as_mut() {
-                        c.push(ev.clone());
-                    } else if local == "c" && depth == 3 {
+                        c.push(ev.into_owned());
+                    } else if is_cell {
                         if is_start {
-                            cell = Some(vec![ev.clone()]);
+                            cell = Some(vec![ev.into_owned()]);
                         } else {
-                            write_cell(&mut writer, vec![ev.clone()])?;
+                            write_cell(&mut writer, vec![ev.into_owned()])?;
                         }
                     } else {
-                        writer.write_event(ev.clone()).ok()?;
+                        writer.write_event(ev).ok()?;
                     }
                 }
                 if is_start {
@@ -162,22 +170,25 @@ fn sheet(bytes: &[u8]) -> Option<Vec<u8>> {
                     keeping = false;
                 }
             }
-            Event::End(e) => {
+            Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                let name = e.name();
-                let local = xml::local(std::str::from_utf8(name.as_ref()).unwrap_or(""));
+                let is_cell = depth == 3 && {
+                    let name = e.name();
+                    let local = xml::local(std::str::from_utf8(name.as_ref()).unwrap_or(""));
+                    local == "c"
+                };
                 if depth == 0 {
-                    writer.write_event(ev.clone()).ok()?;
+                    writer.write_event(ev).ok()?;
                 } else if keeping {
                     if let Some(mut c) = cell.take() {
-                        c.push(ev.clone());
-                        if local == "c" && depth == 3 {
+                        c.push(ev.into_owned());
+                        if is_cell {
                             write_cell(&mut writer, c)?;
                         } else {
                             cell = Some(c);
                         }
                     } else {
-                        writer.write_event(ev.clone()).ok()?;
+                        writer.write_event(ev).ok()?;
                     }
                 }
                 if depth == 1 {
@@ -187,9 +198,9 @@ fn sheet(bytes: &[u8]) -> Option<Vec<u8>> {
             _ => {
                 if keeping {
                     if let Some(c) = cell.as_mut() {
-                        c.push(ev.clone());
+                        c.push(ev.into_owned());
                     } else {
-                        writer.write_event(ev.clone()).ok()?;
+                        writer.write_event(ev).ok()?;
                     }
                 }
             }
@@ -210,10 +221,11 @@ fn write_cell(writer: &mut Writer<Vec<u8>>, events: Vec<Event<'static>>) -> Opti
         .flatten()
         .find(|a| a.key.as_ref() == b"t")
         .map(|a| String::from_utf8_lossy(&a.value).into_owned());
+    let is_local_name = |raw: &[u8], wanted: &str| {
+        xml::local(std::str::from_utf8(raw).unwrap_or("")) == wanted
+    };
     let has_formula = events.iter().any(|e| match e {
-        Event::Start(s) | Event::Empty(s) => {
-            xml::local(std::str::from_utf8(s.name().as_ref()).unwrap_or("")) == "f"
-        }
+        Event::Start(s) | Event::Empty(s) => is_local_name(s.name().as_ref(), "f"),
         _ => false,
     });
     // The text of <v>.
@@ -221,8 +233,8 @@ fn write_cell(writer: &mut Writer<Vec<u8>>, events: Vec<Event<'static>>) -> Opti
     let mut in_v = false;
     for e in &events {
         match e {
-            Event::Start(s) if s.name().as_ref() == b"v" => in_v = true,
-            Event::End(s) if s.name().as_ref() == b"v" => in_v = false,
+            Event::Start(s) if is_local_name(s.name().as_ref(), "v") => in_v = true,
+            Event::End(s) if is_local_name(s.name().as_ref(), "v") => in_v = false,
             Event::Text(x) if in_v => {
                 v.push_str(&x.decode().map(|c| c.into_owned()).unwrap_or_default())
             }
@@ -295,15 +307,15 @@ fn write_cell(writer: &mut Writer<Vec<u8>>, events: Vec<Event<'static>>) -> Opti
                 let mut skip = 0usize;
                 for e in events.into_iter().skip(1) {
                     match &e {
-                        Event::Start(x) if x.name().as_ref() == b"v" => {
+                        Event::Start(x) if is_local_name(x.name().as_ref(), "v") => {
                             skip += 1;
                             continue;
                         }
-                        Event::End(x) if x.name().as_ref() == b"v" => {
+                        Event::End(x) if is_local_name(x.name().as_ref(), "v") => {
                             skip = skip.saturating_sub(1);
                             continue;
                         }
-                        Event::Empty(x) if x.name().as_ref() == b"v" => continue,
+                        Event::Empty(x) if is_local_name(x.name().as_ref(), "v") => continue,
                         _ if skip > 0 => continue,
                         _ => {}
                     }
@@ -349,11 +361,22 @@ fn write_cell(writer: &mut Writer<Vec<u8>>, events: Vec<Event<'static>>) -> Opti
 pub(crate) fn date_serial(s: &str) -> Option<f64> {
     let s = s.trim();
     let (date, time) = s.split_once('T').unwrap_or((s, ""));
-    let mut d = date.splitn(3, '-');
-    let y: i64 = d.next()?.parse().ok()?;
-    let m: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+    let mut parts_d = date.split('-');
+    let y: i64 = parts_d.next()?.parse().ok()?;
+    let m: i64 = parts_d.next()?.parse().ok()?;
+    let day: i64 = parts_d.next()?.parse().ok()?;
+    if parts_d.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || y < 1900 {
         return None;
     }
     // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
@@ -366,12 +389,26 @@ pub(crate) fn date_serial(s: &str) -> Option<f64> {
     let unix_days = era * 146_097 + doe - 719_468;
     // 1899-12-30 is 25569 days before 1970-01-01.
     let mut serial = (unix_days + 25_569) as f64;
+    // Excel's 1900 leap-year bug: dates before 1900-03-01 are numbered 1..=59.
+    if serial < 61.0 {
+        serial -= 1.0;
+    }
+    if serial < 1.0 {
+        return None;
+    }
     if !time.is_empty() {
         let t = time.trim_end_matches('Z');
         let mut parts = t.split(':');
         let h: f64 = parts.next()?.parse().ok()?;
         let mi: f64 = parts.next().unwrap_or("0").parse().ok()?;
         let sec: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        if parts.next().is_some()
+            || !(0.0..24.0).contains(&h)
+            || !(0.0..60.0).contains(&mi)
+            || !(0.0..60.0).contains(&sec)
+        {
+            return None;
+        }
         serial += (h * 3600.0 + mi * 60.0 + sec) / 86_400.0;
     }
     Some(serial)

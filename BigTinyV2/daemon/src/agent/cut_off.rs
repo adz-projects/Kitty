@@ -99,8 +99,27 @@ pub fn cut_off_message(tool_name: &str, received_chars: usize, exists: bool) -> 
 }
 
 /// What is appended to a kept call's result.
-pub fn kept_note(received_chars: usize, saved_chars: usize, last_line: &str) -> String {
+pub fn kept_note(
+    received_chars: usize,
+    saved_chars: usize,
+    last_line: &str,
+    content_closed: bool,
+    ends_with_newline: bool,
+) -> String {
     let last: String = last_line.chars().take(200).collect();
+    if content_closed {
+        let trailing = if ends_with_newline {
+            " (ends with a newline)"
+        } else {
+            " (no trailing newline)"
+        };
+        return format!(
+            "[This call was cut off by the output limit after {received_chars} characters, after \
+             `content` had already closed. All {saved_chars} characters of `content` were saved, \
+             ending with {last:?}{trailing}. Check whether the file is already complete before \
+             appending anything more.]"
+        );
+    }
     format!(
         "[This call was cut off by the output limit after {received_chars} characters, so only \
          its first part arrived. That part was saved: {saved_chars} characters, ending with the \
@@ -151,7 +170,13 @@ pub fn resolve(
         exists = tool_name == "lean_file_write" && check_path.exists();
         if !exists && !path.starts_with('~') {
             *tool_args = args;
-            return Some(kept_note(received, kept.saved_chars, &kept.last_line));
+            return Some(kept_note(
+                received,
+                kept.saved_chars,
+                &kept.last_line,
+                kept.content_closed,
+                kept.ends_with_newline,
+            ));
         }
     }
     *tool_args = json!({ "__error": cut_off_message(tool_name, received, exists) });
@@ -164,6 +189,8 @@ pub struct Kept {
     pub args: Value,
     pub saved_chars: usize,
     pub last_line: String,
+    pub content_closed: bool,
+    pub ends_with_newline: bool,
 }
 
 /// The arguments of a cut-off `tool_name` call, if it is one of the
@@ -177,8 +204,9 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
     // Salvage when cut inside `content`, OR when `content` closed and only the
     // trailing brace/whitespace was cut off (do not discard a whole 20k write
     // for a single missing `}`).
-    let cut_ok = parsed.cut_in.as_deref() == Some("content") || parsed.cut_in.is_none();
-    if !cut_ok {
+    let content_closed = parsed.cut_in.is_none();
+    let cut_ok = parsed.cut_in.as_deref() == Some("content") || content_closed;
+    if !cut_ok || parsed.trailing_unparsed {
         return None;
     }
     let path = parsed.fields.get("path")?.as_str()?.trim();
@@ -188,7 +216,7 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
     let content = parsed.fields.get("content")?.as_str()?;
     // If `content` closed completely, keep all of it; otherwise trim to the
     // last complete line so mid-word/leading-`\n` fragments are never saved.
-    let kept = if parsed.cut_in.is_none() {
+    let kept = if content_closed {
         content.to_string()
     } else {
         match content.rfind('\n') {
@@ -199,6 +227,7 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
     if kept.trim().is_empty() {
         return None;
     }
+    let ends_with_newline = kept.ends_with('\n');
     let last_line = kept
         .trim_end_matches(['\r', '\n'])
         .rsplit('\n')
@@ -213,6 +242,8 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
         args: Value::Object(args),
         saved_chars,
         last_line,
+        content_closed,
+        ends_with_newline,
     })
 }
 
@@ -221,6 +252,9 @@ pub fn salvage(tool_name: &str, raw: &str) -> Option<Kept> {
 struct Prefix {
     fields: Map<String, Value>,
     cut_in: Option<String>,
+    /// True if another field started after `content` and did not finish
+    /// (e.g. `"dry_run": tr`), so salvaging might ignore an intended option.
+    trailing_unparsed: bool,
 }
 
 /// Read `raw`, an object's JSON cut off somewhere, as far as it goes.
@@ -234,6 +268,7 @@ fn parse_prefix(raw: &str) -> Option<Prefix> {
     let mut out = Prefix {
         fields: Map::new(),
         cut_in: None,
+        trailing_unparsed: false,
     };
     loop {
         i = skip_ws(b, i);
@@ -244,19 +279,27 @@ fn parse_prefix(raw: &str) -> Option<Prefix> {
                 continue;
             }
             Some(b'"') => {}
-            Some(_) => return Some(out),
+            Some(_) => {
+                out.trailing_unparsed = true;
+                return Some(out);
+            }
         }
         let (key, next, closed) = read_string(raw, i + 1);
         if !closed {
+            out.trailing_unparsed = out.fields.contains_key("content");
             return Some(out);
         }
         i = skip_ws(b, next);
         if b.get(i) != Some(&b':') {
+            out.trailing_unparsed = out.fields.contains_key("content");
             return Some(out);
         }
         i = skip_ws(b, i + 1);
         match b.get(i) {
-            None => return Some(out),
+            None => {
+                out.trailing_unparsed = out.fields.contains_key("content");
+                return Some(out);
+            }
             Some(b'"') => {
                 let (value, next, closed) = read_string(raw, i + 1);
                 out.fields.insert(key.clone(), Value::String(value));
@@ -274,6 +317,7 @@ fn parse_prefix(raw: &str) -> Option<Prefix> {
                         i += values.byte_offset();
                         // A bare number at the very end may itself be cut.
                         if i >= b.len() && v.is_number() {
+                            out.trailing_unparsed = out.fields.contains_key("content");
                             return Some(out);
                         }
                         out.fields.insert(key, v);
@@ -330,10 +374,29 @@ fn read_string(raw: &str, start: usize) -> (String, usize, bool) {
                     out.push(e);
                     continue;
                 }
-                let hex: String = (0..4)
-                    .filter_map(|_| chars.next().map(|(_, h)| h))
-                    .collect();
+                let mut hex = String::with_capacity(4);
+                let mut hit_delim = false;
+                for _ in 0..4 {
+                    match chars.peek().copied() {
+                        Some((_, '"')) | Some((_, '\\')) => {
+                            hit_delim = true;
+                            break;
+                        }
+                        Some((_, h)) => {
+                            hex.push(h);
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
                 if hex.len() < 4 {
+                    if hit_delim {
+                        pending_high = None;
+                        out.push('\\');
+                        out.push('u');
+                        out.push_str(&hex);
+                        continue;
+                    }
                     break;
                 }
                 let Ok(unit) = u16::from_str_radix(&hex, 16) else {

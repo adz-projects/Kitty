@@ -165,22 +165,29 @@ fn description_for(os: shell_policy::Os, path: Option<&str>) -> String {
     let (shell, joins, extra) = match os {
         Os::Windows => (
             "cmd",
-            "&, |, <, >, ^ or %",
+            "&, |, <, >, ^, %, unquoted , ; =, or link-following flags (-L, -H, -R, -l)",
             " PowerShell: powershell -NoProfile -Command \"...\".",
         ),
-        Os::Unix => ("sh", ";, &, |, <, >, $, ` or parentheses", ""),
+        Os::Unix => (
+            "sh",
+            ";, &, |, <, >, $, `, parentheses, or link-following flags (-L, -H, -R, -l)",
+            "",
+        ),
     };
     format!(
         "Use for: running a command in {shell} and seeing its output, cut short if long. These \
          commands only read, and need no approval while they stay in the chat's folders: \
          {reads_text}; use one of them on its own, without {joins}.\n\
-         Not for: reading or editing a file's contents (lean_file_read and the replace tools \
-         number lines and keep the file's encoding), calculations (execute_math_python), or \
-         downloading a URL (use lean_web_scrape with path). Anything other than the reads above \
-         counts as a change and asks first when it reaches outside the chat's folders.\n\
+         Not for: reading or editing a text file (lean_file_read and the replace tools number \
+         lines and keep its encoding); making or converting .xlsx or .docx files by script, COM \
+         or XML (lean_excel_write, lean_word_write_doc: group \"office\"); reading .pdf, .docx \
+         or .xlsx files (their readers); charts or tables in the chat (generate_accessible_*); \
+         calculations (execute_math_python); or downloading a URL (lean_web_scrape with path). \
+         Anything but the reads above is a change, and asks first when it reaches outside the \
+         chat's folders.\n\
          How: pass `command`; it runs in the chat's folder unless `cwd` says otherwise, for up to \
-         `timeout_secs` (30 by default, 300 at most). Save scripts and test files in work/, not \
-         outputs/, which holds only what the user asked for.{extra}"
+         `timeout_secs` (30 by default, 300 at most). Scripts and test files go in work/, never \
+         outputs/.{extra}"
     )
 }
 
@@ -424,7 +431,10 @@ fn finish(output: std::process::Output, capture_truncated: bool) -> String {
         let (stdout_lines, _) = format_lines(&stdout_raw, SHELL_KEEP_TAIL, 0, SHELL_KEEP_TAIL);
         let (stdout, _) = cap_chars(&stdout_lines);
         let combined = match (stdout.is_empty(), stderr.is_empty()) {
-            (false, false) => format!("{stderr}\n\n[stdout]\n{stdout}"),
+            (false, false) => {
+                let (c, _) = cap_chars(&format!("{stderr}\n\n[stdout]\n{stdout}"));
+                c
+            }
             (false, true) => stdout,
             (true, false) => stderr,
             (true, true) => String::new(),
@@ -454,12 +464,9 @@ fn finish(output: std::process::Output, capture_truncated: bool) -> String {
         }
     }
 
-    success_response(
-        json!(final_output),
-        None,
-        truncated,
-        Some(json!({"returncode": returncode})),
-    )
+    // No `{"returncode": 0}`: a success always exited 0, and a failure is
+    // the SHELL_NONZERO error above, which names its code.
+    success_response(json!(final_output), None, truncated, None)
 }
 
 /// Where a failing script says it failed — the last frame of a Python
@@ -476,12 +483,12 @@ fn failing_script_line(stderr: &str) -> Option<String> {
                 let lower = file.to_ascii_lowercase().replace('\\', "/");
                 let library = lower.contains("site-packages")
                     || lower.contains("/lib/python")
-                    || lower.contains("/python3")
+                    || lower.contains("/python3.")
+                    || lower.contains("/python3/")
                     || lower.starts_with('<');
                 if let Some(n) = tail
-                    .trim_start_matches(", line ")
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()
+                    .strip_prefix(", line ")
+                    .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
                     .and_then(|d| d.parse().ok())
                 {
                     if !library {

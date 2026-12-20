@@ -43,6 +43,8 @@ pub fn check(formula: &str) -> Result<(), String> {
     let mut i = 0usize;
     let mut stack: Vec<Paren> = Vec::new();
     let mut expect_operand = true;
+    let mut after_operator = false;
+    let mut last_close_paren = false;
     let mut prev: Option<Operand> = None;
     let mut spaced = false;
 
@@ -89,6 +91,8 @@ pub fn check(formula: &str) -> Result<(), String> {
                     adjacent(Operand::Literal, prev, was_spaced, &context(start))?;
                 }
                 expect_operand = false;
+                after_operator = false;
+                last_close_paren = false;
                 prev = Some(Operand::Literal);
             }
             '\'' => {
@@ -125,6 +129,8 @@ pub fn check(formula: &str) -> Result<(), String> {
                     adjacent(kind, prev, was_spaced, &context(start))?;
                 }
                 expect_operand = false;
+                after_operator = false;
+                last_close_paren = false;
                 prev = Some(kind);
             }
             '[' => {
@@ -149,6 +155,8 @@ pub fn check(formula: &str) -> Result<(), String> {
                     adjacent(Operand::Ref, prev, was_spaced, &context(start))?;
                 }
                 expect_operand = false;
+                after_operator = false;
+                last_close_paren = false;
                 prev = Some(Operand::Ref);
             }
             '{' => {
@@ -193,10 +201,13 @@ pub fn check(formula: &str) -> Result<(), String> {
                     adjacent(Operand::Literal, prev, was_spaced, &context(start))?;
                 }
                 expect_operand = false;
+                after_operator = false;
+                last_close_paren = false;
                 prev = Some(Operand::Literal);
             }
             '(' => {
-                if !expect_operand {
+                // Allow `LAMBDA(...)(arg)` call chaining immediately after `)`.
+                if !expect_operand && !last_close_paren {
                     adjacent(Operand::Ref, prev, was_spaced, &context(i))?;
                 }
                 stack.push(Paren::Group);
@@ -204,9 +215,14 @@ pub fn check(formula: &str) -> Result<(), String> {
                     return Err(format!("nested deeper than Excel's {MAX_DEPTH} levels"));
                 }
                 expect_operand = true;
+                after_operator = false;
+                last_close_paren = false;
                 i += 1;
             }
             ')' => {
+                if after_operator {
+                    return Err(format!("nothing after the operator before \")\": {}", context(i)));
+                }
                 match stack.pop() {
                     None => return Err(format!("a \")\" with no \"(\" before it: {}", context(i))),
                     Some(Paren::Group) if expect_operand => {
@@ -215,10 +231,15 @@ pub fn check(formula: &str) -> Result<(), String> {
                     _ => {}
                 }
                 expect_operand = false;
+                after_operator = false;
+                last_close_paren = true;
                 prev = Some(Operand::Ref);
                 i += 1;
             }
             ',' => {
+                if after_operator {
+                    return Err(format!("nothing after the operator before \",\": {}", context(i)));
+                }
                 match stack.last() {
                     Some(Paren::Call) => {}
                     Some(Paren::Group) if !expect_operand => {}
@@ -233,17 +254,23 @@ pub fn check(formula: &str) -> Result<(), String> {
                     }
                 }
                 expect_operand = true;
+                after_operator = false;
+                last_close_paren = false;
                 i += 1;
             }
             '+' | '-' => {
-                // Binary, or a sign.
+                // Binary, or a unary sign (Excel allows e.g. `=A1*-1` and `=1--2`).
                 expect_operand = true;
+                after_operator = true;
+                last_close_paren = false;
                 i += 1;
             }
             '@' => {
                 if !expect_operand {
                     return Err(format!("\"@\" after a value: {}", context(i)));
                 }
+                after_operator = false;
+                last_close_paren = false;
                 i += 1;
             }
             '*' | '/' | '^' | '&' | '=' | '<' | '>' | ':' => {
@@ -257,12 +284,16 @@ pub fn check(formula: &str) -> Result<(), String> {
                     i += 1;
                 }
                 expect_operand = true;
+                after_operator = true;
+                last_close_paren = false;
                 i += 1;
             }
             '%' => {
                 if expect_operand {
                     return Err(format!("\"%\" with nothing before it: {}", context(i)));
                 }
+                after_operator = false;
+                last_close_paren = false;
                 i += 1;
             }
             c if is_word_char(c) || c.is_ascii_digit() => {
@@ -273,7 +304,8 @@ pub fn check(formula: &str) -> Result<(), String> {
                 }
                 let text: String = chars[i..i + len].iter().collect();
                 i += len;
-                if chars.get(i) == Some(&'(') && kind == Operand::Ref && !text.contains('$') {
+                let is_bool_fn = text.eq_ignore_ascii_case("TRUE") || text.eq_ignore_ascii_case("FALSE");
+                if chars.get(i) == Some(&'(') && (kind == Operand::Ref || is_bool_fn) && !text.contains('$') {
                     // A function call.
                     if !expect_operand {
                         adjacent(Operand::Ref, prev, was_spaced, &context(start))?;
@@ -284,9 +316,13 @@ pub fn check(formula: &str) -> Result<(), String> {
                     }
                     i += 1;
                     expect_operand = true;
+                    after_operator = false;
+                    last_close_paren = false;
                     // f() and f(a,,b): an argument may be empty.
                     continue;
                 }
+                after_operator = false;
+                last_close_paren = false;
                 let kind = if chars.get(i) == Some(&'!') {
                     // Sheet!A1
                     i += 1;

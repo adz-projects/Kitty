@@ -185,10 +185,23 @@ pub fn parse(xml: &[u8]) -> Result<Node, String> {
                         .push(Child::Text(String::from_utf8_lossy(&t).into_owned()));
                 }
             }
-            // An entity such as `&amp;` stands for one character.
-            Ok(Event::GeneralRef(_)) => {
+            // Decode entity and numeric character references (`&lt;`, `&#60;`, etc.).
+            Ok(Event::GeneralRef(r)) => {
                 if let Some(top) = stack.last_mut() {
-                    top.children.push(Child::Text("&".into()));
+                    let s = r
+                        .resolve_char_ref()
+                        .ok()
+                        .flatten()
+                        .map(String::from)
+                        .unwrap_or_else(|| match r.decode().as_deref() {
+                            Ok("amp") => "&".into(),
+                            Ok("lt") => "<".into(),
+                            Ok("gt") => ">".into(),
+                            Ok("quot") => "\"".into(),
+                            Ok("apos") => "'".into(),
+                            _ => "&".into(),
+                        });
+                    top.children.push(Child::Text(s));
                 }
             }
             Ok(Event::Eof) => break,

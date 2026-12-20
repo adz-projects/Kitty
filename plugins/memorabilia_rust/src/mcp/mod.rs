@@ -136,7 +136,7 @@ impl MemorabiliaServer {
     /// Search the app's active memory for items relevant to a query.
     #[tool(
         name = "memorabilia_search",
-        description = "Use for: searching stored factual memory (claims learned from documents in earlier chats) for items relevant to a query: ranked items with their item_id, claim, confidence and citation.\nNot for: the web (lean_web_search), the chat's own files, or beliefs about the user.\nHow: pass `query`; page with `offset` and `limit`. Read an item's full supporting evidence with memorabilia_read_item."
+        description = "Use for: searching stored factual memory (claims learned from documents in earlier chats) for items relevant to a query: ranked items with their item_id, claim, confidence and citation.\nNot for: the web (lean_web_search), the chat's own files (lean_analyze_workspace, lean_file_read), or beliefs about the user (no search tool exists for those).\nHow: pass `query`; page with `offset` and `limit`. Read an item's full supporting evidence with memorabilia_read_item."
     )]
     pub async fn memorabilia_search(&self, Parameters(req): Parameters<SearchRequest>) -> String {
         let query = req.query.trim();

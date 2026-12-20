@@ -229,7 +229,7 @@ pub(crate) async fn apply_approval_policy(app: &AppHandle) {
         "protected_paths": approvals::kitty_protected_paths(),
     });
     if let Err(e) = client.put_json("/api/apps/me/approval-policy", &body).await {
-        tracing::debug!("approval policy not applied (older engine?): {e}");
+        tracing::warn!("approval policy not applied (engine may be restarting or older): {e}");
     }
 }
 
@@ -336,12 +336,25 @@ async fn on_pause(
         && !shell_needs_person
         && approvals::can_always_allow_call(&tool_name, &tool_args);
     // A shell command Kitty would allow on its own gets a second opinion from
-    // the decision model, when there is one. Escalation only: a flagged
-    // command goes to a person; anything else is decided as before.
-    if decision == Decision::Allow {
-        if let Some(command) = tool_args.get("command").and_then(|c| c.as_str()) {
-            if let Some(warning) = screen_shell_command(app, command).await {
-                decision = Decision::Prompt { warning };
+    // the decision model, when there is one. Escalation only: skip when the
+    // engine already paused/escalated it, or when shell-policy already proved
+    // it is a single allowlisted read command inside scope.
+    if decision == Decision::Allow && !escalated {
+        let safe_read = approvals::SHELL_TOOLS.contains(&tool_name.as_str())
+            && session.grants.as_ref().is_some_and(|grants| {
+                let j = approvals::judge_shell(
+                    &tool_args,
+                    grants,
+                    read_anywhere(app),
+                    &approvals::kitty_protected_paths(),
+                );
+                j.kind == shell_policy::Kind::Read && !j.needs_person()
+            });
+        if !safe_read {
+            if let Some(command) = tool_args.get("command").and_then(|c| c.as_str()) {
+                if let Some(warning) = screen_shell_command(app, command).await {
+                    decision = Decision::Prompt { warning };
+                }
             }
         }
     }

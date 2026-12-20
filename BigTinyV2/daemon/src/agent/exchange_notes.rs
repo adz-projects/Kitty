@@ -2100,7 +2100,11 @@ mod fixtures {
             "Start the Postgres service, then rerun the migration."
         ));
         assert!(same_topic("spelling, word limit", "spelling"));
-        assert!(same_topic("length limit", "length"));
+        // Exact parts only (see `same_topic`): a generic word must not
+        // replace an unrelated entry that merely contains it.
+        assert!(!same_topic("length limit", "length"));
+        assert!(!same_topic("output formatting", "formatting"));
+        assert!(same_topic("tone; length limit", "length limit"));
         assert!(!same_topic("database", "spelling"));
         assert!(!same_topic("", "spelling"));
         let facts = self_descriptions(

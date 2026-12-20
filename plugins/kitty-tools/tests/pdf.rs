@@ -216,7 +216,7 @@ print("OK")
     assert_eq!(pages.len(), 5, "the last five pages must be reachable");
     assert!(pages[0].as_str().unwrap().contains("--- Page 101 ---"));
     assert!(pages[4].as_str().unwrap().contains("--- Page 105 ---"));
-    assert_eq!(tail["metadata"]["has_more"], false);
+    assert!(tail["metadata"].get("has_more").is_none());
 
     // An unchanged file keeps its handle across reads.
     let again = parse(&pdf_read_text(&ps, None, None, None, 0));
