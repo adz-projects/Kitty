@@ -102,6 +102,26 @@ pub struct Pages {
     pub page_size: String,
 }
 
+impl Pages {
+    /// The estimate as a model should read it: a range, and that the count
+    /// is not worth reworking a document for. In the A/B benchmark a run
+    /// rewrote its document 11 times chasing a fraction of a page.
+    pub fn describe(&self) -> String {
+        let margin = (self.estimate * 0.15).max(0.5);
+        let lo = (self.estimate - margin).round().max(1.0) as u64;
+        let hi = (self.estimate + margin).round().max(1.0) as u64;
+        let range = if lo == hi {
+            format!("Word will likely show {lo}")
+        } else {
+            format!("Word will likely show {lo} to {hi}")
+        };
+        format!(
+            "about {} pages, an estimate ({range}; {} words, {}). Change the document for its length only when it is clearly outside a limit you were given, not to move the estimate by a fraction of a page",
+            self.estimate, self.words, self.page_size
+        )
+    }
+}
+
 /// One cell's computed value, as asked for with `Options::cells`.
 #[derive(Debug, Clone, Serialize)]
 pub struct CellValue {
@@ -205,6 +225,18 @@ fn finish(report: &mut Report) {
     if report.problems.len() > MAX_LISTED {
         report.more_problems += report.problems.len() - MAX_LISTED;
         report.problems.truncate(MAX_LISTED);
+    }
+    // A workbook part that is not well-formed XML is past repair: both
+    // seen in the A/B benchmark (a stray quote in styles.xml, two row
+    // attributes run together) were refused outright.
+    if report.kind == "xlsx"
+        && report.opens == "yes"
+        && report
+            .problems
+            .iter()
+            .any(|p| p.severity == Severity::Breaks && p.what.starts_with("not well-formed XML"))
+    {
+        report.opens = "no";
     }
     if report.opens == "yes"
         && report

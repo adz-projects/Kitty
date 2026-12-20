@@ -303,20 +303,66 @@ fn coerce_scalar(schema: &Value, text: &str) -> Option<Value> {
     None
 }
 
+/// A list or object the model sent as JSON text (`"sheets": "[{...}]"`),
+/// parsed, when the schema wants that and not a string. Qwen does this with
+/// large arguments; in the A/B benchmark one such call failed validation,
+/// was echoed back whole, and ended the turn at the context limit.
+fn coerce_json_text(schema: &Value, text: &str) -> Option<Value> {
+    let types = schema_types(schema);
+    if types.iter().any(|t| t == "string") {
+        return None;
+    }
+    let t = text.trim();
+    let wanted = if t.starts_with('[') {
+        "array"
+    } else if t.starts_with('{') {
+        "object"
+    } else {
+        return None;
+    };
+    if !types.iter().any(|ty| ty == wanted) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(t).ok()?;
+    (v.is_array() == (wanted == "array") && (v.is_array() || v.is_object())).then_some(v)
+}
+
 /// Coerce `value` toward `schema` in place: object properties and array
 /// items are walked, and a string where the schema wants a number, an
 /// integer or a boolean is converted when it reads cleanly as one. Returns
 /// whether anything changed.
 fn coerce_value(schema: &Value, value: &mut Value) -> bool {
     match value {
-        Value::String(s) => match coerce_scalar(schema, s) {
-            Some(v) => {
+        Value::String(s) => {
+            if let Some(mut v) = coerce_json_text(schema, s) {
+                coerce_value(schema, &mut v);
                 *value = v;
-                true
+                return true;
             }
-            None => false,
-        },
+            match coerce_scalar(schema, s) {
+                Some(v) => {
+                    *value = v;
+                    true
+                }
+                None => false,
+            }
+        }
         Value::Object(map) => {
+            // A step or item the schema wants as text, sent as a record
+            // (`{"text": "Draft the summary", "done": false}`): its text.
+            // Qwen does this with plan steps, and every such call failed.
+            let types = schema_types(schema);
+            if !types.is_empty() && types.iter().all(|t| t == "string" || t == "null") {
+                let text = ["text", "step", "description", "title", "content", "task", "name"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(Value::as_str))
+                    .map(str::to_string);
+                if let Some(t) = text {
+                    *value = Value::String(t);
+                    return true;
+                }
+                return false;
+            }
             let Some(Value::Object(props)) = schema.get("properties") else {
                 return false;
             };
@@ -383,9 +429,22 @@ pub fn validate_tool_args(tool: &ToolDefinition, args: &Value) -> Result<(), Str
             } else {
                 path
             };
-            Err(format!("{path} -> {e}"))
+            Err(format!("{path} -> {}", clip_middle(&e.to_string(), 400)))
         }
     }
+}
+
+/// The validator's message quotes the offending value whole, which for a
+/// large argument is the whole argument again; keep its start and its end
+/// (where the reason is, e.g. `is not of type "array"`).
+fn clip_middle(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max / 2).collect();
+    let tail: String = text.chars().skip(n - max / 2).collect();
+    format!("{head} … ({} characters left out) … {tail}", n - max)
 }
 
 #[cfg(test)]
@@ -465,6 +524,44 @@ mod tests {
         assert!(out.contains("hello"));
         assert!(out.contains("file:///x"));
         assert!(out.contains("bare string"));
+    }
+
+    #[test]
+    fn lists_and_objects_sent_as_json_text_are_parsed() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {
+                "sheets": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+                "opts": {"type": ["object", "null"]},
+                "note": {"type": "string"}
+            }
+        }));
+        let args = json!({"sheets": "[{\"n\": \"3\"}]", "opts": " {\"a\": 1}", "note": "[1]"});
+        let fixed = coerce_tool_args(&tool, &args).expect("converted");
+        assert_eq!(fixed, json!({"sheets": [{"n": 3}], "opts": {"a": 1}, "note": "[1]"}));
+        // Not JSON, or the wrong shape: left for validation to refuse.
+        assert!(coerce_tool_args(&tool, &json!({"sheets": "[oops"})).is_none());
+        assert!(coerce_tool_args(&tool, &json!({"sheets": "{\"a\": 1}"})).is_none());
+    }
+
+    #[test]
+    fn a_record_where_text_is_wanted_gives_its_text() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"steps": {"type": ["array", "null"], "items": {"type": "string"}}}
+        }));
+        let args = json!({"steps": [{"text": "Read the data", "done": true}, "Write it up", {"i": 2, "description": "Check"}]});
+        let fixed = coerce_tool_args(&tool, &args).expect("converted");
+        assert_eq!(fixed, json!({"steps": ["Read the data", "Write it up", "Check"]}));
+        assert!(coerce_tool_args(&tool, &json!({"steps": [{"i": 1}]})).is_none());
+    }
+
+    #[test]
+    fn a_long_invalid_argument_is_not_echoed_whole() {
+        let tool = tool_with(json!({"type": "object", "properties": {"rows": {"type": "array"}}}));
+        let err = validate_tool_args(&tool, &json!({"rows": "x".repeat(30_000)})).unwrap_err();
+        assert!(err.len() < 600, "{}", err.len());
+        assert!(err.contains("is not of type"), "{err}");
     }
 
     #[test]

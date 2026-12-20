@@ -103,6 +103,44 @@ pub fn check(bytes: &[u8], options: &Options) -> Report {
         })
         .unwrap_or_default();
 
+    // Defined names: Excel drops one whose formula starts with "=" (and
+    // repairs the file), and one it cannot read.
+    for dn in wb
+        .child("definedNames")
+        .map(|n| {
+            n.elems()
+                .filter(|e| e.local() == "definedName")
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    {
+        let name = dn.attr("name").unwrap_or_default();
+        let text = dn.text();
+        let text = text.trim();
+        let why = if text.is_empty() {
+            Some("has no formula".to_string())
+        } else if text.starts_with('=') {
+            Some(format!(
+                "is written \"{}\" with a leading =",
+                clip(text, 60)
+            ))
+        } else {
+            crate::formula::check(&format!("={text}"))
+                .err()
+                .map(|e| format!("has a formula Excel cannot read ({e}): {}", clip(text, 60)))
+        };
+        if let Some(why) = why {
+            problems.push(
+                Problem::new(
+                    Severity::Breaks,
+                    wb_name.clone(),
+                    format!("defined name \"{name}\" {why}"),
+                )
+                .fix("a defined name's formula has no leading =, e.g. SUM(Sheet1!$B$2:$B$9)"),
+            );
+        }
+    }
+
     // Sheets: names, then each sheet's part.
     let mut sheets: Vec<Sheet> = Vec::new();
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
@@ -503,6 +541,20 @@ fn scan_sheet(
             _ => (false, None),
         };
         if let Some(e) = e {
+            if let Some(why) = crate::xml::bad_attributes(&e) {
+                problems.push(
+                    Problem::new(
+                        Severity::Breaks,
+                        part.clone(),
+                        format!(
+                            "not well-formed XML: {why} (near byte {})",
+                            reader.buffer_position()
+                        ),
+                    )
+                    .fix("the XML must be rebuilt; write workbooks with lean_excel_write"),
+                );
+                return None;
+            }
             let qname = e.name();
             let local =
                 crate::xml::local(std::str::from_utf8(qname.as_ref()).unwrap_or("")).to_string();
@@ -842,6 +894,21 @@ fn check_pane(part: &str, pane: Option<Pane>, selections: &[String], problems: &
     }
 }
 
+/// The error values Excel reads back from a file's cells. Newer errors
+/// (`#CIRC!`, `#SPILL!`, `#CALC!`, ...) exist only while Excel computes:
+/// stored in a file, each one makes Excel repair it (tested in Excel 365).
+pub const EXCEL_ERRORS: [&str; 9] = [
+    "#NULL!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#REF!",
+    "#NAME?",
+    "#NUM!",
+    "#N/A",
+    "#GETTING_DATA",
+    "#BUSY!",
+];
+
 #[allow(clippy::too_many_arguments)]
 fn finish_cell(
     reference: &str,
@@ -890,6 +957,20 @@ fn finish_cell(
                     format!("a number cell holds \"{}\"", clip(v, 30)),
                 )
                 .fix("write text as a string cell (t=\"s\" or t=\"inlineStr\")"),
+            );
+            None
+        }
+        "e" if !EXCEL_ERRORS.contains(&v.trim()) => {
+            problems.push(
+                Problem::new(
+                    Severity::Breaks,
+                    place(reference),
+                    format!(
+                        "the cell stores the error \"{}\", which Excel cannot read (it opens the file only by repairing it)",
+                        clip(v.trim(), 30)
+                    ),
+                )
+                .fix("store no value for the formula (Excel computes it), or fix what makes it fail"),
             );
             None
         }

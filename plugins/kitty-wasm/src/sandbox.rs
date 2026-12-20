@@ -193,6 +193,9 @@ pub struct RunRequest {
     /// Optional deterministic instruction budget. `None` means "bounded by
     /// wall clock only" — see the note in `engine()`.
     pub fuel: Option<u64>,
+    /// How much stdout to keep (head, tail) in bytes; `None` is
+    /// `capture::DEFAULT_HEAD_LIMIT`/`DEFAULT_TAIL_LIMIT`.
+    pub stdout_limits: Option<(usize, usize)>,
 }
 
 impl Default for RunRequest {
@@ -204,6 +207,7 @@ impl Default for RunRequest {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             memory_limit: DEFAULT_MEMORY_LIMIT_BYTES,
             fuel: None,
+            stdout_limits: None,
         }
     }
 }
@@ -261,7 +265,10 @@ pub struct RunOutput {
 pub fn run_module(module: &Module, request: &RunRequest) -> Result<RunOutput> {
     let engine = module.engine();
 
-    let stdout = CaptureStream::default();
+    let stdout = match request.stdout_limits {
+        Some((head, tail)) => CaptureStream::new(head, tail),
+        None => CaptureStream::default(),
+    };
     let stderr = CaptureStream::default();
 
     let mut builder = WasiCtxBuilder::new();

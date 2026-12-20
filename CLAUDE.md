@@ -194,8 +194,12 @@ binaries still match their source (CI runs it). Full detail in
   refused, one fault at a time; it agreed with them on all 111 benchmark
   files), formulas Excel cannot parse, the formulas that end in an error
   after recalculating (IronCalc, fed a sanitized copy because its importer
-  prints to stdout), recalculated values for `cells`, and a page estimate
-  (Word's count within a page for most documents; a PDF's is exact). After
+  prints to stdout), recalculated values for `cells`, formulas that look misaddressed (a
+  SUM over cells holding only labels; a group of COUNTIF/SUMIF formulas
+  none of whose criteria are in the range they search), and a page
+  estimate given as a range, with a note not to rework a document for a
+  fraction of a page (Word's count within a page for most documents; a
+  PDF's is exact). After
   a step whose tools could write, the engine checks the Word and Excel
   files changed during it in the chat's folders and adds a note to the
   step's last result naming each broken one (`agent/office_notes.rs`; only
@@ -212,7 +216,9 @@ binaries still match their source (CI runs it). Full detail in
   workbook with one Excel would refuse is not written; the saved file is
   checked and its values computed and stored. `update` changes only a
   workbook the tool wrote (IronCalc's stamp), since its importer drops what
-  it does not know. No charts, Excel tables, data validation or merges.
+  it does not know. A computed error Excel cannot read from a file
+  (`#CIRC!`, `#SPILL!`, `#CALC!`, ...) is not stored: the formula stays and
+  Excel computes it on opening. No charts, Excel tables, data validation or merges.
   IronCalc's user model recalculates after every input unless paused, which
   made a few thousand rows take minutes: the writer pauses it.
 
@@ -221,8 +227,17 @@ binaries still match their source (CI runs it). Full detail in
   names its failing line (Python traceback, PowerShell `At`); the third 404
   on one site within half an hour tells the model to stop guessing addresses
   and search; the engine notes a call that fails with the same arguments a
-  second time in a turn (`repeated_failure`); and Python's stdout is kept to
-  6 KB head + 6 KB tail and its `result` to 24 KB.
+  second time in a turn (`repeated_failure`); and Python's stdout comes back as its
+  first and last 2,000 characters, the whole of it (up to 120 KB) saved
+  as `work/python-output-*.txt` for the model to read in part; its
+  `result` is kept to 24 KB. The engine adds a note to the web read that
+  takes a turn past 25 (and 40) pages: stop researching and write
+  (`research_note`). Before a call is
+  validated, the engine converts a list or object sent as JSON text and a
+  record sent where text is wanted (`{"text": …}` for a plan step), as it
+  already did numbers sent as text (`mcp::tools::coerce_tool_args`), and a
+  validation error quotes the bad value's start and end only, never a 30 KB
+  argument back.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by
@@ -255,7 +270,9 @@ binaries still match their source (CI runs it). Full detail in
   json, xml, yaml — to the chat's own downloads folder and hands back
   `cached_path`, and with `path` saves the whole page's text, or the
   document, to that file itself instead of returning it), and
-  `lean_web_search` / `lean_web_search_read_chunk`: Brave per query when a
+  `lean_web_search` / `lean_web_search_read_chunk` (one scrape call reads
+  up to 6 pages at once through `urls`, each page shorter, one step
+  instead of six): Brave per query when a
   Brave key is configured (off by default; needs the web server on),
   otherwise **Firecrawl's search** (`firecrawl.rs`) with a relevant
   **Wikipedia** article (`wikipedia.rs`). Firecrawl needs no key: key-free it
@@ -406,7 +423,10 @@ engine-managed) and why mixing them is a bug.
   asks the summarizer to rewrite the memory: it writes one small, quoted note
   per exchange (locally right after a turn, or in batches with a provider
   model), code checks the quotes and builds identifiers, files written,
-  dedup and the timeline, and the plan supplies the task state.
+  dedup and the timeline, and the plan supplies the task state. When a
+  turn reaches the context reserve, the engine first masks and drops the
+  turn's older tool output (`compaction::shrink_live_turn`) and ends the
+  turn only if that does not free enough room.
 - **Scheduling in chat** (`bigtiny/schedule.rs`, `commands/schedule.rs`,
   `lib/schedule.ts`, `SchedulePrompt`; engine
   `BigTinyV2/daemon/src/schedule_draft/`). A message starting

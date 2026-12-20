@@ -58,6 +58,11 @@ pub struct WebSearchReadChunkRequest {
 pub struct WebScrapeRequest {
     /// The URL to scrape.
     pub url: String,
+    /// More pages to read in the same call, up to 5 besides `url`, fetched
+    /// at once: one call instead of one per page. Each page comes back
+    /// capped at `max_chars` (default 5000 when several are read). Not with
+    /// `path`.
+    pub urls: Option<Vec<String>>,
     /// Optional keyword filter — returns only the markdown blocks matching it.
     pub query: Option<String>,
     /// "markdown" (default) or "text".
@@ -177,6 +182,67 @@ where
     .await
 }
 
+/// Most pages one `lean_web_scrape` call reads.
+const MAX_PAGES_PER_CALL: usize = 6;
+/// Each page's cap when a call reads several.
+const MULTI_PAGE_CHARS: usize = 5000;
+
+/// Runs the futures together in this task (not spawned: the call's
+/// configuration is task-local) and returns their outputs in order.
+async fn join_all<'a>(
+    mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>>>,
+) -> Vec<String> {
+    let mut out: Vec<Option<String>> = vec![None; futs.len()];
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (i, f) in futs.iter_mut().enumerate() {
+            if out[i].is_none() {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => out[i] = Some(v),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    out.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// One reply for several pages: each page's own reply under `pages`, in the
+/// order asked.
+fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> String {
+    let mut ok = 0;
+    let pages: Vec<serde_json::Value> = urls
+        .iter()
+        .zip(replies)
+        .map(|(u, r)| {
+            let v: serde_json::Value =
+                serde_json::from_str(&r).unwrap_or_else(|_| serde_json::json!({"raw": r}));
+            if v.get("status").and_then(|s| s.as_str()) == Some("success") {
+                ok += 1;
+            }
+            serde_json::json!({"url": u, "reply": v})
+        })
+        .collect();
+    let mut message = format!("Read {ok} of {} pages.", urls.len());
+    if skipped > 0 {
+        message.push_str(&format!(
+            " {skipped} more were not read: at most {MAX_PAGES_PER_CALL} pages a call."
+        ));
+    }
+    crate::envelope::success_response(
+        serde_json::json!({ "pages": pages }),
+        Some(&message),
+        false,
+        None,
+    )
+}
+
 #[tool_router(router = web_tool_router)]
 impl KittyWebServer {
     #[tool(
@@ -207,7 +273,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates. To keep a page or document as a file, pass path: it is saved there directly, which is faster and exact."
+        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. Several pages at once: pass up to 5 more in `urls` and they are fetched together, each page shorter. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates. To keep a page or document as a file, pass path: it is saved there directly, which is faster and exact."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
         if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -220,16 +286,46 @@ impl KittyWebServer {
             ))
             .await;
         }
-        guarded_async(scrape::web_scrape(
-            &req.url,
-            req.query.as_deref(),
-            req.output_format.as_deref().unwrap_or("markdown"),
-            req.offset.unwrap_or(0) as usize,
-            req.max_chars.map(|c| c as usize),
-            req.include_links.unwrap_or(false),
-            req.favor_precision.unwrap_or(false),
-        ))
-        .await
+        let mut urls: Vec<String> = vec![req.url.clone()];
+        for u in req.urls.iter().flatten() {
+            let u = u.trim();
+            if !u.is_empty() && !urls.iter().any(|x| x == u) {
+                urls.push(u.to_string());
+            }
+        }
+        if urls.len() == 1 {
+            return guarded_async(scrape::web_scrape(
+                &req.url,
+                req.query.as_deref(),
+                req.output_format.as_deref().unwrap_or("markdown"),
+                req.offset.unwrap_or(0) as usize,
+                req.max_chars.map(|c| c as usize),
+                req.include_links.unwrap_or(false),
+                req.favor_precision.unwrap_or(false),
+            ))
+            .await;
+        }
+        let skipped = urls.len().saturating_sub(MAX_PAGES_PER_CALL);
+        urls.truncate(MAX_PAGES_PER_CALL);
+        let max_chars = req.max_chars.map(|c| c as usize).unwrap_or(MULTI_PAGE_CHARS);
+        let format = req.output_format.as_deref().unwrap_or("markdown");
+        let futures: Vec<_> = urls
+            .iter()
+            .map(|u| {
+                Box::pin(guarded_async(scrape::web_scrape(
+                    u,
+                    req.query.as_deref(),
+                    format,
+                    0,
+                    Some(max_chars),
+                    req.include_links.unwrap_or(false),
+                    req.favor_precision.unwrap_or(false),
+                )))
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>>
+            })
+            .collect();
+        let replies = join_all(futures).await;
+        multi_page_reply(&urls, replies, skipped)
     }
 
     #[tool(
@@ -292,6 +388,25 @@ mod tests {
                 "lean_web_search_read_chunk".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn several_pages_come_back_in_order_in_one_reply() {
+        let futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                r#"{"status":"success","data":"a"}"#.to_string()
+            }),
+            Box::pin(async { r#"{"status":"error","error_code":"X"}"#.to_string() }),
+        ];
+        let replies = join_all(futs).await;
+        let urls = vec!["https://a".to_string(), "https://b".to_string()];
+        let v: serde_json::Value = serde_json::from_str(&multi_page_reply(&urls, replies, 1)).unwrap();
+        assert_eq!(v["data"]["pages"][0]["url"], "https://a");
+        assert_eq!(v["data"]["pages"][0]["reply"]["data"], "a");
+        assert_eq!(v["data"]["pages"][1]["reply"]["error_code"], "X");
+        let msg = v["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("Read 1 of 2") && msg.contains("1 more"), "{v}");
     }
 
     #[test]

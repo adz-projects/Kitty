@@ -117,7 +117,8 @@ pub struct ExcelWriteRequest {
     /// keeping everything else in it.
     pub mode: Option<String>,
     /// Cells to report the computed value of after saving, e.g.
-    /// ["Summary!B5", "Data!D2:D4"], to confirm the totals are right.
+    /// ["Summary!B5", "Data!D2:D4"], to confirm the totals are right
+    /// without reading the file back.
     pub read_back: Option<Vec<String>>,
 }
 
@@ -1231,7 +1232,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_write",
-        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. To change a workbook it wrote, call it again with mode \"update\". No charts, Excel tables, data validation or merged cells."
+        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. Pass `read_back` with the key cells (totals, results) to see their computed values in the reply: the file is already checked, so there is no need to open or read it again afterwards. To change a workbook it wrote, call it again with mode \"update\". No charts, Excel tables, data validation or merged cells."
     )]
     pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
         offload(move || guarded(move || tools::office::excel_write(req))).await
@@ -1239,7 +1240,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_office_check",
-        description = "Checks a Word or Excel file you made the way Word and Excel will meet it: whether it opens or needs repair (and why), every formula that ends in an error after recalculating, formulas Excel cannot parse, and a document's estimated page count (a PDF's exact one). Pass `cells` to read recalculated values. Run it before handing over a .docx or .xlsx."
+        description = "Checks a Word or Excel file you made the way Word and Excel will meet it: whether it opens or needs repair (and why), every formula that ends in an error after recalculating, formulas Excel cannot parse, and a document's estimated page count (a range, not exact; a PDF's count is exact). Pass `cells` to read recalculated values. Run it before handing over a .docx or .xlsx."
     )]
     pub async fn office_check(&self, Parameters(req): Parameters<OfficeCheckRequest>) -> String {
         offload(move || {

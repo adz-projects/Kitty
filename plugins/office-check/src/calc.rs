@@ -227,8 +227,407 @@ pub fn recalculate(
         );
     }
 
+    problems.extend(text_only_ranges(&model, &names));
+    problems.extend(unmatched_criteria(&model, &names));
     let values = read_values(&model, &names, &options.cells);
     (formulas, values, problems)
+}
+
+/// Formulas that add up (or average, or take the largest of) a range with
+/// text in it and no numbers: almost always a formula pointing at the
+/// wrong rows, columns or sheet, e.g. a total over the header row. They
+/// compute 0 and pass every other check (the A/B benchmark had two such
+/// workbooks, each graded wrong throughout).
+fn text_only_ranges(model: &Model, names: &[String]) -> Vec<Problem> {
+    // (sheet, function) -> (first cell, its formula, the range, count)
+    let mut found: BTreeMap<(u32, String), (String, String, String, usize)> = BTreeMap::new();
+    for c in model.get_all_cells() {
+        let Ok(ws) = model.workbook.worksheet(c.index) else {
+            continue;
+        };
+        let cell = ws.cell(c.row, c.column);
+        if !matches!(
+            cell.as_ref().map(|x| x.as_ref()),
+            Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. })
+        ) {
+            continue;
+        }
+        let Some(f) = model
+            .get_cell_formula(c.index, c.row, c.column)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        for (func, range) in aggregated_ranges(&f) {
+            let (sheet_name, area) = match range.rsplit_once('!') {
+                Some((s, a)) => (s.trim_matches('\'').replace("''", "'"), a.replace('$', "")),
+                None => (
+                    names.get(c.index as usize).cloned().unwrap_or_default(),
+                    range.replace('$', ""),
+                ),
+            };
+            let Some(sheet) = names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(&sheet_name))
+            else {
+                continue;
+            };
+            let Some(((c0, r0), (c1, r1))) = parse_range(&area) else {
+                continue;
+            };
+            let cells = (c1.saturating_sub(c0) + 1) as u64 * (r1.saturating_sub(r0) + 1) as u64;
+            if !(2..=5_000).contains(&cells) {
+                continue;
+            }
+            if range_holds(model, sheet as u32, (c0, r0), (c1, r1)) == Holds::TextOnly {
+                let place = format!(
+                    "{}!{}",
+                    quote_sheet(&names[c.index as usize]),
+                    cell_name(c.column as u32, c.row as u32)
+                );
+                let e = found.entry((c.index, func.clone())).or_insert((
+                    place,
+                    f.clone(),
+                    range.clone(),
+                    0,
+                ));
+                e.3 += 1;
+            }
+        }
+    }
+    let mut out: Vec<(String, String, String, String, usize)> = found
+        .into_iter()
+        .map(|((_, func), (place, f, range, n))| (place, func, f, range, n))
+        .collect();
+    out.sort_by_key(|x| std::cmp::Reverse(x.4));
+    out.into_iter()
+        .take(4)
+        .map(|(place, func, f, range, n)| {
+            let mut what = format!(
+                "{func} reads {range}, which holds text and no numbers: {}",
+                clip(&f, 80)
+            );
+            if n > 1 {
+                what.push_str(&format!("; {n} {func} formulas on this sheet do the same"));
+            }
+            Problem::new(Severity::Wrong, place, what)
+                .fix("check that it points at the right rows, columns and sheet (a header row or label column is a usual slip)")
+        })
+        .collect()
+}
+
+#[derive(PartialEq)]
+enum Holds {
+    TextOnly,
+    Other,
+}
+
+fn range_holds(model: &Model, sheet: u32, (c0, r0): (u32, u32), (c1, r1): (u32, u32)) -> Holds {
+    let Ok(ws) = model.workbook.worksheet(sheet) else {
+        return Holds::Other;
+    };
+    let mut text = false;
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            let cell = ws.cell(r as i32, c as i32);
+            match cell.as_ref().map(|x| x.as_ref()) {
+                None | Some(Cell::EmptyCell { .. }) => {}
+                Some(Cell::SharedString { .. }) => text = true,
+                Some(Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) => match v {
+                    FormulaValue::Text(t) if t.is_empty() => {}
+                    FormulaValue::Text(_) => text = true,
+                    _ => return Holds::Other,
+                },
+                Some(_) => return Holds::Other,
+            }
+        }
+    }
+    if text {
+        Holds::TextOnly
+    } else {
+        Holds::Other
+    }
+}
+
+/// The ranges a formula aggregates as numbers: every range argument of
+/// SUM, AVERAGE, MIN, MAX, PRODUCT, MEDIAN and SUMPRODUCT; the summed
+/// range of SUMIF/AVERAGEIF (the third argument, else the first) and of
+/// SUMIFS/AVERAGEIFS/MAXIFS/MINIFS (the first). As (FUNCTION, range text).
+pub(crate) fn aggregated_ranges(formula: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, args) in calls(formula) {
+        let picked: Vec<&String> = match name.as_str() {
+            "SUM" | "AVERAGE" | "MIN" | "MAX" | "PRODUCT" | "MEDIAN" | "SUMPRODUCT" => {
+                args.iter().collect()
+            }
+            "SUMIF" | "AVERAGEIF" => args.get(2).or(args.first()).into_iter().collect(),
+            "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => args.first().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        for a in picked {
+            if is_range(a) {
+                out.push((name.clone(), a.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of a call whose text starts just after its `(`.
+fn top_level_args(f: &[char]) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < f.len() {
+        let ch = f[i];
+        match ch {
+            '"' | '\'' => {
+                cur.push(ch);
+                i += 1;
+                while i < f.len() && f[i] != ch {
+                    cur.push(f[i]);
+                    i += 1;
+                }
+                if i < f.len() {
+                    cur.push(f[i]);
+                }
+            }
+            '(' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | '}' if depth == 0 => break,
+            ')' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => args.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(ch),
+        }
+        i += 1;
+    }
+    args.push(cur.trim().to_string());
+    args
+}
+
+/// Groups of COUNTIF/SUMIF-style formulas (3 or more searching the same
+/// range from one sheet, for 2 or more different values) none of whose
+/// text criteria appear in that range:
+/// the formulas read the wrong sheet or column and all compute 0 (in the
+/// A/B benchmark, a report whose every summary read another summary
+/// instead of the data).
+fn unmatched_criteria(model: &Model, names: &[String]) -> Vec<Problem> {
+    // (sheet, criteria range) -> (formulas, unmatched, example cell, formula, criterion, distinct criteria)
+    #[allow(clippy::type_complexity)]
+    let mut groups: BTreeMap<
+        (u32, String),
+        (usize, usize, String, String, String, BTreeSet<String>),
+    > = BTreeMap::new();
+    let resolve = |range: &str, here: u32| -> Option<(u32, String)> {
+        let (sheet_name, area) = match range.rsplit_once('!') {
+            Some((s, a)) => (s.trim_matches('\'').replace("''", "'"), a.replace('$', "")),
+            None => (
+                names.get(here as usize).cloned().unwrap_or_default(),
+                range.replace('$', ""),
+            ),
+        };
+        let sheet = names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&sheet_name))? as u32;
+        Some((sheet, area))
+    };
+    for c in model.get_all_cells() {
+        let Ok(ws) = model.workbook.worksheet(c.index) else {
+            continue;
+        };
+        let cell = ws.cell(c.row, c.column);
+        if !matches!(
+            cell.as_ref().map(|x| x.as_ref()),
+            Some(Cell::CellFormula { .. })
+        ) {
+            continue;
+        }
+        let Some(f) = model
+            .get_cell_formula(c.index, c.row, c.column)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        for (_func, range, criterion) in criteria_lookups(&f) {
+            let wanted = if let Some(lit) = criterion
+                .strip_prefix('"')
+                .and_then(|t| t.strip_suffix('"'))
+            {
+                lit.to_string()
+            } else if parse_range(&criterion.replace('$', "")).is_some_and(|(a, b)| a == b)
+                || criterion
+                    .rsplit_once('!')
+                    .is_some_and(|(_, a)| !a.contains(':'))
+            {
+                let Some((sheet, area)) = resolve(&criterion, c.index) else {
+                    continue;
+                };
+                let Some(((col, row), _)) = parse_range(&area) else {
+                    continue;
+                };
+                model
+                    .get_formatted_cell_value(sheet, row as i32, col as i32)
+                    .unwrap_or_default()
+            } else {
+                continue;
+            };
+            let w = wanted.trim();
+            // Only plain text: numbers, comparisons and wildcards match in
+            // ways a string comparison cannot judge.
+            if w.is_empty()
+                || w.parse::<f64>().is_ok()
+                || w.starts_with(['<', '>', '='])
+                || w.contains(['*', '?', '~'])
+            {
+                continue;
+            }
+            let Some((sheet, area)) = resolve(&range, c.index) else {
+                continue;
+            };
+            let Some(((c0, r0), (c1, r1))) = parse_range(&area) else {
+                continue;
+            };
+            let cells = (c1.saturating_sub(c0) + 1) as u64 * (r1.saturating_sub(r0) + 1) as u64;
+            if cells > 20_000 {
+                continue;
+            }
+            let mut found = false;
+            'scan: for r in r0..=r1 {
+                for col in c0..=c1 {
+                    let v = model
+                        .get_formatted_cell_value(sheet, r as i32, col as i32)
+                        .unwrap_or_default();
+                    if v.trim().eq_ignore_ascii_case(w) {
+                        found = true;
+                        break 'scan;
+                    }
+                }
+            }
+            let key = (
+                c.index,
+                format!("{}!{}", quote_sheet(&names[sheet as usize]), area),
+            );
+            let place = format!(
+                "{}!{}",
+                quote_sheet(&names[c.index as usize]),
+                cell_name(c.column as u32, c.row as u32)
+            );
+            let g = groups.entry(key).or_insert((
+                0,
+                0,
+                place,
+                f.clone(),
+                w.to_string(),
+                BTreeSet::new(),
+            ));
+            g.0 += 1;
+            g.5.insert(w.to_lowercase());
+            if !found {
+                g.1 += 1;
+            }
+        }
+    }
+    let mut out: Vec<_> = groups
+        .into_iter()
+        // Two different criteria at least: one fixed word that is absent
+        // ("Yes" in a column of flags) is often tested for on purpose.
+        .filter(|(_, g)| g.0 >= 3 && g.1 == g.0 && g.5.len() >= 2)
+        .collect();
+    out.sort_by_key(|(_, g)| std::cmp::Reverse(g.0));
+    out.into_iter()
+        .take(4)
+        .map(|((_, range), (n, _, place, f, w, _))| {
+            Problem::new(
+                Severity::Wrong,
+                place,
+                format!(
+                    "none of the {n} formulas that search {range} find what they look for (\"{}\" is not there): {}",
+                    clip(&w, 30),
+                    clip(&f, 80)
+                ),
+            )
+            .fix("they probably read the wrong sheet or column; point them at the data")
+        })
+        .collect()
+}
+
+/// The (FUNCTION, criteria range, criterion) of each COUNTIF, SUMIF,
+/// AVERAGEIF call, and the first pair of each COUNTIFS, SUMIFS,
+/// AVERAGEIFS, MAXIFS and MINIFS call.
+pub(crate) fn criteria_lookups(formula: &str) -> Vec<(String, String, String)> {
+    calls(formula)
+        .into_iter()
+        .filter_map(|(name, args)| {
+            let (r, c) = match name.as_str() {
+                "COUNTIF" | "SUMIF" | "AVERAGEIF" | "COUNTIFS" => (args.first()?, args.get(1)?),
+                "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => (args.get(1)?, args.get(2)?),
+                _ => return None,
+            };
+            is_range(r).then(|| (name, r.clone(), c.clone()))
+        })
+        .collect()
+}
+
+/// Every function call in a formula with its top-level arguments, in order.
+fn calls(formula: &str) -> Vec<(String, Vec<String>)> {
+    let f: Vec<char> = formula
+        .strip_prefix('=')
+        .unwrap_or(formula)
+        .chars()
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < f.len() {
+        match f[i] {
+            q @ ('"' | '\'') => {
+                i += 1;
+                while i < f.len() && f[i] != q {
+                    i += 1;
+                }
+                i += 1;
+            }
+            ch if ch.is_ascii_alphabetic() || ch == '_' => {
+                let start = i;
+                while i < f.len() && (f[i].is_ascii_alphanumeric() || f[i] == '.' || f[i] == '_') {
+                    i += 1;
+                }
+                if i < f.len() && f[i] == '(' && (start == 0 || !matches!(f[start - 1], '!' | ':'))
+                {
+                    let name: String = f[start..i].iter().collect::<String>().to_ascii_uppercase();
+                    let name = name.trim_start_matches("_XLFN.").to_string();
+                    out.push((name, top_level_args(&f[i + 1..])));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// `B2:B9`, `$B$2:$B$9`, `Sheet1!B2:B9`, `'My Sheet'!B2:B9`.
+fn is_range(a: &str) -> bool {
+    let area = match a.rsplit_once('!') {
+        Some((s, area)) => {
+            let ok = (s.starts_with('\'') && s.ends_with('\'') && s.len() > 2)
+                || (!s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '.'));
+            if !ok {
+                return false;
+            }
+            area
+        }
+        None => a,
+    };
+    parse_range(&area.replace('$', "")).is_some() && area.contains(':')
 }
 
 fn is_self(e: &ErrorCell, names: &[String]) -> bool {
@@ -297,4 +696,32 @@ fn read_values(model: &Model, names: &[String], asked: &[String]) -> Vec<CellVal
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_ranges_a_formula_adds_up() {
+        let r = aggregated_ranges("=SUM(B2:B9)+ROUND(SUMIF('Data Sheet'!$D$2:$D$26,A5,'Data Sheet'!E2:E26)/MAX(C1:C3,4),2)");
+        let r: Vec<String> = r.into_iter().map(|(f, a)| format!("{f} {a}")).collect();
+        assert_eq!(
+            r,
+            ["SUM B2:B9", "SUMIF 'Data Sheet'!E2:E26", "MAX C1:C3"],
+            "{r:?}"
+        );
+        assert!(aggregated_ranges("=COUNTIF(A1:A9,\"x\")&\"SUM(A1:A2)\"").is_empty());
+        assert!(aggregated_ranges("=SUM(A1)").is_empty());
+        let c = criteria_lookups("=SUMIF('B S'!$D$2:$D$26,$A5,'B S'!$C$2:$C$26)+COUNTIFS(A:A,\"x\")+SUMIFS(C1:C9,B1:B9,\"y\",A1:A9,1)");
+        let c: Vec<String> = c
+            .into_iter()
+            .map(|(f, r, k)| format!("{f} {r} {k}"))
+            .collect();
+        assert_eq!(
+            c,
+            ["SUMIF 'B S'!$D$2:$D$26 $A5", "SUMIFS B1:B9 \"y\""],
+            "{c:?}"
+        );
+    }
 }

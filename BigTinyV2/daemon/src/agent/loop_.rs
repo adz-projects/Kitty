@@ -1288,6 +1288,45 @@ fn repeated_failure(
     })
 }
 
+/// Pages read this turn after which the model is told to write.
+const RESEARCH_NOTE_AT: [u32; 2] = [25, 40];
+
+/// A note on the web read that takes the turn past 25 (and 40) pages: stop
+/// researching and write. In the A/B benchmark v3 scraped 587 pages against
+/// V2's 123; one run checked 149 restaurants one by one and never wrote
+/// its document, and every page was a step that resent the whole context.
+fn research_note(pages_read: &mut u32, tc: &ToolCall, result: &str) -> Option<String> {
+    let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "lean_web_scrape" || result.starts_with("[Tool '") {
+        return None;
+    }
+    let args: Value = tc
+        .function
+        .get("arguments")
+        .and_then(|a| match a {
+            Value::String(s) => serde_json::from_str(s).ok(),
+            other => Some(other.clone()),
+        })
+        .unwrap_or(Value::Null);
+    let pages = 1 + args
+        .get("urls")
+        .and_then(Value::as_array)
+        .map_or(0, |u| u.len() as u32);
+    let before = *pages_read;
+    *pages_read += pages;
+    RESEARCH_NOTE_AT
+        .iter()
+        .any(|&at| before < at && *pages_read >= at)
+        .then(|| {
+            format!(
+                "\n\n[note] You have read {} web pages this turn. Unless something the task \
+                 cannot do without is still missing, stop researching and write the \
+                 deliverable now from what you have, saying where the sources ran out.",
+                *pages_read
+            )
+        })
+}
+
 /// Keep at most [`MAX_TITLE_WORDS`] words, marking the cut with an ellipsis
 /// so a clipped title doesn't read as a complete one. Also collapses runs of
 /// whitespace, since it rebuilds the string from its words.
@@ -3396,6 +3435,7 @@ impl AgentLoop {
         let mut repeat_runs: u32 = 0;
         // Calls that failed this turn, by name and arguments, and how often.
         let mut failed_calls: HashMap<String, u32> = HashMap::new();
+        let mut pages_read: u32 = 0;
         // The chat's task plan (`crate::plan`), when one is open, and when to
         // remind the model of its current step: on the turn's first tool
         // result and after several calls without progress, never on every
@@ -3687,7 +3727,58 @@ impl AgentLoop {
                 token_cfg.wrapup_reserve_cap,
             );
             let mut projected_input = tokens::projected_input_tokens(last_usage, &messages);
-            let wrapup_due = tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
+            let mut wrapup_due = tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
+
+            // Before ending the turn for room, make room: mask and drop this
+            // turn's older tool output (the same shrink the pre-flight guard
+            // uses at the very edge) down to two reserves short of the
+            // window, and carry on if that is enough. The reserve itself is
+            // unchanged; in the A/B benchmark 41 of 50 runs stopped here
+            // with old, already-used tool results still in the history, and
+            // most handed over a half-built file.
+            if wrapup_due && !wrapup_issued && step > 0 {
+                let target = context_length.saturating_sub(wrapup_reserve.saturating_mul(2));
+                let overhead = projected_input
+                    .saturating_sub(tokens::count_messages_tokens(&messages))
+                    .max(0);
+                if let Some(shrunk) = crate::agent::compaction::shrink_live_turn(
+                    &messages,
+                    target.saturating_sub(overhead),
+                    token_cfg,
+                    task_plan
+                        .as_ref()
+                        .and_then(crate::plan::Plan::position)
+                        .as_deref(),
+                ) {
+                    let before = projected_input;
+                    let after = tokens::count_messages_tokens(&shrunk) + overhead;
+                    if !tokens::wrapup_due(after, context_length, wrapup_reserve) {
+                        tracing::info!(
+                            session_id,
+                            step,
+                            context_length,
+                            before,
+                            after,
+                            "early shrink: elided older tool output instead of ending the turn"
+                        );
+                        messages = shrunk;
+                        let _ = event_tx.send(SSEEvent {
+                            event_type: SSEEventType::ToolFinish,
+                            tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
+                            tool_result: Some(format!(
+                                "Trimmed earlier steps of this turn to stay inside this \
+                                 model's context window ({before} → {after} of \
+                                 {context_length} tokens). Continuing."
+                            )),
+                            session_id: Some(session_id.to_string()),
+                            ..Default::default()
+                        });
+                        last_usage = None;
+                        projected_input = after;
+                        wrapup_due = false;
+                    }
+                }
+            }
 
             // How long is left, checked once per iteration — which is the only
             // place it can be checked. A tool call that runs past the deadline
@@ -4888,6 +4979,10 @@ impl AgentLoop {
             let last = turn_tool_calls.len().saturating_sub(1);
             for (idx, (tc, result)) in turn_tool_calls.iter().zip(tool_results).enumerate() {
                 let result = match repeated_failure(&mut failed_calls, tc, &result) {
+                    Some(note) => format!("{result}{note}"),
+                    None => result,
+                };
+                let result = match research_note(&mut pages_read, tc, &result) {
                     Some(note) => format!("{result}{note}"),
                     None => result,
                 };
@@ -6963,6 +7058,36 @@ fn reports_tool_error(content: &str) -> bool {
                 .map(|s| s == "error")
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod research_note_tests {
+    use super::{research_note, ToolCall};
+    use serde_json::json;
+
+    fn scrape(args: serde_json::Value) -> ToolCall {
+        serde_json::from_value(json!({
+            "id": "c", "type": "function",
+            "function": {"name": "lean_web_scrape", "arguments": args.to_string()}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn says_to_write_once_past_25_pages_and_again_past_40() {
+        let mut n = 0;
+        let one = scrape(json!({"url": "https://a"}));
+        for _ in 0..24 {
+            assert!(research_note(&mut n, &one, "{}").is_none());
+        }
+        let five = scrape(json!({"url": "https://a", "urls": ["b", "c", "d", "e"]}));
+        assert!(research_note(&mut n, &five, "{}").unwrap().contains("read 29 web pages"));
+        for _ in 0..10 {
+            assert!(research_note(&mut n, &one, "{}").is_none());
+        }
+        assert!(research_note(&mut n, &five, "{}").is_some());
+        assert!(research_note(&mut n, &five, "{}").is_none());
+    }
 }
 
 #[cfg(test)]

@@ -64,10 +64,7 @@ pub fn office_check(path: &str, cells: &[String]) -> String {
                     }
                 }
                 if let Some(p) = &report.pages {
-                    m.push_str(&format!(
-                        "; about {} pages ({} words, {})",
-                        p.estimate, p.words, p.page_size
-                    ));
+                    m.push_str(&format!("; {}", p.describe()));
                 }
                 m.push('.');
                 m

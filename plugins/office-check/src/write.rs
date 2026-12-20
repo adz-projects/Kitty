@@ -442,30 +442,127 @@ fn auto_widths(model: &mut UserModel, spec: &SheetSpec, summary: &SheetSummary) 
 fn save(model: &Model, path: &Path) -> Result<(), String> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create the folder: {e}"))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ironcalc::export::save_xlsx_to_writer(model, std::io::Cursor::new(Vec::new()))
+    }));
+    let bytes = match result {
+        Ok(Ok(c)) => c.into_inner(),
+        Ok(Err(e)) => return Err(format!("cannot write the workbook: {e}")),
+        Err(_) => return Err("cannot write the workbook (internal error)".into()),
+    };
+    let bytes = drop_unreadable_errors(bytes)?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
         std::process::id()
     ));
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("cannot write the workbook: {e}"))?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ironcalc::export::save_xlsx_to_writer(model, file)
-    }));
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot write the workbook: {e}"));
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("cannot write the workbook (internal error)".into());
-        }
-    }
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot write the workbook: {e}")
+    })?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot replace {}: {e} (is it open in Excel?)", path.display())
     })
+}
+
+/// IronCalc stores every computed error next to its formula, including the
+/// ones Excel cannot read from a file (`#CIRC!`, `#SPILL!`, ...), and Excel
+/// then opens the workbook only by repairing it. Those cells keep their
+/// formula and lose the stored value, and the workbook asks Excel to
+/// compute everything on opening.
+fn drop_unreadable_errors(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+        .map_err(|e| format!("cannot read the written workbook: {e}"))?;
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut changed = false;
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).map_err(|e| format!("cannot read the written workbook: {e}"))?;
+        let name = f.name().to_string();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).map_err(|e| format!("cannot read the written workbook: {e}"))?;
+        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+            if let Ok(text) = std::str::from_utf8(&data) {
+                if let Some(fixed) = strip_error_values(text) {
+                    data = fixed.into_bytes();
+                    changed = true;
+                }
+            }
+        }
+        parts.push((name, data));
+    }
+    if !changed {
+        return Ok(bytes);
+    }
+    for (name, data) in parts.iter_mut() {
+        if name == "xl/workbook.xml" {
+            if let Ok(text) = std::str::from_utf8(data) {
+                let t = if text.contains("<calcPr/>") {
+                    text.replacen("<calcPr/>", "<calcPr fullCalcOnLoad=\"1\"/>", 1)
+                } else {
+                    text.replacen("<calcPr ", "<calcPr fullCalcOnLoad=\"1\" ", 1)
+                };
+                *data = t.into_bytes();
+            }
+        }
+    }
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in &parts {
+        if name.ends_with('/') {
+            out.add_directory(name.as_str(), options)
+        } else {
+            out.start_file(name.as_str(), options)
+        }
+        .map_err(|e| format!("cannot write the workbook: {e}"))?;
+        out.write_all(data).map_err(|e| format!("cannot write the workbook: {e}"))?;
+    }
+    out.finish()
+        .map(|c| c.into_inner())
+        .map_err(|e| format!("cannot write the workbook: {e}"))
+}
+
+/// The sheet with each `<c t="e">…<v>#CIRC!</v></c>` whose error Excel
+/// cannot read turned into a formula cell with no stored value; `None`
+/// when there is none.
+fn strip_error_values(xml: &str) -> Option<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut changed = false;
+    while let Some(i) = rest.find("<c ") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let tag = &rest[..=tag_end];
+        if tag.ends_with("/>") || !tag.contains(" t=\"e\"") {
+            out.push_str(tag);
+            rest = &rest[tag_end + 1..];
+            continue;
+        }
+        let Some(close) = rest.find("</c>") else { break };
+        let body = &rest[tag_end + 1..close];
+        let value = body
+            .find("<v>")
+            .and_then(|a| body[a + 3..].find("</v>").map(|b| (a, a + 3 + b)));
+        match value {
+            Some((a, b))
+                if body.contains("<f")
+                    && !crate::xlsx::EXCEL_ERRORS.contains(&body[a + 3..b].trim()) =>
+            {
+                out.push_str(&tag.replacen(" t=\"e\"", "", 1));
+                out.push_str(&body[..a]);
+                out.push_str(&body[b + 4..]);
+                out.push_str("</c>");
+                changed = true;
+            }
+            _ => out.push_str(&rest[..close + 4]),
+        }
+        rest = &rest[close + 4..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
 }
 
 /// `B` or `B:D` → (2, 4).
@@ -550,6 +647,36 @@ mod tests {
         assert!(!path.exists());
         let bad = vec![sheet(json!({"name": "a/b", "rows": [], "styles": [{"range": "x"}]}))];
         assert_eq!(write(&path, &bad, Mode::Create, &[]).unwrap_err().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_circular_reference_is_stored_so_excel_can_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("circ.xlsx");
+        let sheets = vec![sheet(json!({"name": "S", "rows": [["=A2+1", "=1/0"], ["=A1*2"]]}))];
+        let w = write(&path, &sheets, Mode::Create, &[]).unwrap();
+        assert_eq!(w.check.opens, "yes", "{:?}", w.check.problems);
+        assert!(
+            w.check.problems.iter().any(|p| p.what.contains("#CIRC!")),
+            "the circle is still reported: {:?}",
+            w.check.problems
+        );
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+        assert!(!xml.contains("#CIRC!"), "{xml}");
+        assert!(xml.contains("#DIV/0!"), "Excel reads #DIV/0! back: {xml}");
+    }
+
+    #[test]
+    fn strips_only_errors_excel_cannot_read() {
+        let x = r#"<sheetData><row r="1"><c r="A1" t="e" s="2"><f>B1</f><v>#CIRC!</v></c><c r="B1" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="C1"/></row></sheetData>"#;
+        let y = strip_error_values(x).unwrap();
+        assert_eq!(
+            y,
+            r#"<sheetData><row r="1"><c r="A1" s="2"><f>B1</f></c><c r="B1" t="e"><f>1/0</f><v>#DIV/0!</v></c><c r="C1"/></row></sheetData>"#
+        );
+        assert!(strip_error_values(r#"<c r="A1" t="e"><f>1/0</f><v>#N/A</v></c>"#).is_none());
     }
 
     #[test]

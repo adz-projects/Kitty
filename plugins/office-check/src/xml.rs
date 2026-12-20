@@ -100,6 +100,44 @@ fn start(e: &BytesStart) -> Node {
     }
 }
 
+/// Why an element's attributes are not well-formed, if they are not:
+/// a quote inside a value (`formatCode=""$"0"`), no space between two
+/// attributes (`r="1"spans="1:9"`), a value without quotes, a name given
+/// twice. Excel refuses all of these; quick-xml's lenient iterator would
+/// skip the bad attribute and read on.
+pub fn bad_attributes(e: &BytesStart) -> Option<String> {
+    let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+    for a in e.attributes() {
+        if let Err(err) = a {
+            return Some(format!("<{name}> has a malformed attribute ({err})"));
+        }
+    }
+    // After a closing quote comes a space, or the end of the tag.
+    let raw = e.attributes_raw();
+    let mut quote: Option<u8> = None;
+    let mut just_closed = false;
+    for &b in raw {
+        if just_closed {
+            just_closed = false;
+            if !b.is_ascii_whitespace() && b != b'/' {
+                return Some(format!(
+                    "<{name}> has two attributes with no space between them"
+                ));
+            }
+        }
+        match quote {
+            Some(q) if b == q => {
+                quote = None;
+                just_closed = true;
+            }
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None => {}
+        }
+    }
+    None
+}
+
 /// Parses a whole part. An error means the part is not well-formed XML,
 /// which Word and Excel both refuse.
 pub fn parse(xml: &[u8]) -> Result<Node, String> {
@@ -110,8 +148,16 @@ pub fn parse(xml: &[u8]) -> Result<Node, String> {
     loop {
         let pos = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => stack.push(start(&e)),
+            Ok(Event::Start(e)) => {
+                if let Some(why) = bad_attributes(&e) {
+                    return Err(format!("{why} (near byte {pos})"));
+                }
+                stack.push(start(&e))
+            }
             Ok(Event::Empty(e)) => {
+                if let Some(why) = bad_attributes(&e) {
+                    return Err(format!("{why} (near byte {pos})"));
+                }
                 let n = start(&e);
                 if let Some(top) = stack.last_mut() {
                     top.children.push(Child::Elem(n));
@@ -176,6 +222,14 @@ mod tests {
         assert_eq!(y.attr("v"), Some("1"));
         assert_eq!(y.text(), "hi & bye");
         assert!(n.child("z").is_some());
+    }
+
+    #[test]
+    fn malformed_attributes_are_an_error() {
+        assert!(parse(br#"<a><n f=""$"0"/></a>"#).is_err());
+        assert!(parse(br#"<a><row r="1"spans="1:9"/></a>"#).is_err());
+        assert!(parse(br#"<a><n f=1/></a>"#).is_err());
+        assert!(parse(br#"<a x="1" y='2'><b z="3"/></a>"#).is_ok());
     }
 
     #[test]

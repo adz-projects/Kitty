@@ -233,3 +233,79 @@ fn page_estimate_grows_with_text_and_breaks() {
     assert!(p2.estimate >= 2.0, "{}", p2.estimate);
     assert_eq!(p2.breaks, 1);
 }
+
+#[test]
+fn a_workbook_with_malformed_xml_will_not_open() {
+    let p = workbook(
+        r#"<sheetData><row r="1"spans="1:1"><c r="A1"><v>1</v></c></row></sheetData>"#,
+        STYLES,
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    assert_eq!(r.opens, "no", "{:?}", r.problems);
+}
+
+#[test]
+fn stored_errors_and_defined_names_excel_refuses_are_found() {
+    let p = workbook(
+        r#"<sheetData><row r="1"><c r="A1" t="e"><f>A1</f><v>#CIRC!</v></c><c r="B1" t="e"><f>1/0</f><v>#DIV/0!</v></c></row></sheetData>"#,
+        STYLES,
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    let stored: Vec<_> = r.problems.iter().filter(|p| p.what.contains("stores the error")).collect();
+    assert_eq!(stored.len(), 1, "{:?}", r.problems);
+    assert_eq!(r.opens, "repairs");
+}
+
+#[test]
+fn a_defined_name_with_a_leading_equals_breaks_the_file() {
+    let wb = WB.replace(
+        "</sheets>",
+        r#"</sheets><definedNames><definedName name="Used">=SUM(Sheet1!$A$1:$A$2)</definedName><definedName name="Fine">SUM(Sheet1!$A$1:$A$2)</definedName><definedName name="_xlnm.Print_Titles" localSheetId="0">Sheet1!$1:$2</definedName></definedNames>"#,
+    );
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+    let p = package(
+        ".xlsx",
+        &[
+            ("[Content_Types].xml", CT_XLSX),
+            ("_rels/.rels", ROOT_RELS_XLSX),
+            ("xl/workbook.xml", &wb),
+            ("xl/_rels/workbook.xml.rels", WB_RELS),
+            ("xl/styles.xml", STYLES),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ],
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    let names: Vec<_> = r.problems.iter().filter(|p| p.what.starts_with("defined name")).collect();
+    assert_eq!(names.len(), 1, "{:?}", r.problems);
+    assert!(names[0].what.contains("\"Used\""));
+}
+
+#[test]
+fn formulas_that_read_labels_or_miss_every_criterion_are_flagged() {
+    let p = workbook(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1"><f>SUM(A1:A2)</f></c><c r="C1"><f>COUNTIF(A1:A2,"x")</f></c><c r="D1"><v>5</v></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Kind</t></is></c><c r="B2"><f>SUM(D1:D2)</f></c><c r="C2"><f>COUNTIF(A1:A2,"y")</f></c></row><row r="3"><c r="C3"><f>COUNTIF(A1:A2,"z")</f></c><c r="C4"><f>COUNTIF(A1:A2,"Name")</f></c></row></sheetData>"#,
+        STYLES,
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    let text: Vec<_> = r.problems.iter().filter(|p| p.what.contains("holds text and no numbers")).collect();
+    assert_eq!(text.len(), 1, "{:?}", r.problems);
+    assert_eq!(text[0].place, "Data!B1");
+    // "Name" is found, so the group of four is not all misses.
+    assert!(!r.problems.iter().any(|p| p.what.contains("find what they look for")), "{:?}", r.problems);
+
+    let p = workbook(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="C1"><f>COUNTIF(A1:A2,"x")</f></c></row><row r="2"><c r="C2"><f>COUNTIF(A1:A2,"y")</f></c></row><row r="3"><c r="C3"><f>COUNTIF(A1:A2,"z")</f></c></row></sheetData>"#,
+        STYLES,
+    );
+    let r = check(&p, &Options::default()).unwrap();
+    assert!(r.problems.iter().any(|p| p.what.contains("none of the 3 formulas")), "{:?}", r.problems);
+}
+
+#[test]
+fn a_page_estimate_reads_as_a_range() {
+    let p = crate::Pages { estimate: 4.5, words: 1406, breaks: 0, page_size: "Letter".into() };
+    let d = p.describe();
+    assert!(d.contains("4 to 5") && d.contains("not to move the estimate"), "{d}");
+    let p = crate::Pages { estimate: 1.0, ..p };
+    assert!(p.describe().contains("show 1 to 2") || p.describe().contains("show 1;"), "{}", p.describe());
+}

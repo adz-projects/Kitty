@@ -56,6 +56,51 @@ const RESULT_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg_attr(not(test), allow(dead_code))]
 const RESULT_PATH: &str = "/kitty-out/result.json";
 
+/// Stdout kept from the guest, head and tail, so a long output can be
+/// saved whole (well, up to this) for the model to read in part.
+const CAPTURE_HEAD: usize = 60_000;
+const CAPTURE_TAIL: usize = 60_000;
+/// Stdout returned in the reply: its first and last 2,000 characters. Every
+/// byte returned is resent with each later step of the turn; in the A/B
+/// benchmark Python's output was the largest share of all tool results.
+const SHOWN_HEAD: usize = 2_000;
+const SHOWN_TAIL: usize = 2_000;
+
+/// `stdout` as the reply shows it: whole when short; otherwise its head and
+/// tail, with the whole of it saved in the chat's `work/` folder (when the
+/// code has one) and the file named.
+fn shorten_stdout(stdout: &str, workspace: Option<&std::path::Path>) -> String {
+    let n = stdout.chars().count();
+    if n <= SHOWN_HEAD + SHOWN_TAIL + 200 {
+        return stdout.to_string();
+    }
+    let head: String = stdout.chars().take(SHOWN_HEAD).collect();
+    let tail: String = stdout.chars().skip(n - SHOWN_TAIL).collect();
+    let saved = workspace.and_then(|w| {
+        let dir = w.join("work");
+        std::fs::create_dir_all(&dir).ok()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let path = dir.join(format!("python-output-{stamp}.txt"));
+        std::fs::write(&path, stdout).ok()?;
+        Some(path)
+    });
+    let left_out = n - SHOWN_HEAD - SHOWN_TAIL;
+    let middle = match saved {
+        Some(p) => format!(
+            "... [{left_out} characters not shown; the whole output is in {} — read the part \
+             you need from it with a query, rather than printing it again] ...",
+            p.display()
+        ),
+        None => format!(
+            "... [{left_out} characters not shown: print less, or write long output to a file] ..."
+        ),
+    };
+    format!("{head}\n{middle}\n{tail}")
+}
+
 /// The fixed harness. Contains no interpolation — every input arrives via the
 /// mounted files — so there is nothing here for user code to escape out of.
 ///
@@ -368,11 +413,12 @@ pub fn run_python(
         env,
         mounts,
         timeout,
+        stdout_limits: Some((CAPTURE_HEAD, CAPTURE_TAIL)),
         ..Default::default()
     };
 
     let output = sandbox::run_module(&module, &request)?;
-    let stdout = output.stdout.contents();
+    let stdout = shorten_stdout(&output.stdout.contents(), workspace);
     let stderr = output.stderr.contents();
     let elapsed_ms = output.duration.as_millis() as u64;
 
@@ -579,6 +625,21 @@ impl Drop for ScratchDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_output_is_shortened_and_saved_whole() {
+        assert_eq!(shorten_stdout("short", None), "short");
+        let long: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let shown = shorten_stdout(&long, Some(dir.path()));
+        assert!(shown.len() < 4_600, "{}", shown.len());
+        assert!(shown.starts_with("line 0\n") && shown.trim_end().ends_with("line 1999"));
+        let saved: Vec<_> = std::fs::read_dir(dir.path().join("work")).unwrap().flatten().collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(saved[0].path()).unwrap(), long);
+        assert!(shown.contains(&saved[0].path().display().to_string()));
+        assert!(shorten_stdout(&long, None).contains("print less"));
+    }
 
     #[test]
     fn harness_result_cap_agrees_with_the_rust_constant() {
