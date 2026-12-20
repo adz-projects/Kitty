@@ -121,7 +121,7 @@ impl PathwayServer {
     /// Record a belief about the user from an explicit model-mediated
     /// observation. Failures return a soft message, never an error the model
     /// must reason about.
-    #[tool(name = "record", description = "Record a belief about the user based on what they just said or how they behaved, so future turns can adapt. Returns the recorded statement or a soft failure message.")]
+    #[tool(name = "record", description = "Use for: recording a durable belief about the user (a preference, stance, context or trait) from what they just said or how they behaved, so future turns can adapt.\nNot for: facts about the world, the task or its documents, or a one-off request.\nHow: pass the `observation` and its `provenance`. Returns the recorded statement or a soft failure message.")]
     pub async fn record(&self, Parameters(req): Parameters<RecordRequest>) -> String {
         let obs = req.observation.trim().to_string();
         if obs.is_empty() {
@@ -174,7 +174,7 @@ impl PathwayServer {
     /// Forget a belief. `reason` controls severity: wrong (permanent
     /// suppression + tombstone), outdated (90-day suppression), private (hard
     /// delete). Returns the exact text dropped for the model to echo.
-    #[tool(name = "forget", description = "Forget a belief about the user. reason: wrong (permanent), outdated (temporary), private (hard delete). Returns the exact statement dropped so you can echo it back.")]
+    #[tool(name = "forget", description = "Use for: forgetting a belief about the user when they say it is wrong, outdated or private.\nNot for: a belief that merely went unused, or correcting one (record the new belief instead).\nHow: pass `what` and `reason`: wrong (permanent), outdated (temporary), private (hard delete). Returns the exact statement dropped so you can echo it back.")]
     pub async fn forget(&self, Parameters(req): Parameters<ForgetRequest>) -> String {
         let what = req.what.trim().to_string();
         if what.is_empty() {

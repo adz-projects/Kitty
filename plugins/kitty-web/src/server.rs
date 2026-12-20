@@ -247,7 +247,7 @@ fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> St
 impl KittyWebServer {
     #[tool(
         name = "lean_web_search",
-        description = "Searches the web and returns results with their titles, addresses, snippets and dates. Up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index of the results instead of their detail. Every reply has a search_id: lean_web_search_read_chunk returns the full detail of any result in it. Read a promising result with lean_web_scrape."
+        description = "Use for: finding pages on the web: results with titles, addresses, snippets and dates.\nNot for: reading a page (lean_web_scrape), a document you know the title of but cannot reach (lean_web_find_document), or a fact already in the chat or its files.\nHow: up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index instead of detail. Every reply has a search_id for lean_web_search_read_chunk. Read promising results with lean_web_scrape."
     )]
     pub async fn web_search(&self, Parameters(req): Parameters<WebSearchRequest>) -> String {
         guarded_async(search::web_search(
@@ -262,7 +262,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_search_read_chunk",
-        description = "Returns the full detail (address, snippet, date) of results from an earlier lean_web_search, by its search_id and the results' ids, at most 5 a call."
+        description = "Use for: the full detail (address, snippet, date) of results from an earlier lean_web_search.\nNot for: a page's content (lean_web_scrape) or a new search.\nHow: pass the search_id and the results' ids, at most 5 a call."
     )]
     pub fn web_search_read_chunk(
         &self,
@@ -273,7 +273,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Reads a web page and returns its content as Markdown (or plain text), 12,000 characters at a time: pass the reply's metadata.next_offset as offset to continue, or a `query` to get only the matching parts. A link to a document (PDF, Word, Excel, CSV, text) is downloaded instead, and the reply gives its local path (cached_path) and which reader opens it. Several pages at once: pass up to 5 more in `urls` and they are fetched together, each page shorter. A blocked or vanished page may be answered from an archived copy, with its date. Document files a page links to or hides are listed in document_candidates. To keep a page or document as a file, pass path: it is saved there directly, which is faster and exact."
+        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or reading more pages once you have enough to write: save a first version of the deliverable, then fill gaps.\nHow: pass `url`; continue with the reply's metadata.next_offset as offset, or pass `query` for only the matching parts. Up to 5 more pages in `urls` are fetched together, each shorter. Pass `path` to save the page or document to a file directly, which is faster and exact. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
         if let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -330,7 +330,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_find_document",
-        description = "Finds a report, paper or dataset as a downloadable file by its title. Use it when a page hides the document behind a form or login, or its link is dead: copies are often published elsewhere. Returns file links, best match to the title first; download one with lean_web_scrape, and check it is the edition you want."
+        description = "Use for: finding a report, paper or dataset as a downloadable file by its title, when a page hides it behind a form or login or its link is dead: copies are often published elsewhere.\nNot for: general searches (lean_web_search) or a document whose link works (lean_web_scrape).\nHow: pass `title` (and `publisher` if known); file links come back best match first. Download one with lean_web_scrape, and check it is the edition you want."
     )]
     pub async fn web_find_document(
         &self,

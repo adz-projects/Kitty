@@ -856,7 +856,7 @@ fn doc_load_error(document_id: &str, err: doc_store::LoadError) -> String {
 impl KittyToolsServer {
     #[tool(
         name = "lean_word_read_text",
-        description = "Reads a Word document's (.docx) text, 200 paragraphs at a time, or only the paragraphs containing `query`, including text in tables and text boxes. For a long document, read lean_word_read_outline first."
+        description = "Use for: reading a Word document's (.docx) text, including text in tables and text boxes, 200 paragraphs at a time, or only the paragraphs containing `query`.\nNot for: PDFs (lean_pdf_read_text), plain text files (lean_file_read), or checking whether a file opens (lean_office_check).\nHow: for a long document, read lean_word_read_outline first; continue with lean_doc_read_chunk by the reply's document_id."
     )]
     pub async fn word_read_text(&self, Parameters(req): Parameters<WordReadTextRequest>) -> String {
         offload(move || {
@@ -988,7 +988,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_read_chunk",
-        description = "Continues reading a document that lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline already opened, from any position, by its document_id, without parsing the file again."
+        description = "Use for: continuing to read a document that lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline already opened, from any position, without parsing the file again.\nNot for: a file no reader has opened yet (open it first), or finding a word in it (lean_doc_search).\nHow: pass the reader's document_id and `offset`."
     )]
     pub async fn doc_read_chunk(&self, Parameters(req): Parameters<DocReadChunkRequest>) -> String {
         offload(move || {
@@ -1046,7 +1046,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_search",
-        description = "Finds `query` anywhere in a document one of the readers already opened, by its document_id, and returns the matching pages, paragraphs or lines with their positions."
+        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet, or searching many files at once (lean_shell's findstr or grep).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
     )]
     pub async fn doc_search(&self, Parameters(req): Parameters<DocSearchRequest>) -> String {
         offload(move || guarded(move || {
@@ -1098,7 +1098,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_read_outline",
-        description = "Returns a Word document's headings (levels 1-4), including any inside tables and text boxes. Read it first to find your way around a long document."
+        description = "Use for: a Word document's headings (levels 1-4), including any inside tables and text boxes, to find your way around a long document.\nNot for: the document's text (lean_word_read_text) or PDFs (lean_pdf_read_outline).\nHow: read it first for a long document, then read the sections you need."
     )]
     pub async fn word_read_outline(
         &self,
@@ -1150,7 +1150,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_word_write_doc",
-        description = "Creates a Word document (.docx), or appends to one, from Markdown-style text: headings, lists, tables, bold, italic and links. The document is built to be accessible (real headings, table headers, a language)."
+        description = "Use for: creating a Word document (.docx), or appending to one, from Markdown-style text: headings, lists, tables, bold, italic and links. It is built accessible (real headings, table headers, a language).\nNot for: a script that builds the .docx: the Python sandbox has no Word library, and this tool needs none. Not for plain text or Markdown files (lean_file_write).\nHow: pass `path` (in outputs/ for a deliverable) and `doc_text`; for a long document, create it with the first part and append the rest with write_mode \"append\". Check it with lean_office_check before handing it over."
     )]
     pub async fn word_write_doc(&self, Parameters(req): Parameters<WordWriteDocRequest>) -> String {
         offload(move || guarded(move || {
@@ -1236,7 +1236,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_write",
-        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. Pass `read_back` with the key cells (totals, results) to see their computed values in the reply: the file is already checked, so there is no need to open or read it again afterwards. To change a workbook it wrote, call it again with mode \"update\". For a workbook with several sheets or many rows, write one sheet per call: the first with mode \"create\", each further sheet with mode \"update\". A sheet's rows can be given as `csv` text instead of `rows`. No charts, Excel tables, data validation or merged cells."
+        description = "Use for: making an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, fonts, column widths and frozen panes. Formulas are checked, computed and saved with their values.\nNot for: a script that builds the .xlsx: the Python sandbox has no openpyxl or other Excel library, and this tool needs none. No charts, Excel tables, data validation or merged cells.\nHow: pass `path` (in outputs/ for a deliverable) and `sheets`, each with `rows` or `csv` text. For several sheets or many rows, write one sheet per call: the first with mode \"create\", each further one with mode \"update\". Pass `read_back` with the key cells (totals, results) to see their computed values; the file is already checked, so there is no need to open it again. A formula Excel could not read stops the write and is named."
     )]
     pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
         offload(move || guarded(move || tools::office::excel_write(req))).await
@@ -1244,7 +1244,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_office_check",
-        description = "Checks a Word or Excel file you made the way Word and Excel will meet it: whether it opens or needs repair (and why), every formula that ends in an error after recalculating, formulas Excel cannot parse, and a document's estimated page count (a range, not exact; a PDF's count is exact). Pass `cells` to read recalculated values. Run it before handing over a .docx or .xlsx."
+        description = "Use for: checking a Word or Excel file the way Word and Excel will meet it: whether it opens or needs repair (and why), formulas Excel cannot parse, formulas that end in an error after recalculating, and a document's estimated page count (a range; a PDF's is exact).\nNot for: reading a document's text (the readers do that), or a workbook lean_excel_write just wrote, which it has already checked.\nHow: run it before handing over a .docx or .xlsx you made another way; pass `cells` to read recalculated values. Do not rework a document for a fraction of a page."
     )]
     pub async fn office_check(&self, Parameters(req): Parameters<OfficeCheckRequest>) -> String {
         offload(move || {
@@ -1257,7 +1257,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_inspect",
-        description = "Returns a spreadsheet's sheets with their sizes and header rows (.xlsx, .xls, .ods). Call it before lean_excel_read_rows."
+        description = "Use for: a spreadsheet's sheets with their sizes and header rows (.xlsx, .xls, .ods), before reading it.\nNot for: reading the cells (lean_excel_read_rows) or checking a workbook you made (lean_office_check).\nHow: call it before lean_excel_read_rows, to choose the sheet and range."
     )]
     pub async fn excel_inspect(&self, Parameters(req): Parameters<ExcelInspectRequest>) -> String {
         offload(move || guarded(move || tools::excel::excel_inspect(&req.path))).await
@@ -1265,7 +1265,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_excel_read_rows",
-        description = "Reads rows from a spreadsheet (.xlsx, .xls, .ods) as JSON objects or CSV, 500 at a time: one sheet, a cell range, or only the rows containing `query`."
+        description = "Use for: reading rows from a spreadsheet (.xlsx, .xls, .ods) as JSON objects or CSV, 500 at a time: one sheet, a cell range, or only the rows containing `query`.\nNot for: recalculated formula values in a workbook you wrote (lean_office_check with `cells`), or CSV text files (lean_file_read).\nHow: run lean_excel_inspect first, then read by sheet, range or `query`; continue a long sheet with `offset`."
     )]
     pub async fn excel_read_rows(
         &self,
@@ -1288,7 +1288,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_text",
-        description = "Reads a PDF's text page by page: a page range, or only the pages containing `query`. For a long PDF, read lean_pdf_read_outline first."
+        description = "Use for: reading a PDF's text page by page: a page range, or only the pages containing `query`.\nNot for: Word files or text files, which have their own readers, or images of pages (lean_read_image).\nHow: for a long PDF, read lean_pdf_read_outline first; continue with lean_doc_read_chunk by the reply's document_id."
     )]
     pub async fn pdf_read_text(&self, Parameters(req): Parameters<PdfReadTextRequest>) -> String {
         offload(move || {
@@ -1307,7 +1307,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_outline",
-        description = "Returns a PDF's bookmarks (its table of contents), if it has any. Read it first to find the pages you need in a long PDF."
+        description = "Use for: a PDF's bookmarks (its table of contents), if it has any, to find the pages you need in a long PDF.\nNot for: the PDF's text (lean_pdf_read_text) or Word documents (lean_word_read_outline).\nHow: read it first, then read the pages you need."
     )]
     pub async fn pdf_read_outline(
         &self,
@@ -1318,7 +1318,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_analyze_workspace",
-        description = "Lists the files and folders under a folder, to see what is there before reading anything; for a file, returns its details."
+        description = "Use for: seeing which files and folders a folder holds before reading anything, or a file's details.\nNot for: reading what a file says (use the reader for its type) or searching inside files (lean_shell's findstr or grep).\nHow: pass `path`, or omit it for the chat's folder."
     )]
     pub async fn analyze_workspace(
         &self,
@@ -1337,7 +1337,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_read",
-        description = "Reads a text file (code, Markdown, CSV, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`. PDFs, Word files, spreadsheets and images have their own readers."
+        description = "Use for: reading a text file (code, Markdown, CSV, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`.\nNot for: PDFs, Word files, spreadsheets or images, which have their own readers (lean_pdf_read_text, lean_word_read_text, lean_excel_read_rows, lean_read_image).\nHow: read the first page, then continue with lean_doc_read_chunk by the reply's document_id; the line numbers are the ones lean_file_replace_lines takes."
     )]
     pub async fn file_read(&self, Parameters(req): Parameters<FileReadRequest>) -> String {
         offload(move || {
@@ -1355,7 +1355,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_read_image",
-        description = "Shows you an image file (png, jpg, gif, webp, bmp) so you can see it. Use it, not lean_file_read, for images; it only helps a model that can see images."
+        description = "Use for: looking at an image file (png, jpg, gif, webp, bmp).\nNot for: text files (lean_file_read), or a model that cannot see images, which it does not help.\nHow: pass the image's `path`."
     )]
     pub async fn read_image(
         &self,
@@ -1395,7 +1395,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_write",
-        description = "Creates a text file, or replaces one entirely, with the content given; missing folders are created. One call holds at most about 20,000 characters: write a longer file in parts, the first with this tool and each next one with lean_file_append. To change part of a file, use lean_file_replace_str or lean_file_replace_lines. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
+        description = "Use for: creating a text file, or replacing one entirely, with the content given; missing folders are created.\nNot for: changing part of a file (lean_file_replace_str or lean_file_replace_lines), Word or Excel files (lean_word_write_doc, lean_excel_write), or content over about 20,000 characters in one call.\nHow: write a longer file in parts, the first with this tool and each next one with lean_file_append. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
     )]
     pub async fn file_write(&self, Parameters(req): Parameters<FileWriteRequest>) -> String {
         offload(move || {
@@ -1408,7 +1408,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_append",
-        description = "Adds text to the end of an existing text file: a running log, or the next part of a long file begun with lean_file_write. Keep one call under about 20,000 characters."
+        description = "Use for: adding text to the end of an existing text file: a running log, or the next part of a long file begun with lean_file_write.\nNot for: a file that does not exist yet (lean_file_write), or text that belongs in the middle of a file (lean_file_replace_str).\nHow: keep one call under about 20,000 characters, and continue with another append."
     )]
     pub async fn file_append(&self, Parameters(req): Parameters<FileAppendRequest>) -> String {
         offload(move || {
@@ -1421,7 +1421,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_str",
-        description = "Edits a file by replacing exact text: old_str must match one place in the file (or pass replace_all to change every match). The usual way to change part of a file; the result shows the edited lines as they now read."
+        description = "Use for: changing part of a text file by replacing exact text; the usual way to edit a file.\nNot for: rewriting most of a file (lean_file_write) or Word and Excel files.\nHow: old_str must match one place in the file (or pass replace_all to change every match); copy it exactly from what you read. The result shows the edited lines as they now read."
     )]
     pub async fn file_replace_str(
         &self,
@@ -1443,7 +1443,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_file_replace_lines",
-        description = "Edits a file by replacing a range of lines, numbered as lean_file_read shows them, with new text. The result shows the new lines with their new numbers, for the next edit."
+        description = "Use for: replacing a range of lines in a text file with new text, when you know the line numbers.\nNot for: an edit you can describe by its text (lean_file_replace_str is safer), or Word and Excel files.\nHow: number lines as lean_file_read shows them. The result shows the new lines with their new numbers; use those for the next edit, not the old ones."
     )]
     pub async fn file_replace_lines(
         &self,
@@ -1465,7 +1465,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_cache_list",
-        description = "Lists the files this chat has downloaded with lean_web_scrape: each one's path, size and the URL it came from. Use it to find a downloaded file again when its path is no longer at hand, then open the path with the reader for its type. Downloads are removed after the chat has gone a day without use."
+        description = "Use for: finding a file this chat downloaded with lean_web_scrape when its path is no longer at hand: each download's path, size and source URL.\nNot for: the chat's own files (lean_analyze_workspace), or reading a download (open its path with the reader for its type).\nHow: call it with no arguments. Downloads are removed after the chat has gone a day without use; scrape the URL again for a removed one."
     )]
     pub async fn cache_list(&self) -> String {
         offload(move || guarded(tools::cache::cache_list)).await
@@ -1569,7 +1569,7 @@ impl KittyToolsServer {
 impl KittyToolsServer {
     #[tool(
         name = "generate_accessible_table",
-        description = "Renders a WCAG 2.2 AA compliant HTML table inline in the chat. Use it when the individual values matter -- comparisons across more than two dimensions, or any data a reader needs to read exactly. Use generate_accessible_chart instead when the shape of the numbers is the point, not the exact values. Every row must have exactly as many values as there are headers."
+        description = "Use for: showing a table inline in the chat (WCAG 2.2 AA compliant HTML) when the individual values matter: comparisons across more than two dimensions, or data a reader needs to read exactly.\nNot for: a file the user asked for (lean_excel_write or lean_word_write_doc), or numbers whose shape is the point (generate_accessible_chart).\nHow: every row must have exactly as many values as there are headers."
     )]
     pub fn generate_accessible_table(
         &self,
@@ -1587,7 +1587,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_svg",
-        description = "Draws a process, hierarchy or user-journey diagram as an accessible SVG, rendered inline in the chat. Use this for anything with steps, actors, branches or stages -- pick diagram_type by the shape of your data (see its description). Do NOT use it for numeric data -- use generate_accessible_chart for that, or generate_accessible_table for raw values. Every node comes from `steps`; there is no built-in content. Example, a branching flowchart: {\"diagram_type\":\"flowchart\",\"title\":\"Login\",\"description\":\"How a login request is authenticated.\",\"steps\":[{\"id\":\"a\",\"text\":\"Receive request\",\"type\":\"start\",\"next\":[\"b\"]},{\"id\":\"b\",\"text\":\"Credentials valid?\",\"type\":\"decision\",\"next\":[\"c\",\"d\"]},{\"id\":\"c\",\"text\":\"Issue token\",\"type\":\"end\"},{\"id\":\"d\",\"text\":\"Return 401\",\"type\":\"end\"}]}"
+        description = "Use for: a process, hierarchy or user-journey diagram shown in the chat as an accessible SVG: anything with steps, actors, branches or stages.\nNot for: numeric data (generate_accessible_chart, or generate_accessible_table for raw values), or a diagram type steps cannot express (generate_accessible_mermaid).\nHow: pick diagram_type by the shape of your data (see its description); every node comes from `steps`, with no built-in content. Example: {\"diagram_type\":\"flowchart\",\"title\":\"Login\",\"description\":\"How a login request is authenticated.\",\"steps\":[{\"id\":\"a\",\"text\":\"Receive request\",\"type\":\"start\",\"next\":[\"b\"]},{\"id\":\"b\",\"text\":\"Credentials valid?\",\"type\":\"decision\",\"next\":[\"c\",\"d\"]},{\"id\":\"c\",\"text\":\"Issue token\",\"type\":\"end\"},{\"id\":\"d\",\"text\":\"Return 401\",\"type\":\"end\"}]}"
     )]
     pub fn generate_accessible_svg(
         &self,
@@ -1606,7 +1606,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_chart",
-        description = "Draws a bar or line chart from numeric data as an accessible SVG, with a hidden data table for screen readers. Use it when you have numbers per category and want to show comparison or trend; use generate_accessible_table when the exact values matter more than the shape. Every series must have one value per category. Example: {\"chart_type\":\"bar\",\"title\":\"Revenue by quarter\",\"description\":\"Revenue rose each quarter, with the largest jump in Q3.\",\"categories\":[\"Q1\",\"Q2\",\"Q3\",\"Q4\"],\"series\":[{\"name\":\"Revenue\",\"values\":[12.4,15.1,22.8,24.0]}],\"y_label\":\"USD millions\"}"
+        description = "Use for: a bar or line chart shown in the chat, as an accessible SVG with a hidden data table for screen readers, when you have numbers per category and want to show comparison or trend.\nNot for: exact values (generate_accessible_table), steps or processes (generate_accessible_svg), or a chart inside an Excel file, which lean_excel_write cannot make.\nHow: every series needs one value per category. Example: {\"chart_type\":\"bar\",\"title\":\"Revenue by quarter\",\"description\":\"Revenue rose each quarter, with the largest jump in Q3.\",\"categories\":[\"Q1\",\"Q2\",\"Q3\",\"Q4\"],\"series\":[{\"name\":\"Revenue\",\"values\":[12.4,15.1,22.8,24.0]}],\"y_label\":\"USD millions\"}"
     )]
     pub fn generate_accessible_chart(
         &self,
@@ -1636,7 +1636,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "generate_accessible_mermaid",
-        description = "Renders a Mermaid diagram inline in the chat. Use it when a step/edge model is too rigid: Mermaid gives you flowcharts, sequence diagrams, class diagrams, state diagrams, ER diagrams, gantt, journey maps, pie, mindmap, gitGraph, and timeline from a single source string. Preferred over generate_accessible_svg when the caller already has Mermaid source, or needs a diagram type that steps-based layout can't express. Example: {\"title\":\"Login flow\",\"description\":\"The login flow branches on whether the credentials are valid.\",\"mermaid\":\"flowchart TD\\n  A[Receive request] --> B{Credentials valid?}\\n  B -->|Yes| C[Issue token]\\n  B -->|No| D[Return 401]\"}. Rendered server-side into a static SVG shown in the chat; invalid/unsupported source returns an error instead of a blank frame."
+        description = "Use for: a Mermaid diagram shown in the chat: flowcharts, sequence, class, state and ER diagrams, gantt, journey maps, pie, mindmap, gitGraph and timeline, from one source string. Prefer it to generate_accessible_svg when you already have Mermaid source or need a type steps cannot express.\nNot for: numeric charts (generate_accessible_chart) or tables (generate_accessible_table).\nHow: it is rendered into a static SVG; invalid or unsupported source returns an error instead of a blank frame. Example: {\"title\":\"Login flow\",\"description\":\"The login flow branches on whether the credentials are valid.\",\"mermaid\":\"flowchart TD\\n  A[Receive request] --> B{Credentials valid?}\\n  B -->|Yes| C[Issue token]\\n  B -->|No| D[Return 401]\"}"
     )]
     pub fn generate_accessible_mermaid(
         &self,

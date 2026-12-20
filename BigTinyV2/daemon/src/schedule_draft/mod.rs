@@ -233,10 +233,12 @@ impl ScheduleDraftServer {
 impl ScheduleDraftServer {
     #[tool(
         name = "propose_schedule",
-        description = "Put a scheduled task to the user: what each run does, when it first runs \
-and how often it repeats. The user approves (Kitty then saves the task), asks for revisions (you \
-get their words back: revise and call again), or rejects it. Call it once the plan is ready; \
-never carry out the task yourself."
+        description = "Use for: putting a new scheduled task to the user: what each run does, \
+when it first runs and how often it repeats.\n\
+Not for: carrying out the task yourself, or changing a task that already exists \
+(propose_schedule_change).\n\
+How: call it once the plan is ready. The user approves (Kitty then saves the task), asks for \
+revisions (you get their words back: revise and call again), or rejects it."
     )]
     pub async fn propose_schedule(&self, Parameters(req): Parameters<ProposeRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {
@@ -250,9 +252,12 @@ never carry out the task yourself."
 
     #[tool(
         name = "propose_schedule_change",
-        description = "Put a change to one of the user's existing scheduled tasks to them: update \
-(give only what changes), pause, resume or delete. The user approves (Kitty then makes the \
-change), asks for revisions (revise and call again), or rejects it."
+        description = "Use for: putting a change to one of the user's existing scheduled tasks \
+to them: update, pause, resume or delete.\n\
+Not for: a new task (propose_schedule).\n\
+How: pass the task's `task_id` and `action`; for an update, give only what changes. The user \
+approves (Kitty then makes the change), asks for revisions (revise and call again), or rejects \
+it."
     )]
     pub async fn propose_schedule_change(&self, Parameters(req): Parameters<ChangeRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {

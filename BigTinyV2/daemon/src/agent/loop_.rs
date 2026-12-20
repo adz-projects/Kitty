@@ -3949,7 +3949,7 @@ impl AgentLoop {
                             "type": "function",
                             "function": {
                                 "name": BUDGET_TOOL,
-                                "description": "Request additional steps to continue the current task",
+                                "description": "Use for: continuing a task that still has work left, when the step checkpoint asks.\nNot for: a task that is done, or one you cannot move forward: give your answer instead.\nHow: say in two or three lines what is done and what remains, then call it with no arguments for 20 more steps.",
                                 "parameters": {"type": "object", "properties": {}}
                             }
                         }));

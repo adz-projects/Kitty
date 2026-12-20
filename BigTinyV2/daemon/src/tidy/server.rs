@@ -113,10 +113,11 @@ fn unknown<'a>(state: &TidyState, refs: impl IntoIterator<Item = &'a String>) ->
 impl TidyServer {
     #[tool(
         name = "propose_tidy",
-        description = "Put the tidy list to the user. List the refs to delete and the refs you are \
-unsure about; every other candidate is kept. The user approves (Kitty then deletes the chats), \
-asks for revisions (you get their words back: revise and call again), or rejects it. Call it once \
-the list is ready."
+        description = "Use for: putting the tidy list to the user, once it is ready: the chats \
+to delete and the ones you are unsure about.\n\
+Not for: deleting anything yourself; every candidate you do not list is kept.\n\
+How: pass the refs in `delete` and `unsure`. The user approves (Kitty then deletes the chats), \
+asks for revisions (you get their words back: revise and call again), or rejects it."
     )]
     pub async fn propose_tidy(&self, Parameters(req): Parameters<ProposeRequest>) -> String {
         let state = match self.state(req.session_id.as_deref()).await {
@@ -137,8 +138,10 @@ the list is ready."
 
     #[tool(
         name = "read_chats",
-        description = "Read the first and last exchange of candidate chats, by ref. Only refs the \
-user has allowed you to read; ask by listing them as unsure in propose_tidy."
+        description = "Use for: reading the first and last exchange of candidate chats the user \
+has allowed you to read.\n\
+Not for: other refs: ask to read one by listing it as unsure in propose_tidy.\n\
+How: pass the `refs`."
     )]
     pub async fn read_chats(&self, Parameters(req): Parameters<ReadRequest>) -> String {
         let state = match self.state(req.session_id.as_deref()).await {

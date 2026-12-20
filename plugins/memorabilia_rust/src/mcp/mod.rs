@@ -136,7 +136,7 @@ impl MemorabiliaServer {
     /// Search the app's active memory for items relevant to a query.
     #[tool(
         name = "memorabilia_search",
-        description = "Search stored memory for items relevant to a query. Returns ranked items with their item_id, claim, confidence, and citation. Use the item_id with memorabilia_read_item to read an item's full supporting evidence. Supports offset-based pagination."
+        description = "Use for: searching stored factual memory (claims learned from documents in earlier chats) for items relevant to a query: ranked items with their item_id, claim, confidence and citation.\nNot for: the web (lean_web_search), the chat's own files, or beliefs about the user.\nHow: pass `query`; page with `offset` and `limit`. Read an item's full supporting evidence with memorabilia_read_item."
     )]
     pub async fn memorabilia_search(&self, Parameters(req): Parameters<SearchRequest>) -> String {
         let query = req.query.trim();
@@ -179,7 +179,7 @@ impl MemorabiliaServer {
     /// Read one item's full claim, supporting evidence, and citations.
     #[tool(
         name = "memorabilia_read_item",
-        description = "Read one memory item in full by its item_id (from memorabilia_search or an injected memory index): its claim, confidence, importance/urgency, whether it is disputed, and its supporting evidence with citations. Supports offset-based pagination over the supporting evidence."
+        description = "Use for: reading one memory item in full: its claim, confidence, importance and urgency, whether it is disputed, and its supporting evidence with citations.\nNot for: finding items (memorabilia_search).\nHow: pass the `item_id` from memorabilia_search or an injected memory index; page through the evidence with `offset` and `limit`."
     )]
     pub async fn memorabilia_read_item(
         &self,

@@ -210,32 +210,29 @@ impl SpecialistServer {
 impl SpecialistServer {
     #[tool(
         name = "call_specialist",
-        description = "Hand a self-contained task to a specialist agent that runs in the \
-background with its own context and tools. Returns a ticket at once; the report reaches you \
-automatically when it finishes.
-
-Delegate ONLY when all of these hold:
+        description = "Use for: handing a self-contained task to a specialist agent that runs in \
+the background with its own context and tools. Delegate ONLY when all of these hold:
 - the task needs many tool calls (a search across several sources, reading several files or \
 documents);
 - it can be done without this conversation's context, from the request and refs you pass;
 - you have other work to do while it runs.
+Specialists: `researcher` (a question needing web sources; findings with citations), \
+`summarizer` (long documents; notes and anchors; one run per ref), `locator` (where something \
+is across files; paths only). `list_specialists` shows the others.
 
-NEVER delegate:
+Not for (NEVER delegate):
 - a single lookup, file read or command;
 - anything answerable from the conversation so far;
 - anything you could finish yourself in about 3 tool calls;
 - a follow-up question about the user's last message.
 If unsure, do it yourself.
 
-Put independent pieces in ONE call (several refs, or one request covering them), not one call \
-per small step. Pass document ids and paths in `refs`, never pasted content. Do not wait idly: \
-carry on, and call `await_specialists` only when nothing else is left. Every report is collected \
-before your answer counts.
-
-Specialists: `researcher` (a question needing web sources; findings with citations), \
-`summarizer` (long documents; notes and anchors; one run per ref), `locator` (where something \
-is across files; paths only). `list_specialists` shows the others. More refs than the limit is \
-refused outright. Pass `host` only when you were told to choose one."
+How: pass `specialist` and `request`; put independent pieces in ONE call (several refs, or one \
+request covering them), not one call per small step. Pass document ids and paths in `refs`, never \
+pasted content; more refs than the limit is refused outright. Pass `host` only when you were told \
+to choose one. It returns a ticket at once and the report reaches you automatically when it \
+finishes: do not wait idly, carry on, and call `await_specialists` only when nothing else is \
+left. Every report is collected before your answer counts."
     )]
     pub async fn call_specialist(&self, Parameters(req): Parameters<CallRequest>) -> String {
         let Some(app_id) = self.app_for(req.session_id.as_deref()).await else {
@@ -406,12 +403,13 @@ refused outright. Pass `host` only when you were told to choose one."
 
     #[tool(
         name = "await_specialists",
-        description = "Wait for reports from specialists started with `call_specialist`. \
-Reports arrive on their own, so call this only when you have nothing else to do. No `tickets`: \
-every outstanding report. `wait`: \"any\" returns the next to finish (prefer it, and act on \
-each report as it lands); \"all\" (default) waits for every selected ticket; \"none\" returns \
-only what is already finished. `still_running` lists tickets still working; they will reach you \
-without being asked for."
+        description = "Use for: waiting for reports from specialists started with \
+`call_specialist`, when you have nothing else to do.\n\
+Not for: while other work is left: reports arrive on their own.\n\
+How: no `tickets` means every outstanding report. `wait`: \"any\" returns the next to finish \
+(prefer it, and act on each report as it lands); \"all\" (default) waits for every selected \
+ticket; \"none\" returns only what is already finished. `still_running` lists tickets still \
+working; they will reach you without being asked for."
     )]
     pub async fn await_specialists(&self, Parameters(req): Parameters<AwaitRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {
@@ -432,9 +430,11 @@ without being asked for."
 
     #[tool(
         name = "list_specialists",
-        description = "List the specialists you can delegate to, with what each is for. Only \
-needed when a task meets `call_specialist`'s rules for delegating and none of the specialists it \
-names fits."
+        description = "Use for: listing the specialists you can delegate to, with what each is \
+for, when a task meets `call_specialist`'s rules for delegating and none of the specialists it \
+names fits.\n\
+Not for: any other time; the usual specialists are named in `call_specialist`.\n\
+How: call it with no arguments."
     )]
     pub async fn list_specialists(&self, Parameters(req): Parameters<ListRequest>) -> String {
         let Some(app_id) = self.app_for(req.session_id.as_deref()).await else {
@@ -462,9 +462,11 @@ names fits."
 
     #[tool(
         name = "debate_order",
-        description = "Only in a debate the user started with /debate. Call once, after round 1, \
-with every persona's name and the total number of rounds. Returns the speaking order for each \
-round from round 2 on; follow it exactly, one speaker at a time."
+        description = "Use for: the speaking order of a debate the user started with /debate, \
+for each round from round 2 on.\n\
+Not for: any chat without /debate, or round 1, which runs in parallel.\n\
+How: call it once, after round 1, with every persona's name in `personas` and the total number \
+of `rounds`; follow the order exactly, one speaker at a time."
     )]
     pub async fn debate_order(&self, Parameters(req): Parameters<DebateOrderRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {

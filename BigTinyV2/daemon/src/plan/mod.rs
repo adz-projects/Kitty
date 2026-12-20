@@ -535,10 +535,12 @@ impl PlanServer {
 impl PlanServer {
     #[tool(
         name = "plan",
-        description = "Keep a plan for a task that takes several steps. `set` the steps once, \
-before starting (short, at most 12); mark each `done` as you finish it; `revise` the unfinished \
-steps if the approach changes; `drop` the plan if the task is abandoned. Each reply names the \
-next step. Skip it for a task of one or two steps."
+        description = "Use for: keeping the steps of a task that takes three or more, and \
+ticking them off; each reply names the next step.\n\
+Not for: a task of one or two steps, or for notes and results, which belong in files.\n\
+How: `set` the steps once, before starting (short, at most 12); mark each `done` as you finish \
+it; `revise` the unfinished steps if the approach changes; `drop` the plan if the task is \
+abandoned."
     )]
     pub async fn plan(&self, Parameters(req): Parameters<PlanRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {

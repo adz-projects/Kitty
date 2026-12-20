@@ -208,8 +208,10 @@ pub fn load_group_tool(catalog: &[ToolGroup]) -> ToolDefinition {
     ToolDefinition {
         name: LOAD_GROUP_TOOL.to_string(),
         description: format!(
-            "Load a group of tools you were not given, when this request needs them. \
-             Groups: {}. Groups already loaded are a no-op.",
+            "Use for: loading a group of tools you were not given, when this request needs \
+             them. Groups: {}.\n\
+             Not for: a group already loaded (a no-op), or a tool you already have.\n\
+             How: pass the `group` by name; its tools are then offered to you.",
             groups.join("; ")
         ),
         input_schema: json!({

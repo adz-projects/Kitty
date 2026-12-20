@@ -240,7 +240,7 @@ async fn execute_python(req: ExecutePythonRequest) -> String {
 impl KittyWasmServer {
     #[tool(
         name = "execute_math_python",
-        description = "Runs Python 3 code in a sandbox and returns the value the code assigns to `result`, as JSON; anything it prints comes back separately. Use it whenever a figure must be exact: arithmetic, counting, totals and averages, statistics, dates, and parsing or searching text and data with code. Working these out in prose is error-prone; this is not. The chat's folder is open to the code (at /work, which is also the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Only the files the user asked for go in the folder's outputs/ subfolder, which the user sees as deliverables; scripts, notes and test files go in work/. The standard library is available; there is no network. Small data can also go in the code itself or in `variables`."
+        description = "Use for: Python 3 whenever a figure must be exact (arithmetic, counting, totals and averages, statistics, dates) and for parsing or searching text and data with code; working these out in prose is error-prone.\nNot for: making .xlsx or .docx files: only the standard library is available (no openpyxl, xlsxwriter or python-docx), so use lean_excel_write or lean_word_write_doc, and never write an Excel or Word file format by hand. Not for searching at length for a better answer before the deliverable exists: save one that meets the requirements, then refine. No network.\nHow: assign the answer to `result` (returned as JSON); anything printed comes back separately. The chat's folder is open at /work (the working folder, or by its own path), and files the web tools downloaded are readable in /cache. Small data can go in the code itself or in `variables`. Only files the user asked for go in outputs/; scripts, notes and test files go in work/."
     )]
     pub async fn execute_math_python(
         &self,
@@ -251,7 +251,7 @@ impl KittyWasmServer {
 
     #[tool(
         name = "wasm_run_module",
-        description = "Runs a WebAssembly program (a .wasm or .wat WASI command) in the sandbox and returns its output and exit code. Use it only to run a .wasm file you were given or built; for ordinary scripting use execute_math_python. No network; the only folder it can reach is `workspace`, opened at /work."
+        description = "Use for: running a WebAssembly program (a .wasm or .wat WASI command) you were given or built, and getting its output and exit code.\nNot for: ordinary scripting or calculation (execute_math_python). No network.\nHow: pass `module_path`, and `args` if it takes any; the only folder it can reach is `workspace`, opened at /work."
     )]
     pub async fn wasm_run_module(&self, Parameters(req): Parameters<RunModuleRequest>) -> String {
         // Blocking sandbox work off the reactor — see `execute_python` above
@@ -324,7 +324,7 @@ impl KittyWasmServer {
 
     #[tool(
         name = "wasm_guest_status",
-        description = "Says whether the sandbox's Python interpreter is installed, and installs it with install=true (a ~26 MB download, checksum-verified). Use it only when execute_math_python reports the interpreter missing."
+        description = "Use for: installing the sandbox's Python interpreter when execute_math_python reports it missing.\nNot for: anything else; when Python runs, there is nothing to do here.\nHow: call it to see whether the interpreter is installed; install=true downloads it (about 26 MB, checksum-verified)."
     )]
     pub async fn wasm_guest_status(
         &self,

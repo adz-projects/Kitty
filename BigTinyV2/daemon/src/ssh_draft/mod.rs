@@ -227,10 +227,12 @@ impl SshDraftServer {
 impl SshDraftServer {
     #[tool(
         name = "ssh_inspect",
-        description = "Run one read-only shell command on the server this chat works on, as the \
-login user, and get its output: to look at files, packages, containers, services and logs before \
-proposing a change. Never use it to change anything: changes go in a script through \
-run_ssh_script, after the user approved a plan."
+        description = "Use for: looking at the server this chat works on before proposing a \
+change: one read-only shell command as the login user (files, packages, containers, services, \
+logs), with its output.\n\
+Not for: changing anything: changes go in a script through run_ssh_script, after the user \
+approved a plan.\n\
+How: pass one `command`; anything that is not read-only asks the user first."
     )]
     pub async fn ssh_inspect(&self, Parameters(req): Parameters<InspectRequest>) -> String {
         match self.marker(req.session_id.as_deref()).await {
@@ -241,9 +243,11 @@ run_ssh_script, after the user approved a plan."
 
     #[tool(
         name = "propose_ssh_plan",
-        description = "Put a plan for changing the server to the user, once you have looked \
-around with ssh_inspect. The user approves it, asks for revisions (you get their words back: \
-revise and call again), or rejects it. Write no scripts before the plan is approved."
+        description = "Use for: putting a plan for changing the server to the user, once you \
+have looked around with ssh_inspect.\n\
+Not for: scripts: write none before the plan is approved.\n\
+How: give the `goal`, your `findings`, the `steps` and the `changes` it makes. The user approves \
+it, asks for revisions (you get their words back: revise and call again), or rejects it."
     )]
     pub async fn propose_ssh_plan(&self, Parameters(req): Parameters<PlanRequest>) -> String {
         if let Err(refusal) = self.marker(req.session_id.as_deref()).await {
@@ -260,10 +264,11 @@ revise and call again), or rejects it. Write no scripts before the plan is appro
 
     #[tool(
         name = "run_ssh_script",
-        description = "Upload a bash script (and any files it installs) to the server and run \
-it, as the login user or as root, once the user approved a plan. The user sees the script and \
-approves, revises or rejects it; Kitty then runs it and you get its exit code and output. One \
-script per call; check its result before the next."
+        description = "Use for: running a bash script (and any files it installs) on the server, \
+as the login user or as root, once the user approved a plan.\n\
+Not for: looking around (ssh_inspect), or before a plan is approved (propose_ssh_plan).\n\
+How: one script per call; check its result before the next. The user sees the script and \
+approves, revises or rejects it; Kitty then runs it and you get its exit code and output."
     )]
     pub async fn run_ssh_script(&self, Parameters(req): Parameters<RunRequest>) -> String {
         match self.marker(req.session_id.as_deref()).await {

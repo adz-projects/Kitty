@@ -166,6 +166,11 @@ binaries still match their source (CI runs it). Full detail in
   their job. So are the other 3 cache tools (view, delete, clear): the
   readers open a download's path, and the engine does the clearing.
 
+  Every tool description the model sees, these servers' and the engine's
+  own (plan, specialists, schedule, SSH, tidy, memory, `request_more_steps`,
+  the tool-group loader), has three labelled lines: `Use for:`, `Not for:`
+  (naming the tool to use instead) and `How:`. Keep new tools to that shape.
+
   **One shell tool**, `lean_shell(command, cwd?, timeout_secs?)`, judged per
   call by **`plugins/shell-policy/`**, a library the engine and Kitty both
   link (review and plan: `docs/shell-tools-review.md`). A *read* is one

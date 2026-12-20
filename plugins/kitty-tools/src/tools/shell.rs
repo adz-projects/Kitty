@@ -171,12 +171,16 @@ fn description_for(os: shell_policy::Os, path: Option<&str>) -> String {
         Os::Unix => ("sh", ";, &, |, <, >, $, ` or parentheses", ""),
     };
     format!(
-        "Runs a command in {shell}, in the chat's folder unless cwd says otherwise, and returns \
-         its output, cut short if long. These commands only read, and need no approval while \
-         they stay in the chat's folders: {reads_text}. Use one of them on its own, without \
-         {joins}. Anything else counts as a change and asks first when it reaches outside the \
-         chat's folders. To download a URL, use lean_web_scrape with path. Save scripts and test \
-         files in work/, not outputs/, which holds only what the user asked for.{extra}"
+        "Use for: running a command in {shell} and seeing its output, cut short if long. These \
+         commands only read, and need no approval while they stay in the chat's folders: \
+         {reads_text}; use one of them on its own, without {joins}.\n\
+         Not for: reading or editing a file's contents (lean_file_read and the replace tools \
+         number lines and keep the file's encoding), calculations (execute_math_python), or \
+         downloading a URL (use lean_web_scrape with path). Anything other than the reads above \
+         counts as a change and asks first when it reaches outside the chat's folders.\n\
+         How: pass `command`; it runs in the chat's folder unless `cwd` says otherwise, for up to \
+         `timeout_secs` (30 by default, 300 at most). Save scripts and test files in work/, not \
+         outputs/, which holds only what the user asked for.{extra}"
     )
 }
 
