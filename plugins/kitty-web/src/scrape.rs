@@ -904,10 +904,16 @@ pub async fn web_scrape(
                 "SCRAPE_HTTP_ERROR",
                 &format!("HTTP {} fetching URL.", status.as_u16()),
                 Some(&format!("{url}: HTTP {status}")),
-                Some(
-                    "The page may be behind a login wall, blocked, or deleted. Try \
-                     lean_web_search for an alternative source.",
-                ),
+                Some(&match (status.as_u16() == 404).then(|| guessed_misses(url)).flatten() {
+                    Some((host, n)) => format!(
+                        "{n} addresses on {host} in the last half hour did not exist. Stop \
+                         guessing paths on this site: find the page with lean_web_search \
+                         (\"site:{host}\" and what it is about) and scrape a result's URL."
+                    ),
+                    None => "The page may be behind a login wall, blocked, or deleted. Try \
+                             lean_web_search for an alternative source."
+                        .to_string(),
+                }),
             ),
         };
         // Gone, refused or broken: an archived copy is worth a look. A login
@@ -2919,5 +2925,37 @@ mod tests {
         );
         let (md, _) = extract_markdown(&html, false, false).unwrap();
         assert!(md.contains("transshipment"), "{md}");
+    }
+}
+
+/// Counts a 404 on `url`'s host and returns `(host, count)` from the third
+/// within half an hour. In the A/B benchmark one run guessed 30 drugs.com
+/// addresses in a row, each a model round trip; the plain "try a search"
+/// hint never stopped it.
+fn guessed_misses(url: &str) -> Option<(String, u32)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static MISSES: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+    const WINDOW: Duration = Duration::from_secs(30 * 60);
+    let host = reqwest::Url::parse(url).ok()?.host_str()?.trim_start_matches("www.").to_string();
+    let mut map = MISSES.get_or_init(Default::default).lock().ok()?;
+    let now = Instant::now();
+    map.retain(|_, (first, _)| now.duration_since(*first) < WINDOW);
+    let entry = map.entry(host.clone()).or_insert((now, 0));
+    entry.1 += 1;
+    (entry.1 >= 3).then_some((host, entry.1))
+}
+
+#[cfg(test)]
+mod guessed_misses_tests {
+    #[test]
+    fn the_third_missing_page_on_a_site_says_stop_guessing() {
+        let host = "https://www.example-misses.test/";
+        assert!(super::guessed_misses(&format!("{host}a")).is_none());
+        assert!(super::guessed_misses(&format!("{host}b")).is_none());
+        let (h, n) = super::guessed_misses(&format!("{host}c")).unwrap();
+        assert_eq!((h.as_str(), n), ("example-misses.test", 3));
+        assert!(super::guessed_misses("https://other-misses.test/x").is_none());
     }
 }

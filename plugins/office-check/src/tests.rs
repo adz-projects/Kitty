@@ -42,6 +42,12 @@ fn workbook(sheet_data: &str, styles: &str) -> tempfile::TempPath {
     )
 }
 
+/// A sound workbook's bytes, not written by IronCalc.
+pub(crate) fn package_bytes(_ext: &str) -> Vec<u8> {
+    let p = workbook(r#"<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>"#, STYLES);
+    std::fs::read(&p).unwrap()
+}
+
 #[test]
 fn a_sound_workbook_is_clean_and_recalculated() {
     let p = workbook(

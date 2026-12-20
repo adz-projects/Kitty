@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1255,6 +1256,36 @@ fn repeat_tool_nudge(tool_name: &str, runs: u32) -> String {
 
 [note] You have called `{tool_name}` {runs} times in a row this turn.          Before calling it again, check whether the results above already answer the          question — a paged reader returns a document_id and a window, so what you need          may already be in hand, and lean_doc_search can find a specific passage without          paging to it. If you have what you need, stop calling this tool and continue          with the task. If you genuinely need the next chunk, carry on: this is a          reminder, not a limit."
     )
+}
+
+/// A note on a failed call when the very same call (name and arguments)
+/// already failed earlier in this turn: running it again cannot give a
+/// different answer. In the A/B benchmark v3 made 58 calls straight after a
+/// failure, many of them the same call again.
+fn repeated_failure(
+    failed: &mut HashMap<String, u32>,
+    tc: &ToolCall,
+    result: &str,
+) -> Option<String> {
+    let failed_now = result.starts_with("[Tool '") || reports_tool_error(result);
+    if !failed_now {
+        return None;
+    }
+    let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = tc
+        .function
+        .get("arguments")
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let times = failed.entry(format!("{name}\u{0}{args}")).or_insert(0);
+    *times += 1;
+    (*times >= 2).then(|| {
+        format!(
+            "\n\n[note] This exact `{name}` call has now failed {} times this turn. Running \
+             it unchanged will fail again: change what you pass, or take another route.",
+            *times
+        )
+    })
 }
 
 /// Keep at most [`MAX_TITLE_WORDS`] words, marking the cut with an ellipsis
@@ -3363,6 +3394,8 @@ impl AgentLoop {
         // here: repeating a tool across separate turns is ordinary use.
         let mut repeat_tool: Option<String> = None;
         let mut repeat_runs: u32 = 0;
+        // Calls that failed this turn, by name and arguments, and how often.
+        let mut failed_calls: HashMap<String, u32> = HashMap::new();
         // The chat's task plan (`crate::plan`), when one is open, and when to
         // remind the model of its current step: on the turn's first tool
         // result and after several calls without progress, never on every
@@ -4854,6 +4887,10 @@ impl AgentLoop {
             };
             let last = turn_tool_calls.len().saturating_sub(1);
             for (idx, (tc, result)) in turn_tool_calls.iter().zip(tool_results).enumerate() {
+                let result = match repeated_failure(&mut failed_calls, tc, &result) {
+                    Some(note) => format!("{result}{note}"),
+                    None => result,
+                };
                 let content = if idx == last {
                     format!(
                         "{result}{}{}{}",
@@ -6926,6 +6963,32 @@ fn reports_tool_error(content: &str) -> bool {
                 .map(|s| s == "error")
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod repeated_failure_tests {
+    use super::repeated_failure;
+    use crate::provider::base::ToolCall;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn the_same_call_failing_twice_gets_a_note() {
+        let call = |cmd: &str| -> ToolCall {
+            serde_json::from_value(json!({
+                "id": "c1", "type": "function",
+                "function": {"name": "lean_shell", "arguments": {"command": cmd}}
+            }))
+            .unwrap()
+        };
+        let err = r#"{"status": "error", "error_code": "SHELL_NONZERO"}"#;
+        let mut failed = HashMap::new();
+        assert!(repeated_failure(&mut failed, &call("python a.py"), err).is_none());
+        assert!(repeated_failure(&mut failed, &call("python b.py"), err).is_none());
+        assert!(repeated_failure(&mut failed, &call("python a.py"), "ok").is_none());
+        let note = repeated_failure(&mut failed, &call("python a.py"), err).unwrap();
+        assert!(note.contains("failed 2 times"), "{note}");
+    }
 }
 
 #[cfg(test)]

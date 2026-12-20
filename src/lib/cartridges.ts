@@ -220,6 +220,7 @@ const TOOL_ACTIVITY: Record<string, string> = {
   lean_excel_inspect: 'Reading a spreadsheet',
   lean_excel_read_rows: 'Reading a spreadsheet',
   lean_office_check: 'Checking a file',
+  lean_excel_write: 'Writing a spreadsheet',
   lean_file_read: 'Reading a file',
   lean_doc_read_chunk: 'Reading a document',
   lean_doc_search: 'Searching a document',

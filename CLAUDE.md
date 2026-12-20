@@ -155,9 +155,9 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **19 tools on desktop, 18 on
+  `bigtiny::mcp::ensure_builtin_servers`). **20 tools on desktop, 19 on
   Android** (no `lean_shell` there): workspace, 5 file, 3
-  Word, 2 Excel, 2 PDF, the office check, image reading, the download list (`lean_cache_list`:
+  Word, 3 Excel, 2 PDF, the office check, image reading, the download list (`lean_cache_list`:
   each download's path and source URL), 2 document-handle, shell — on by
   default, since they are what makes small models usable as agents — plus
   **4** visualization tools (table, SVG diagram, chart, Mermaid) behind their
@@ -202,6 +202,27 @@ binaries still match their source (CI runs it). Full detail in
   for an app that has the tool). Scripts and test files belong in `work/`:
   the write, shell and Python descriptions say so, and a script or probe
   saved in `outputs/` gets a note saying so.
+
+  **`lean_excel_write(path, sheets, mode?, read_back?)`** writes a workbook
+  from rows of cells (numbers, text, ISO dates, `=` formulas) with header
+  rows, number formats, fills, fonts, widths (sized to fit by default) and
+  frozen panes, through IronCalc (`office-check/src/write.rs`), so a model
+  needs no openpyxl script — those were the largest part of the benchmark's
+  output. Every formula is checked against Excel's syntax first, and a
+  workbook with one Excel would refuse is not written; the saved file is
+  checked and its values computed and stored. `update` changes only a
+  workbook the tool wrote (IronCalc's stamp), since its importer drops what
+  it does not know. No charts, Excel tables, data validation or merges.
+  IronCalc's user model recalculates after every input unless paused, which
+  made a few thousand rows take minutes: the writer pauses it.
+
+  Other output-saving notes: a `lean_file_write` that resends a file mostly
+  unchanged says to use the replace tools; a failing script's shell error
+  names its failing line (Python traceback, PowerShell `At`); the third 404
+  on one site within half an hour tells the model to stop guessing addresses
+  and search; the engine notes a call that fails with the same arguments a
+  second time in a turn (`repeated_failure`); and Python's stdout is kept to
+  6 KB head + 6 KB tail and its `result` to 24 KB.
 
   The document half (Word read/write, PDF/Excel/text extraction, the cache
   below) is its own library crate, **`plugins/kitty-doc/`**, re-exported by

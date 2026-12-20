@@ -107,6 +107,77 @@ pub struct WordWriteDocRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExcelWriteRequest {
+    /// Path of the .xlsx workbook to write, e.g. "outputs/Budget.xlsx".
+    pub path: String,
+    /// The sheets to write, in tab order. Each needs a name and its rows.
+    pub sheets: Vec<ExcelSheetParam>,
+    /// "create" (default) writes a new workbook, replacing any file there;
+    /// "update" changes cells and adds sheets in a workbook this tool wrote,
+    /// keeping everything else in it.
+    pub mode: Option<String>,
+    /// Cells to report the computed value of after saving, e.g.
+    /// ["Summary!B5", "Data!D2:D4"], to confirm the totals are right.
+    pub read_back: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExcelSheetParam {
+    /// The sheet's tab name: up to 31 characters, none of : \ / ? * [ ].
+    pub name: String,
+    /// Rows of cells, top to bottom, from `start`.
+    #[schemars(schema_with = "excel_rows_schema")]
+    #[serde(default)]
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// The cell where the first row's first value goes; omit for A1.
+    pub start: Option<String>,
+    /// Column widths in characters, by column letter or range, e.g.
+    /// {"A": 30, "B:D": 12}; other columns are sized to fit their contents.
+    pub widths: Option<std::collections::BTreeMap<String, f64>>,
+    /// The first cell that scrolls: "A2" freezes row 1, "B2" row 1 and
+    /// column A, "none" freezes nothing; omit to freeze a header row.
+    pub freeze: Option<String>,
+    /// Whether the first row is a header (bold, frozen); omit to decide
+    /// from whether it is all text with more rows below it.
+    pub header: Option<bool>,
+    /// Formatting applied to ranges of cells, in order.
+    pub styles: Option<Vec<ExcelStyleParam>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExcelStyleParam {
+    /// The cells to format, e.g. "B2:D20" or "A1".
+    pub range: String,
+    /// Bold text (true) or not bold (false); omit to leave as is.
+    pub bold: Option<bool>,
+    /// Italic text (true) or not italic (false); omit to leave as is.
+    pub italic: Option<bool>,
+    /// Underlined text (true) or not (false); omit to leave as is.
+    pub underline: Option<bool>,
+    /// Text colour as a hex code like "#C00000".
+    pub color: Option<String>,
+    /// Background fill colour as a hex code like "#DDEBF7".
+    pub fill: Option<String>,
+    /// An Excel number format, e.g. "$#,##0.00", "0.0%", "#,##0", "yyyy-mm-dd".
+    pub number_format: Option<String>,
+    /// Horizontal alignment: "left", "center" or "right".
+    pub align: Option<String>,
+    /// Font size in points, e.g. 14 for a title.
+    pub font_size: Option<f64>,
+}
+
+fn excel_rows_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "array",
+            "items": { "type": ["string", "number", "boolean", "null"] }
+        },
+        "description": "Rows of cells. A cell is a number, text, true/false, or null to leave it empty. Text starting with = is a formula in Excel's English syntax (=SUM(B2:B9), =Inputs!B3*1.2, =IFERROR(B2/C2,0)); start text with ' to keep it as text. A date is written \"2025-06-27\" and becomes a real date."
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct OfficeCheckRequest {
     /// Path to the .docx, .xlsx, .xlsm or .pdf file to check.
     pub path: String,
@@ -645,8 +716,8 @@ pub const SCRATCHPAD_TOOLS: [&str; 4] = [
 ];
 
 impl KittyToolsServer {
-    /// Assembles the router from three pieces: the 18 always-on `lean_*`
-    /// local-machine tools (22 with the scratchpad's 4, which only a
+    /// Assembles the router from three pieces: the 19 always-on `lean_*`
+    /// local-machine tools (23 with the scratchpad's 4, which only a
     /// configuration that asks for them keeps; the 3 retired cache tools are
     /// never offered); `lean_shell`, included on every platform except
     /// Android (see `shell_tool_router`'s doc comment), its description
@@ -1156,6 +1227,14 @@ impl KittyToolsServer {
             }
         }))
         .await
+    }
+
+    #[tool(
+        name = "lean_excel_write",
+        description = "Writes an Excel workbook (.xlsx) from rows of cells: numbers, text, dates and formulas, with header rows, number formats, fills, column widths and frozen panes. Formulas are computed and saved with their values; any formula Excel could not read stops the write and is named, and formulas that end in an error are listed. Use this rather than a script to make a spreadsheet. To change a workbook it wrote, call it again with mode \"update\". No charts, Excel tables, data validation or merged cells."
+    )]
+    pub async fn excel_write(&self, Parameters(req): Parameters<ExcelWriteRequest>) -> String {
+        offload(move || guarded(move || tools::office::excel_write(req))).await
     }
 
     #[tool(

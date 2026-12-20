@@ -40,7 +40,8 @@ use crate::sandbox::{self, Mount, Outcome, RunRequest};
 /// Byte cap on submitted source, matching `MAX_CODE_LENGTH_BYTES`.
 pub const MAX_CODE_LENGTH_BYTES: usize = 50_000;
 /// Cap on the serialized `result` value, matching `MAX_RESULT_BYTES`.
-pub const MAX_RESULT_BYTES: usize = 256_000;
+/// Kept small for the same reason as the stdout capture (`capture.rs`).
+pub const MAX_RESULT_BYTES: usize = 24_000;
 /// Hard cap on the `result.json` envelope file the host reads back (audit
 /// #121). The guest caps the result itself at `MAX_RESULT_BYTES`, but the
 /// guest is the adversarial half of this boundary: a buggy or hostile guest
@@ -64,7 +65,7 @@ const RESULT_PATH: &str = "/kitty-out/result.json";
 const HARNESS: &str = r#"
 import json, sys, traceback
 
-_KITTY_MAX_RESULT_BYTES = 256000
+_KITTY_MAX_RESULT_BYTES = 24000
 _kitty_envelope = {"status": "success", "result": None, "error": None}
 
 def _kitty_emit(envelope):
@@ -214,7 +215,7 @@ try:
         _kitty_envelope["result_truncated"] = True
         _kitty_envelope["result"] = {
             "truncated": True,
-            "reason": "result serialized to %d bytes, over the %d-byte cap" % (
+            "reason": "result serialized to %d bytes, over the %d-byte cap; write a large result to a file in /work and return a summary" % (
                 len(_serialized.encode("utf-8")), _KITTY_MAX_RESULT_BYTES),
             "preview": _serialized[:2000],
         }
@@ -243,7 +244,8 @@ fn truncate_result(value: Value) -> (Value, bool, usize) {
         json!({
             "truncated": true,
             "reason": format!(
-                "result serialized to {size} bytes, over the {MAX_RESULT_BYTES}-byte cap"
+                "result serialized to {size} bytes, over the {MAX_RESULT_BYTES}-byte cap; \
+                 write a large result to a file in /work and return a summary"
             ),
             "preview": serialized.chars().take(2_000).collect::<String>(),
         }),

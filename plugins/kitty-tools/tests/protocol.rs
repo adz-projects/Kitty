@@ -43,6 +43,7 @@ const ALWAYS_ON_TOOLS: &[&str] = &[
     "lean_doc_search",
     "lean_excel_inspect",
     "lean_excel_read_rows",
+    "lean_excel_write",
     "lean_file_append",
     "lean_file_read",
     "lean_file_replace_lines",

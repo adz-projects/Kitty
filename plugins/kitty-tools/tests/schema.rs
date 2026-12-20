@@ -13,9 +13,9 @@
 
 use kitty_tools::server::{
     AccessibleChartRequest, AccessibleMermaidRequest, AccessibleSvgRequest, AccessibleTableRequest,
-    AnalyzeWorkspaceRequest, CacheFilenameRequest, FileAppendRequest, FileReadRequest,
-    FileReplaceLinesRequest, FileReplaceStrRequest, FileWriteRequest, ReadImageRequest,
-    ScratchpadKeyRequest, ScratchpadSetRequest,
+    AnalyzeWorkspaceRequest, CacheFilenameRequest, ExcelWriteRequest, FileAppendRequest,
+    FileReadRequest, FileReplaceLinesRequest, FileReplaceStrRequest, FileWriteRequest,
+    OfficeCheckRequest, ReadImageRequest, ScratchpadKeyRequest, ScratchpadSetRequest,
 };
 use serde_json::Value;
 
@@ -270,6 +270,8 @@ fn file_cache_and_scratchpad_schemas_are_fully_documented() {
     assert_every_property_documented(&schema_value::<FileReadRequest>(), "FileReadRequest");
     assert_every_property_documented(&schema_value::<ReadImageRequest>(), "ReadImageRequest");
     assert_every_property_documented(&schema_value::<FileWriteRequest>(), "FileWriteRequest");
+    assert_every_property_documented(&schema_value::<ExcelWriteRequest>(), "ExcelWriteRequest");
+    assert_every_property_documented(&schema_value::<OfficeCheckRequest>(), "OfficeCheckRequest");
     assert_every_property_documented(&schema_value::<FileAppendRequest>(), "FileAppendRequest");
     assert_every_property_documented(
         &schema_value::<FileReplaceStrRequest>(),

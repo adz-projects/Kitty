@@ -101,3 +101,114 @@ fn pdf(resolved: &Path) -> String {
         ),
     }
 }
+
+/// `lean_excel_write`: a workbook from rows of cells (`office_check::write`).
+pub fn excel_write(req: crate::server::ExcelWriteRequest) -> String {
+    use office_check::write::{Mode, SheetSpec, StyleSpec};
+    let resolved = resolve(&req.path);
+    if !path_within_allowed(&resolved) {
+        return error_response(
+            "PATH_OUTSIDE_HOME",
+            "Path is outside the directories this session may access",
+            Some(&resolved.to_string_lossy()),
+            Some(&allowed_roots_hint()),
+        );
+    }
+    let ext_ok = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+    if !ext_ok {
+        return error_response(
+            "UNSUPPORTED_TYPE",
+            "lean_excel_write writes .xlsx workbooks",
+            Some(&resolved.to_string_lossy()),
+            Some("Give the path a .xlsx extension."),
+        );
+    }
+    let mode = match req.mode.as_deref().map(str::trim) {
+        None | Some("") | Some("create") => Mode::Create,
+        Some("update") => {
+            if !resolved.is_file() {
+                return error_response(
+                    "FILE_NOT_FOUND",
+                    "There is no workbook to update",
+                    Some(&resolved.to_string_lossy()),
+                    Some("Write it with mode \"create\" first."),
+                );
+            }
+            Mode::Update
+        }
+        Some(other) => {
+            return error_response(
+                "INVALID_MODE",
+                &format!("mode is \"create\" or \"update\", not \"{other}\""),
+                None,
+                None,
+            )
+        }
+    };
+    let sheets: Vec<SheetSpec> = req
+        .sheets
+        .into_iter()
+        .map(|s| SheetSpec {
+            name: s.name,
+            rows: s.rows,
+            start: s.start,
+            widths: s.widths.unwrap_or_default(),
+            freeze: s.freeze,
+            header: s.header,
+            styles: s
+                .styles
+                .unwrap_or_default()
+                .into_iter()
+                .map(|st| StyleSpec {
+                    range: st.range,
+                    bold: st.bold,
+                    italic: st.italic,
+                    underline: st.underline,
+                    color: st.color,
+                    fill: st.fill,
+                    number_format: st.number_format,
+                    align: st.align,
+                    font_size: st.font_size,
+                })
+                .collect(),
+        })
+        .collect();
+    let _guard = kitty_doc::file_lock::lock(&resolved);
+    let read_back = req.read_back.unwrap_or_default();
+    match office_check::write::write(&resolved, &sheets, mode, &read_back) {
+        Ok(written) => {
+            let name = resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let formulas: usize = written.sheets.iter().map(|s| s.formulas).sum();
+            let cells: usize = written.sheets.iter().map(|s| s.cells).sum();
+            let mut message = format!(
+                "Saved {name}: {} sheet{}, {cells} cells, {formulas} formulas.",
+                written.sheets.len(),
+                if written.sheets.len() == 1 { "" } else { "s" }
+            );
+            match written.check.summary(&name) {
+                Some(problems) => message.push_str(&format!(
+                    " It has problems to fix — {problems} Fix the cells named and write them again with mode \"update\"."
+                )),
+                None => message.push_str(" Excel opens it, and no formula ends in an error."),
+            }
+            let data = json!({
+                "path": resolved.to_string_lossy(),
+                "sheets": written.sheets,
+                "check": written.check,
+            });
+            success_response(data, Some(&message), false, None)
+        }
+        Err(e) => error_response(
+            "XLSX_NOT_WRITTEN",
+            "Nothing was written",
+            Some(&resolved.to_string_lossy()),
+            Some(&format!("Fix these and call again:\n{e}")),
+        ),
+    }
+}

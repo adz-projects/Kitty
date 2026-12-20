@@ -425,11 +425,12 @@ fn finish(output: std::process::Output, capture_truncated: bool) -> String {
             (true, false) => stderr,
             (true, true) => String::new(),
         };
+        let hint = failing_script_line(&stderr_raw);
         return error_response(
             "SHELL_NONZERO",
             &format!("Exit code {returncode}"),
             Some(&combined),
-            None,
+            hint.as_deref(),
         );
     }
 
@@ -457,9 +458,71 @@ fn finish(output: std::process::Output, capture_truncated: bool) -> String {
     )
 }
 
+/// Where a failing script says it failed — the last frame of a Python
+/// traceback outside the standard library and installed packages, or a
+/// PowerShell error's `At <script>.ps1:<line>` — as a hint to fix that line
+/// in place. In the A/B benchmark a failed script was usually resent whole,
+/// which cost more output than anything else the model did.
+fn failing_script_line(stderr: &str) -> Option<String> {
+    let mut found: Option<(String, u32)> = None;
+    for line in stderr.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("File \"") {
+            if let Some((file, tail)) = rest.split_once('"') {
+                let lower = file.to_ascii_lowercase().replace('\\', "/");
+                let library = lower.contains("site-packages")
+                    || lower.contains("/lib/python")
+                    || lower.contains("/python3")
+                    || lower.starts_with('<');
+                if let Some(n) = tail
+                    .trim_start_matches(", line ")
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse().ok())
+                {
+                    if !library {
+                        found = Some((file.to_string(), n));
+                    }
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("At ") {
+            // `At C:\work\build.ps1:12 char:5`
+            if let Some(i) = rest.to_ascii_lowercase().find(".ps1:") {
+                let file = rest[..i + 4].trim();
+                let n = rest[i + 5..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|d| d.parse().ok());
+                if let Some(n) = n {
+                    found.get_or_insert((file.to_string(), n));
+                }
+            }
+        }
+    }
+    let (file, n) = found?;
+    let name = std::path::Path::new(&file)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or(file);
+    Some(format!(
+        "The error is at line {n} of {name}. Fix that line with lean_file_replace_lines or \
+         lean_file_replace_str and run it again, rather than writing the whole script again."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_scripts_line_is_named() {
+        let py = "Traceback (most recent call last):\n  File \"C:\\chat\\work\\build.py\", line 42, in <module>\n    main()\n  File \"C:\\Python312\\Lib\\site-packages\\openpyxl\\x.py\", line 9, in f\nKeyError: 'a'";
+        let hint = failing_script_line(py).unwrap();
+        assert!(hint.contains("line 42 of build.py"), "{hint}");
+        let ps = "Exception calling \"Open\"\nAt C:\\chat\\work\\make.ps1:12 char:5\n+ $wb.Open()";
+        assert!(failing_script_line(ps).unwrap().contains("line 12 of make.ps1"));
+        assert!(failing_script_line("error: something").is_none());
+    }
 
     #[tokio::test]
     async fn dry_run_does_not_execute() {

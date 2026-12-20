@@ -234,7 +234,7 @@ fn out_of_order(part: &str, child: &str, before: &str) -> Problem {
     .fix(format!("move <{child}> ahead of <{before}>"))
 }
 
-fn bad_sheet_name(name: &str) -> Option<&'static str> {
+pub(crate) fn bad_sheet_name(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("is empty");
     }

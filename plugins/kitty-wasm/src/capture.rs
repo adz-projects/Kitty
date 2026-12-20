@@ -27,9 +27,12 @@ use tokio::io::AsyncWrite;
 // satisfy that bound.
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 
-/// Matches the Python defaults (20 KB head + 25 KB tail = ~45 KB).
-pub const DEFAULT_HEAD_LIMIT: usize = 20_000;
-pub const DEFAULT_TAIL_LIMIT: usize = 25_000;
+/// 6 KB head + 6 KB tail. Was ~45 KB (the Python defaults), but every byte
+/// returned stays in the model's context for the rest of the task: in the
+/// A/B benchmark v3's Python results came to 804k characters in GDPval, up
+/// to 48k in one call. Long output belongs in a file the model reads a part of.
+pub const DEFAULT_HEAD_LIMIT: usize = 6_000;
+pub const DEFAULT_TAIL_LIMIT: usize = 6_000;
 
 #[derive(Debug)]
 struct Inner {
@@ -105,7 +108,10 @@ impl Inner {
             .total_bytes
             .saturating_sub(self.head.len())
             .saturating_sub(self.tail.len());
-        format!("{head}\n... [{omitted} bytes omitted] ...\n{tail}")
+        format!(
+            "{head}\n... [{omitted} bytes omitted: print less, or write long output to a file \
+             in /work and read the part you need] ...\n{tail}"
+        )
     }
 }
 

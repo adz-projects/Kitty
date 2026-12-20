@@ -885,6 +885,7 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
         }
     }
     let _guard = crate::file_lock::lock(&resolved);
+    let rewrite = rewrite_note(&resolved, content);
     let encoding = encoding_for_rewrite(&resolved, content);
     // Same-dir temp + rename (no fsync): a reader never sees a torn file,
     // without paying the scratchpad's durability cost on every save.
@@ -905,13 +906,45 @@ pub fn file_write(path: &str, content: &str, dry_run: bool) -> String {
         // all, which left "save as you go" with no reinforcement anywhere the
         // model actually looks. A long revision task that batches its writes
         // to the end loses everything if it is interrupted.
-        Some(&match working_file_in_outputs(&resolved) {
-            Some(note) => format!("File saved. {note}"),
-            None => "File saved. Save each piece of work as you finish it — don't batch writes to the end of a long task.".to_string(),
+        Some(&match (working_file_in_outputs(&resolved), rewrite) {
+            (Some(note), _) => format!("File saved. {note}"),
+            (None, Some(note)) => format!("File saved. {note}"),
+            (None, None) => "File saved. Save each piece of work as you finish it — don't batch writes to the end of a long task.".to_string(),
         }),
         false,
         None,
     )
+}
+
+/// A note when a write resends a file that was mostly there already: the
+/// whole text costs output tokens, the slowest part of a turn, and in the
+/// A/B benchmark 38-50% of everything models wrote went to rewriting a file
+/// they had written before — usually a script resent whole to fix one line.
+fn rewrite_note(path: &std::path::Path, content: &str) -> Option<String> {
+    const MIN_LINES: usize = 30;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let old = std::fs::read(path).ok()?;
+    let old = String::from_utf8_lossy(&old);
+    let old_lines: std::collections::HashSet<&str> =
+        old.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let new_lines: Vec<&str> =
+        content.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    if new_lines.len() < MIN_LINES || old_lines.len() < MIN_LINES {
+        return None;
+    }
+    let kept = new_lines.iter().filter(|l| old_lines.contains(*l)).count();
+    let changed = new_lines.len() - kept;
+    (kept * 10 >= new_lines.len() * 7).then(|| {
+        format!(
+            "This rewrote all {} lines to change about {changed}. To fix part of a file, \
+             use lean_file_replace_str or lean_file_replace_lines: they send only the \
+             change, which is much faster.",
+            new_lines.len()
+        )
+    })
 }
 
 /// A note when a working file — a script, a probe or test file — was saved
@@ -1750,7 +1783,23 @@ delta
 
 #[cfg(test)]
 mod working_file_tests {
-    use super::working_file_in_outputs;
+    use super::{rewrite_note, working_file_in_outputs};
+
+    #[test]
+    fn a_mostly_unchanged_rewrite_gets_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.py");
+        let old: String = (0..60).map(|i| format!("line_{i} = {i}\n")).collect();
+        std::fs::write(&path, &old).unwrap();
+        let fixed = old.replace("line_7 = 7", "line_7 = 8");
+        let note = rewrite_note(&path, &fixed).expect("a note");
+        assert!(note.contains("all 60 lines") && note.contains("about 1"), "{note}");
+        let fresh: String = (0..60).map(|i| format!("other_{i}\n")).collect();
+        assert!(rewrite_note(&path, &fresh).is_none());
+        assert!(rewrite_note(&dir.path().join("new.py"), &fixed).is_none());
+        std::fs::write(&path, "short\n").unwrap();
+        assert!(rewrite_note(&path, "short\nlonger\n").is_none());
+    }
     use std::path::Path;
 
     #[test]

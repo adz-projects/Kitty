@@ -21,6 +21,7 @@ mod formula;
 mod order;
 mod pkg;
 mod props;
+pub mod write;
 mod xlsx;
 mod xml;
 

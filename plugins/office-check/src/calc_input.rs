@@ -346,7 +346,7 @@ fn write_cell(writer: &mut Writer<Vec<u8>>, events: Vec<Event<'static>>) -> Opti
 
 /// An ISO date (`2025-06-27`, optionally with `T10:30:00`) as an Excel
 /// serial number.
-fn date_serial(s: &str) -> Option<f64> {
+pub(crate) fn date_serial(s: &str) -> Option<f64> {
     let s = s.trim();
     let (date, time) = s.split_once('T').unwrap_or((s, ""));
     let mut d = date.splitn(3, '-');

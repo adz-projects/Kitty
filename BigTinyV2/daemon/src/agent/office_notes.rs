@@ -30,7 +30,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Whether a call to this tool can write a file. Readers, searches and the
 /// check itself are left out, so a step of reads costs nothing.
 pub fn may_write(tool: &str) -> bool {
-    if tool == CHECK_TOOL {
+    // The workbook writer checks what it writes and says so itself.
+    if tool == CHECK_TOOL || tool == "lean_excel_write" {
         return false;
     }
     [
@@ -164,7 +165,13 @@ mod tests {
         ] {
             assert!(may_write(t), "{t}");
         }
-        for t in ["lean_file_read", "lean_excel_inspect", "lean_web_search", CHECK_TOOL] {
+        for t in [
+            "lean_file_read",
+            "lean_excel_inspect",
+            "lean_web_search",
+            "lean_excel_write",
+            CHECK_TOOL,
+        ] {
             assert!(!may_write(t), "{t}");
         }
     }
