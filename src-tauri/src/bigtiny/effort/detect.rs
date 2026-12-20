@@ -334,10 +334,18 @@ pub fn extract_effort_levels(template: &str) -> Option<Vec<String>> {
     let anchor = template.find("reasoning_effort")?;
     let after = &template[anchor..];
     let not_in = after.find("not in")?;
-    let rest = &after[not_in..];
-    let open = rest.find('(')?;
-    let close = rest[open..].find(')')? + open;
-    let inside = &rest[open + 1..close];
+    let rest = after[not_in + "not in".len()..].trim_start();
+    // Accept Jinja tuple `('a', 'b')` OR list `['a', 'b']` literals immediately
+    // after `not in` — previously looking only for `(` skipped `['low', 'high', 'max']`
+    // and captured the `raise_exception('reasoning_effort must be one of ...')` text.
+    let close_ch = match rest.chars().next()? {
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    let rest = &rest[1..];
+    let close = rest.find(close_ch)?;
+    let inside = &rest[..close];
     let mut levels = Vec::new();
     let mut chars = inside.char_indices().peekable();
     while let Some((_, ch)) = chars.next() {
@@ -351,7 +359,11 @@ pub fn extract_effort_levels(template: &str) -> Option<Vec<String>> {
                 token.push(c);
             }
             let token = token.trim().to_ascii_lowercase();
-            if !token.is_empty() && !levels.contains(&token) {
+            // Reject empty strings or multi-word prose (e.g. exception text).
+            if !token.is_empty()
+                && !token.chars().any(char::is_whitespace)
+                && !levels.contains(&token)
+            {
                 levels.push(token);
             }
         }
@@ -707,6 +719,21 @@ mod tests {
         assert!(c.can_disable);
 
         assert!(caps_from_template("{{ messages }}", EffortSource::ChatTemplate).is_none());
+
+        // Mistral/Nemotron-style Jinja list literal followed by raise_exception(...).
+        let bracketed = "{%- if reasoning_effort not in ['low', 'high', 'max'] %}\n\
+                         {{- raise_exception('reasoning_effort must be one of \"low\", \"high\", or \"max\"') }}\n\
+                         {%- endif %}";
+        let c = caps_from_template(bracketed, EffortSource::ChatTemplate).unwrap();
+        assert_eq!(c.levels, ["low", "high", "max"]);
+        assert!(!c.can_disable);
+
+        // If `not in` references a variable instead of a literal tuple/list,
+        // never fall through into a subsequent raise_exception('...') call.
+        let var_guard = "{%- if reasoning_effort not in allowed %}\n\
+                         {{- raise_exception('reasoning_effort must be valid') }}\n\
+                         {%- endif %}";
+        assert!(caps_from_template(var_guard, EffortSource::ChatTemplate).is_none());
     }
 
     #[test]

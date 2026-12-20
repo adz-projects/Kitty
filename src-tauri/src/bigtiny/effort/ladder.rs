@@ -76,7 +76,9 @@ pub struct EffortCaps {
 /// Bump when detection learns something an existing entry may have missed.
 /// 1: catalog ladders without grades are refined from the HuggingFace
 /// template (Qwen3.8 Flash Next showed Off/On instead of xhigh/medium/low).
-pub const CAPS_FORMAT: u32 = 1;
+/// 2: accept Jinja bracketed list literals (`not in ['low', 'high', 'max']`)
+/// immediately after `not in` instead of falling into `raise_exception(...)`.
+pub const CAPS_FORMAT: u32 = 2;
 
 impl EffortCaps {
     pub fn has_control(&self) -> bool {
