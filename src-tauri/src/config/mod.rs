@@ -750,6 +750,11 @@ fn app_base_dir() -> Result<PathBuf, ConfigError> {
 }
 
 pub(crate) fn config_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(profile) = crate::dev_profile::dir() {
+        let dir = profile.join("Kitty");
+        fs::create_dir_all(&dir)?;
+        return Ok(dir);
+    }
     let base = app_base_dir()?;
     let dir = base.join("Kitty");
     if !dir.join("config.json").exists() {
@@ -829,6 +834,11 @@ pub fn themes_dir() -> Result<PathBuf, ConfigError> {
 /// several gigabytes each. `dirs::data_local_dir()` is the non-roaming
 /// equivalent.
 pub fn models_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(profile) = crate::dev_profile::dir() {
+        let dir = profile.join("models");
+        fs::create_dir_all(&dir)?;
+        return Ok(dir);
+    }
     // On Android there is no roaming/local split to respect — app storage is
     // app storage — so this falls through to the same base as everything
     // else rather than failing on a `dirs` call that answers `None` there.

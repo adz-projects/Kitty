@@ -86,6 +86,10 @@ pub(crate) fn base_for(configured: Option<String>) -> PathBuf {
     if let Some(dir) = configured.filter(|s| !s.trim().is_empty()) {
         return PathBuf::from(dir);
     }
+    // A dev profile keeps its chats' folders out of the real Documents\Kitty.
+    if let Some(profile) = crate::dev_profile::dir() {
+        return profile.join("Documents").join("Kitty");
+    }
     // No explicit folder chosen. Prefer the user-visible Documents dir on
     // desktop; on Android (and any host where `dirs` can't answer) use the
     // app-private writable base rather than a relative path against a

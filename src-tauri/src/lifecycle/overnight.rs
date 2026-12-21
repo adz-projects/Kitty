@@ -132,7 +132,8 @@ async fn apply_summarizer(app: &AppHandle) -> Result<(), String> {
 /// Make the wake-up task match Settings (desktop). Runs `schtasks`, so off the
 /// async threads.
 pub async fn sync_wake_task(app: &AppHandle) -> Result<(), String> {
-    if cfg!(target_os = "android") {
+    // A dev profile leaves the installed Kitty's task alone.
+    if cfg!(target_os = "android") || crate::dev_profile::active() {
         return Ok(());
     }
     let settings = app

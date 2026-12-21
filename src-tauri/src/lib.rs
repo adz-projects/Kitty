@@ -12,6 +12,7 @@ mod bigtiny;
 mod commands;
 mod config;
 mod context_menu;
+mod dev_profile;
 // Global hotkeys and the tray both exist only on desktop: Android has no
 // OS-wide shortcut registration and `tauri::tray` is itself gated on
 // `all(desktop, feature = "tray-icon")`. See docs/ANDROID.md D23/§2.5.
@@ -54,6 +55,9 @@ use state::AppState;
 /// is false there and `main` calls this directly.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A debug build's isolated profile moves the engine's data folder first,
+    // before any thread starts or anything resolves its paths.
+    dev_profile::init();
     // The uninstaller's "delete my data" pass: no windows, no tray.
     #[cfg(desktop)]
     if uninstall::requested() {
@@ -86,6 +90,9 @@ pub fn run() {
         .with(log_capture::CaptureLayer)
         .with(env_filter)
         .try_init();
+    if let Some(line) = dev_profile::describe() {
+        tracing::warn!("{line}");
+    }
 
     let (cfg, config_recovered) = config::load_with_recovery();
     // One-time migration from the pre-rename `goose-overlay` keyring service

@@ -50,6 +50,9 @@ pub fn autostart_enabled() -> bool {
 /// behind that keeps launching the app.
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if crate::dev_profile::active() {
+        return Err("A dev profile does not change the installed Kitty's autostart.".into());
+    }
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey_with_flags(RUN_KEY, KEY_READ | KEY_WRITE)
         .map_err(|e| e.to_string())?;

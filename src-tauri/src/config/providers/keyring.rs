@@ -30,7 +30,28 @@ const OLD_KEYRING_SERVICE: &str = "goose-overlay";
 
 #[cfg(not(target_os = "android"))]
 fn entry(id: &str) -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, id)
+    let service = if crate::dev_profile::active() {
+        crate::dev_profile::KEYRING_SERVICE
+    } else {
+        KEYRING_SERVICE
+    };
+    keyring::Entry::new(service, id)
+}
+
+/// In a dev profile, the installed Kitty's entry for `id`: read when the dev
+/// service has none, so the providers already set up work, and never
+/// written. The engine app key and the V1 key belong to the installed
+/// engine, so they are never shared.
+#[cfg(not(target_os = "android"))]
+fn installed_entry(id: &str) -> Option<keyring::Entry> {
+    let never_shared = [
+        crate::lifecycle::bigtiny_app_key::KEY_CREDENTIAL,
+        V1_ENCRYPTION_KEY_ACCOUNT,
+    ];
+    if !crate::dev_profile::active() || never_shared.contains(&id) {
+        return None;
+    }
+    keyring::Entry::new(KEYRING_SERVICE, id).ok()
 }
 
 pub fn set_secret(id: &str, secret: &str) -> Result<(), String> {
@@ -66,7 +87,10 @@ pub fn get_secret(id: &str) -> Option<String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        entry(id).ok().and_then(|e| e.get_password().ok())
+        entry(id)
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .or_else(|| installed_entry(id)?.get_password().ok())
     }
 }
 
@@ -104,7 +128,13 @@ pub async fn get_secret_checked(id: &str) -> Result<Option<String>, String> {
         #[cfg(not(target_os = "android"))]
         {
             let entry = entry(&owned_id).map_err(|e| format!("keyring entry error: {e}"))?;
-            classify_read_result(entry.get_password())
+            match classify_read_result(entry.get_password()) {
+                Ok(None) => match installed_entry(&owned_id) {
+                    Some(installed) => classify_read_result(installed.get_password()),
+                    None => Ok(None),
+                },
+                other => other,
+            }
         }
     })
     .await;
@@ -173,6 +203,10 @@ pub fn migrate_secrets(_provider_ids: &[String]) {
 
 #[cfg(not(target_os = "android"))]
 pub fn migrate_secrets(provider_ids: &[String]) {
+    // The migration deletes the old entries: not a dev profile's to do.
+    if crate::dev_profile::active() {
+        return;
+    }
     for id in provider_ids {
         if has_secret(id) {
             continue;
