@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-doc"
-version = "1.0.8"
+version = "2.0.0"
 dependencies = [
  "base64",
  "calamine",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-tools"
-version = "1.5.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "office-check"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "ironcalc",
  "quick-xml 0.41.0",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "shell-policy"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "shlex"

@@ -1,6 +1,6 @@
 [package]
 name = "kitty-doc"
-version = "1.0.8"
+version = "2.0.0"
 edition = "2021"
 publish = false
 description = "Document library split out of kitty-tools: Word read/write, PDF/Excel/text extraction, document cache. Pure library — no MCP machinery. kitty-tools re-exports it; Bacon links it directly."

@@ -66,7 +66,7 @@ You must strictly follow this 4-step loop for all tasks beyond simple single-fil
 | `cargo test`, `cargo clippy` | `BigTinyV2/daemon/`, `BigTinyV2/client/`, `BigTinyV2/protocol/` and each Rust plugin dir | Engine/plugin Rust tests |
 | `python plugins/build.py [target]` | root | Build the bundled binaries (**desktop only**) and update `src-tauri/binaries/manifest.json` |
 | `python plugins/build.py --verify-manifest` | root | Check the committed binaries match their source (CI) |
-| `python scripts/check_versions.py` | root | Check every Kitty-owned version agrees (CI) |
+| `python scripts/check_versions.py` | root | Check the app's versions agree, and the plugins' (CI) |
 
 ### Android lane
 

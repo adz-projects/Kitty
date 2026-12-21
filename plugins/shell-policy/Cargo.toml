@@ -1,6 +1,6 @@
 [package]
 name = "shell-policy"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 publish = false
 description = "Whether a shell command only reads, and which paths it reaches. Pure: no I/O beyond looking a program up on the PATH. Shared by the engine (which decides whether to ask), kitty-tools (which lists the commands) and Kitty (its second check)."

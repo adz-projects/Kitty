@@ -12,13 +12,24 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.6 ↔ BigTiny 3.0.0
+
+Kitty 1.6 requires the engine's **API version 3** (`bigtiny2_protocol::API_VERSION`;
+the client refuses an engine that advertises less). The engine crates
+(`BigTinyV2/{daemon,client,protocol}`) are **3.0.0**, and the tool plugins
+and their libraries (`kitty-tools`, `kitty-web`, `kitty-wasm`, the two memory
+engines, `kitty-doc`, `office-check`, `shell-policy`) are **2.0.0**; the app
+itself is **1.6.0**, versioned apart from its plugins from this release on
+(`scripts/check_versions.py` keeps each group in lockstep). The folder, binary and data-folder names keep `V2`/`2` until the
+rename (`docs/HARNESS_ADOPTION_PLAN.md` §8). What API 3 changed is under
+"Cartridges" below.
+
 ## Kitty 1.0 ↔ BigTiny V2 2.1.0 — the contract
 
-Kitty 1.0 requires the engine's **API version 2** (`bigtiny2_protocol::API_VERSION`;
-the client refuses an engine that advertises less). The engine crates
-(`BigTinyV2/{daemon,client,protocol}`) are **2.1.0**: every change Kitty
-needed was additive and app-scoped, because other apps share the engine.
-What Kitty relies on, added in 2.1.0 unless noted:
+Kitty 1.0 required the engine's **API version 2**. The engine crates were
+**2.1.0**: every change Kitty needed was additive and app-scoped, because
+other apps share the engine. What Kitty relies on, added in 2.1.0 unless
+noted:
 
 | Surface | Used for |
 |---|---|

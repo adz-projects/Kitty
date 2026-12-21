@@ -1,6 +1,6 @@
 [package]
 name = "office-check"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 publish = false
 description = "Checks a Word or Excel file the way the user will meet it: whether Excel or Word will refuse or repair it, which formulas evaluate to errors, and roughly how many pages a document runs to. Pure Rust; linked by kitty-tools and kitty-wasm."

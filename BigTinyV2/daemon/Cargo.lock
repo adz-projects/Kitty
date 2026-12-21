@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adaptive-pathway"
-version = "1.5.2"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -335,7 +335,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bigtiny2-protocol"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "bigtiny2_daemon"
-version = "2.13.0"
+version = "3.0.0"
 dependencies = [
  "adaptive-pathway",
  "aes-gcm",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-doc"
-version = "1.0.8"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-tools"
-version = "1.5.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2721,7 +2721,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-wasm"
-version = "1.5.2"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2739,7 +2739,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-web"
-version = "1.6.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3089,7 +3089,7 @@ checksum = "38d1115007560874e373613744c6fba374c17688327a71c1476d1a5954cc857b"
 
 [[package]]
 name = "memorabilia"
-version = "1.5.2"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "office-check"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "ironcalc",
  "quick-xml 0.41.0",
@@ -4784,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "shell-policy"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "shlex"

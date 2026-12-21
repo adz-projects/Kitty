@@ -30,6 +30,28 @@ Artifacts:
 - `src-tauri/target/release/kitty.exe`
 - `src-tauri/target/release/bundle/nsis/Kitty_<version>_x64-setup.exe`
 
+### A dev run that cannot touch real data
+
+A dev build attached to the installed engine works on the real chats and
+memory databases. Give it a profile folder instead:
+
+```powershell
+$env:KITTY_DEV_PROFILE = "D:\path\to\kitty-dev-profile"
+pnpm tauri dev --config src-tauri/tauri.dev-profile.conf.json
+```
+
+A debug build with `KITTY_DEV_PROFILE` set (`src-tauri/src/dev_profile.rs`;
+release builds ignore it) keeps its config in `<profile>\Kitty`, its models in
+`<profile>\models`, and the engine's data, handshake and memory databases in
+`<profile>\BigTinyV2`, so it spawns an engine of its own. Secrets go to the
+Credential Manager service `kitty-dev`; a provider key missing there is read,
+never written, from `kitty`, and the engine app key never is. The overnight
+wake task, autostart and the old secret migration are left alone. The extra
+config gives it the identifier `com.kitty.dev`, so its WebView2 data and
+single-instance lock are its own. To start from your settings, copy
+`config.json` into `<profile>\Kitty` and remove `bigtiny_command` /
+`bigtiny_args`; copy the `.litertlm` models, not their caches.
+
 ### LiteRT runtime (the Windows daemon's local engine)
 
 The Windows daemon is built with `--features litert-engine` (embeddings +
@@ -98,10 +120,12 @@ proceed — this is expected, not a build failure.
 
 ### Version bump
 
-1. Bump the version everywhere Kitty owns one — `package.json`,
-   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the plugins'
-   `Cargo.toml`s. `python scripts/check_versions.py` (run in CI) fails if any
-   disagree. The engine (`BigTinyV2/`) keeps its own 2.x versioning; bump it
+1. Bump the app's version — `package.json`, `src-tauri/tauri.conf.json`
+   and `src-tauri/Cargo.toml` — with `python scripts/check_versions.py --set
+   X.Y.Z`. The plugins (the three MCP servers and the two memory engines)
+   share a version of their own, bumped with `--set-plugins X.Y.Z` when they
+   change. The script (run in CI) fails if either group disagrees within
+   itself. The engine (`BigTinyV2/`) keeps its own 3.x versioning; bump it
    only for an engine change, and record a changed API contract in
    `docs/VERSIONS.md`.
 2. Re-verify the curated **LiteRT** repos/filenames in
