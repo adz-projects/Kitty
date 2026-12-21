@@ -51,7 +51,21 @@ export default defineConfig({
     // starve the dev server's event loop long after it has bound the port,
     // which is what leaves every window blank. Nothing under either path is
     // imported by `src/` (comment references only).
-    watch: { ignored: ['**/src-tauri/**', '**/plugins/**'] },
+    //
+    // `BigTinyV2/` and any other `target/` for the same reason, and one
+    // worse: a `cargo test` there locks the test executable it is running,
+    // and Vite watching that file dies on EBUSY. That kills `tauri dev`'s
+    // dev server while the app keeps running, so every window opened after
+    // it (a specialist's Watch window, say) is blank.
+    watch: {
+      ignored: [
+        '**/src-tauri/**',
+        '**/plugins/**',
+        '**/BigTinyV2/**',
+        '**/target/**',
+        '**/target-*/**',
+      ],
+    },
   },
   optimizeDeps: {
     // Pin the dep scanner to the real entries. Left unset, Vite globs
