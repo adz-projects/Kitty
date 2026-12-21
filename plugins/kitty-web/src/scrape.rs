@@ -1970,6 +1970,31 @@ fn write_bytes_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result
 /// Save what a scrape returned to `target`: a page's text with a `Source:`
 /// line, or a downloaded document's own bytes. A failed scrape is returned as
 /// it was.
+/// A note when a page or document is saved inside an `outputs/` folder,
+/// which Kitty shows the user as the chat's deliverables. A delegate saved
+/// ten raw search-API results there in one research turn: a source belongs
+/// in work/ unless the user asked for the file itself.
+pub(crate) fn saved_in_outputs_note(target: &std::path::Path) -> Option<&'static str> {
+    let in_outputs = target.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("outputs")
+    });
+    in_outputs.then_some(
+        "This is in outputs/, which the user sees as the finished deliverables. Unless the user \
+         asked for this file, save sources and data like it under work/ (e.g. work/sources/) \
+         instead, and remove this copy.",
+    )
+}
+
+/// `message` with the outputs/ note added when `target` is in outputs/.
+fn with_outputs_note(message: String, target: &std::path::Path) -> String {
+    match saved_in_outputs_note(target) {
+        Some(note) => format!("{message} {note}"),
+        None => message,
+    }
+}
+
 fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
     let Ok(v) = serde_json::from_str::<Value>(out) else {
         return out.to_string();
@@ -2028,8 +2053,11 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
                     "bytes": bytes,
                     "cached_path": cached,
                 }),
-                Some(&format!(
-                    "Downloaded {url} and saved it to {shown}. Open it with the reader for its type."
+                Some(&with_outputs_note(
+                    format!(
+                        "Downloaded {url} and saved it to {shown}. Open it with the reader for its type."
+                    ),
+                    target,
                 )),
                 false,
                 None,
@@ -2084,12 +2112,33 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
     if let Some(m) = v["message"].as_str().filter(|m| !m.is_empty()) {
         message = format!("{m} {message}");
     }
+    let message = with_outputs_note(message, target);
     success_response(data, Some(&message), false, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_saved_in_outputs_gets_a_note_and_one_in_work_does_not() {
+        use std::path::Path;
+        for p in [
+            "C:/chat/outputs/cr_wiley.json",
+            "outputs/sources/page-1.md",
+            "C:\\chat\\Outputs\\paper.pdf",
+        ] {
+            let note = saved_in_outputs_note(Path::new(p)).unwrap();
+            assert!(note.contains("work/"), "{p}");
+        }
+        for p in [
+            "C:/chat/work/sources/cr.json",
+            "work/page.md",
+            "C:/chat/outputs_old/a.md",
+        ] {
+            assert!(saved_in_outputs_note(Path::new(p)).is_none(), "{p}");
+        }
+    }
 
     #[test]
     fn a_saved_page_is_written_with_its_source_and_previewed() {

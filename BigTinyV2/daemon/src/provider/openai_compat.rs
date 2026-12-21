@@ -622,7 +622,13 @@ impl Provider for OpenAICompatibleProvider {
         });
 
         if let Some(t) = tools {
+            let offered = !t.is_empty();
             body["tools"] = t.into();
+            // The tools stay in the prompt so its prefix stays the same;
+            // only the call is ruled out (`SamplingParams::no_tool_calls`).
+            if offered && sampling.no_tool_calls {
+                body["tool_choice"] = "none".into();
+            }
         }
         if let Some(t) = sampling.temperature {
             body["temperature"] = t.into();
@@ -2191,6 +2197,55 @@ mod sse_tests {
                 None,
                 None,
                 SchemaDirective::ResponseFormat(directive.clone()),
+            )
+            .await
+            .unwrap();
+        let _: Vec<Delta> = stream.collect().await;
+
+        mock.assert_async().await;
+    }
+
+    /// The wrap-up keeps its tools, so the prompt's front stays cached, and
+    /// rules out the call instead.
+    #[tokio::test]
+    async fn no_tool_calls_keeps_the_tools_and_sends_tool_choice_none() {
+        let mut server = mockito::Server::new_async().await;
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {"name": "lean_web_search", "description": "d", "parameters": {"type": "object", "properties": {}}}
+        });
+        let mock = server
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"tools": [tool.clone()], "tool_choice": "none"}),
+            ))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: [DONE]\n\n")
+            .create_async()
+            .await;
+
+        let provider = OpenAICompatibleProvider::new(
+            "test",
+            crate::config::ProviderConfig {
+                base_url: server.url(),
+                ..Default::default()
+            },
+            Arc::new(TailscaleClient::new()),
+        );
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let sampling = SamplingParams {
+            no_tool_calls: true,
+            ..Default::default()
+        };
+        let stream = provider
+            .chat_completion(
+                &messages,
+                Some(vec![tool]),
+                sampling,
+                None,
+                None,
+                SchemaDirective::None,
             )
             .await
             .unwrap();

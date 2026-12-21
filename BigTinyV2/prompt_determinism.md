@@ -12,7 +12,11 @@ change to the prompt has to respect.
 1. **Tools.** Anthropic orders a request tools → system → messages; OpenAI-
    compatible servers and llama.cpp chat templates render the tools into the
    system block. Either way, *any* change to the tool list invalidates the
-   whole conversation behind it.
+   whole conversation behind it. Some templates put request settings ahead
+   even of the tools: NemoChonk (project-maya) renders
+   `[MODEL_SETTINGS]{"reasoning_effort": …}` with any `response_format` from
+   the second token, then `[AVAILABLE_TOOLS]`, so a change of effort or
+   schema between two calls also misses the whole prompt.
 2. **The stable head** (`agent/context/builder.rs`): persona, session
    override, writable-dirs hint, workspace snapshot, `[Original request]`
    anchor, then the compaction memory block (`[CONSOLIDATED PROJECT MEMORY]`).
@@ -71,12 +75,43 @@ change to the prompt has to respect.
   are written outside the prompt (`agent/exchange_notes.rs`), and the task
   plan's reminder is a footer stored on a tool result (`plan/`), so neither
   changes a byte already sent.
-- **Masking** of old tool results is keyed to a reserve floor that moves as
-  the tail grows, so older messages are occasionally re-masked.
-- **Wrap-up** sends the last call with no tools, and the **step nudge**
-  appends `request_more_steps` to the list mid-turn. Both change the tools
-  block. Follow-up: keep the tool list fixed and steer with `tool_choice`
-  instead.
+- **Masking** of old tool results between turns (`ContextBuilder`,
+  `masked_through_rowid`) rewrites the history from its first newly masked
+  result on, and the server reads everything after that again. The floor
+  moves only when the verbatim tail reaches 70% of the live-tail budget,
+  and then far enough to leave 35% (`MASK_ADVANCE_TARGET`), so moves are
+  rare and each one buys many turns. (It used to move only to the reserve
+  floor, leaving the tail just under the budget, so it moved again a turn
+  or two later.) The checkpoint's mid-turn mask (`mask_live_turn`) and the
+  context-reserve shrink (`shrink_live_turn`) cost one re-read each in the
+  same way.
+- **A server that caches by exact token prefix keeps only a few resume
+  points.** project-maya's NemoChonk resumes from the end of a recent
+  prompt (each call reuses the previous prompt less one token) and keeps a
+  small number of them, least recently used first, with no resume point at
+  the end of the system prompt and tools. So any rewrite before the newest
+  resume point (a mask move, a tool-group load) reads from token 0. Only
+  the server can add a resume point after the head; no request field asks
+  for one.
+
+What used to break it and no longer does:
+
+- The **wrap-up** reply (the context valve) withdrew every tool and reset
+  the effort. It now keeps both and sends `tool_choice: none`
+  (`SamplingParams::no_tool_calls`); a call made anyway is dropped
+  (`wrapup_persist_shape`). Only the pre-flight valve, which has no room
+  left for the schemas, still withdraws them.
+- **`request_more_steps`** joined the tool list at the turn's first
+  checkpoint, so the next turn's first call had a shorter list than the
+  previous call and missed the whole prompt. It is now offered from the
+  first step of every turn (not in cartridge runs, which have no
+  checkpoint).
+
+Still open: a delegate with an answer schema ends with a request that adds
+`response_format` and drops the tools (`finalize_structured`), one full
+miss per such delegate; the user changing the thinking level between turns
+is a miss on servers that render the effort first; and a tool group loaded
+mid-chat costs a miss of the whole prompt, not just the tail.
 
 ## Measuring it
 

@@ -67,6 +67,10 @@ pub struct OutputsWatch {
     /// (relative name, size, modified) of each file, sorted.
     files: Vec<(String, u64, Option<std::time::SystemTime>)>,
     steps_since_change: u32,
+    /// Files or folders under `outputs/` (relative, `/`-separated) that a
+    /// `lean_web_scrape` saved: sources, not the deliverable, so they do not
+    /// open web reading or count as progress.
+    sources: Vec<String>,
 }
 
 impl OutputsWatch {
@@ -103,12 +107,55 @@ impl OutputsWatch {
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    out.push((name, md.len(), md.modified().ok()));
+                    if !self.is_source(&name) {
+                        out.push((name, md.len(), md.modified().ok()));
+                    }
                 }
             }
         }
         out.sort();
         out
+    }
+
+    fn is_source(&self, name: &str) -> bool {
+        self.sources.iter().any(|s| {
+            name == s
+                || (name.len() > s.len()
+                    && name.starts_with(s.as_str())
+                    && name.as_bytes()[s.len()] == b'/')
+        })
+    }
+
+    /// Record what a call saved from the web, so it is left out of the
+    /// watch: `path` as the call gave it (a file, or a folder for `urls`),
+    /// relative to the chat's folder or absolute. Anything outside
+    /// `outputs/` is ignored. Call before [`after_step`](Self::after_step).
+    pub fn note_scrape_save(&mut self, path: &str) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let path = path.trim().replace('\\', "/");
+        if path.is_empty() {
+            return;
+        }
+        let given = Path::new(&path);
+        let full = if given.is_absolute() {
+            given.to_path_buf()
+        } else {
+            match dir.parent() {
+                Some(cwd) => cwd.join(given),
+                None => return,
+            }
+        };
+        let full = full.to_string_lossy().replace('\\', "/");
+        let dir_s = dir.to_string_lossy().replace('\\', "/");
+        let Some(rest) = strip_prefix_ci(&full, &dir_s) else {
+            return;
+        };
+        let rel = rest.trim_matches('/').trim_start_matches("./").to_string();
+        if !rel.is_empty() && !self.sources.contains(&rel) {
+            self.sources.push(rel);
+        }
     }
 
     /// Account one step. Returns whether `outputs/` changed during it.
@@ -155,6 +202,17 @@ impl OutputsWatch {
         }
         parts.join(", ")
     }
+}
+
+/// `s` without `prefix` when it starts with it as a whole path (ASCII case
+/// ignored, as Windows paths are).
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &s[prefix.len()..];
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
 }
 
 fn human_size(n: u64) -> String {
@@ -348,6 +406,28 @@ mod tests {
         std::fs::write(tmp.path().join("outputs/report.docx"), b"abcdef").unwrap();
         assert!(w.after_step());
         assert_eq!(w.steps_since_change, 0);
+    }
+
+    #[test]
+    fn a_scraped_source_in_outputs_is_not_the_deliverable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("outputs");
+        std::fs::create_dir_all(out.join("sources")).unwrap();
+        let mut w = watch(tmp.path());
+        // One file by a relative path, a folder (for `urls`) by an absolute one.
+        w.note_scrape_save("outputs/cr_wiley.json");
+        w.note_scrape_save(out.join("sources").to_str().unwrap());
+        // Outside outputs/: nothing to leave out.
+        w.note_scrape_save("work/cr_sage.json");
+        std::fs::write(out.join("cr_wiley.json"), b"{}").unwrap();
+        std::fs::write(out.join("sources/page-1.md"), b"x").unwrap();
+        assert!(!w.after_step(), "sources are not progress");
+        assert!(w.is_empty());
+        assert!(research_closed(30, &w), "and do not reopen web reading");
+        // A name that only starts like a source still counts.
+        std::fs::write(out.join("cr_wiley.json.md"), b"draft").unwrap();
+        assert!(w.after_step());
+        assert!(!research_closed(30, &w));
     }
 
     #[test]

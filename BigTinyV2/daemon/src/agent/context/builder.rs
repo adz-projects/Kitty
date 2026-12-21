@@ -264,6 +264,15 @@ impl ContextBuilder {
             self.reserve_exchanges,
             live_tail_budget,
         );
+        // Where the mask moves to when it moves: far enough that the tail
+        // left verbatim is well under the watermark, so the next move is
+        // many turns away. Every move rewrites the history from its first
+        // newly masked result on, which a prefix cache has to read again.
+        let advance_floor = reserve_floor.max(find_reserve_floor_rowid_budgeted(
+            &live_messages,
+            self.reserve_exchanges,
+            mask_advance_budget(live_tail_budget),
+        ));
         let parsed_meta = session
             .metadata
             .as_deref()
@@ -293,7 +302,8 @@ impl ContextBuilder {
             content_mask_in_place(&mut live_messages, prev_masked, &self.config);
         }
         let mut live_tokens = self.count_tokens(&live_messages);
-        let mask_floor = choose_mask_floor(prev_masked, reserve_floor, live_tokens, live_tail_budget);
+        let mask_floor =
+            choose_mask_floor(prev_masked, advance_floor, live_tokens, live_tail_budget);
         let latch = if mask_floor > prev_masked {
             tool_mask_in_place(&mut live_messages, mask_floor, &self.config);
             content_mask_in_place(&mut live_messages, mask_floor, &self.config);
@@ -667,13 +677,28 @@ impl ContextBuilder {
 pub(crate) const META_MASKED_THROUGH_ROWID: &str = "masked_through_rowid";
 pub(crate) const META_MASKED_THROUGH_BUDGET: &str = "masked_through_budget";
 const MASK_ADVANCE_WATERMARK: f64 = 0.70;
+/// The share of the live-tail budget left verbatim after the mask moves.
+///
+/// Well below the watermark on purpose. Moving the mask only as far as the
+/// reserve floor left the tail just under the budget, so it crossed the
+/// watermark again a turn or two later and the mask moved again: each move
+/// rewrites the history from its first newly masked result on, and a server
+/// that caches by exact token prefix then reads all of it again. Moving it
+/// this far makes the moves rare and each one count.
+const MASK_ADVANCE_TARGET: f64 = 0.35;
+
+/// The token budget the advanced mask floor leaves verbatim.
+pub(crate) fn mask_advance_budget(live_tail_budget: i32) -> i32 {
+    ((live_tail_budget.max(0) as f64) * MASK_ADVANCE_TARGET) as i32
+}
 
 /// Choose the rowid cutoff for Tier-1 masking this turn.
 ///
 /// - Never moves backward below `prev_masked` (once masked, stays masked so the
 ///   prefix does not churn back and forth when window sizes or budgets shift).
-/// - Advances toward `reserve_floor` only once the unmasked live tail reaches
-///   70% of `live_tail_budget`.
+/// - Advances to `reserve_floor` (the caller passes the floor that leaves
+///   [`MASK_ADVANCE_TARGET`] of the budget verbatim) only once the unmasked
+///   live tail reaches 70% of `live_tail_budget`.
 pub(crate) fn choose_mask_floor(
     prev_masked: i64,
     reserve_floor: i64,
@@ -950,6 +975,40 @@ mod tests {
         assert_eq!(choose_mask_floor(25, 12, 950, 1000), 25);
         // Zero/empty budget stays latched.
         assert_eq!(choose_mask_floor(10, 25, 100, 0), 10);
+    }
+
+    /// The mask moves far enough that the next move is turns away: the tail
+    /// it leaves verbatim fits the low target, not just the budget.
+    #[test]
+    fn the_mask_advances_past_the_reserve_floor_to_the_low_target() {
+        let chunk = "word ".repeat(400);
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let base = i * 3 + 1;
+            rows.push(json!({"rowid": base, "role": "user", "content": format!("question {i}")}));
+            rows.push(
+                json!({"rowid": base + 1, "role": "assistant", "content": "", "tool_calls": []}),
+            );
+            rows.push(json!({"rowid": base + 2, "role": "tool", "content": chunk}));
+        }
+        let budget = 6000;
+        let reserve = find_reserve_floor_rowid_budgeted(&rows, 10, budget);
+        let advance = reserve.max(find_reserve_floor_rowid_budgeted(
+            &rows,
+            10,
+            mask_advance_budget(budget),
+        ));
+        assert!(advance > reserve, "advance {advance} vs reserve {reserve}");
+        let verbatim: i32 = rows
+            .iter()
+            .filter(|r| r["rowid"].as_i64().unwrap() >= advance)
+            .map(crate::agent::tokens::count_message_tokens)
+            .sum();
+        assert!(
+            verbatim <= mask_advance_budget(budget),
+            "{verbatim} tokens left verbatim"
+        );
+        assert_eq!(mask_advance_budget(24_000), 8_400);
     }
 
     #[test]

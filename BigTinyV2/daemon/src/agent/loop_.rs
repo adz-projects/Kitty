@@ -3591,9 +3591,13 @@ impl AgentLoop {
         // the very next iteration keeps offering `request_more_steps` instead
         // of dropping it because `step % 20` moved on to 21.
         let mut budget_pending = false;
-        // Set at the first checkpoint: `request_more_steps` stays offered
-        // from then on (`budget_tool_definition`).
-        let mut budget_tool_offered = false;
+        // `request_more_steps` is offered from the first step of every turn
+        // (`budget_tool_definition`), except in a cartridge run, which has no
+        // checkpoint. Added only at the first checkpoint, it made the tool
+        // list of the turn's later calls differ from the next turn's first
+        // call, and the tools are at the front of the prompt: the next turn
+        // then read its whole prompt again on a prefix-caching server.
+        let budget_tool_offered = metadata.get(crate::cartridges::runner::META_RUN).is_none();
         // Reasoning spend across the whole run, and the latch it trips.
         //
         // Per *run*, not per response: `MAX_TURN_CONTENT_CHARS` already bounds
@@ -4070,7 +4074,10 @@ impl AgentLoop {
                     ));
                     in_wrapup = true;
                     wrapup_issued = true;
-                    tools_for_turn.clear();
+                    // The tools stay, with `tool_choice: none`
+                    // (`SamplingParams::no_tool_calls`): withdrawing them
+                    // changed the front of the prompt, and this request is
+                    // the one with the most history behind it.
                     // Surfaced, unlike `__budget__` — the turn is about to end
                     // early and the user is owed the reason.
                     let _ = event_tx.send(SSEEvent {
@@ -4141,14 +4148,14 @@ impl AgentLoop {
                             pushed_budget_nudge = true;
                         }
                         in_budget_check = true;
-                        budget_tool_offered = true;
                     }
                 }
                 TurnMode::Normal => {}
             }
-            // Offered from the first checkpoint on, in the same place every
-            // step, so the tool list (and the cached prefix) stays the same.
-            if budget_tool_offered && !in_wrapup {
+            // Offered from the first step, in the same place every step and
+            // through the wrap-up, so the tool list (and the cached prefix)
+            // stays the same from one turn to the next.
+            if budget_tool_offered && !tools_for_turn.is_empty() {
                 let already_offered = tools_for_turn.iter().any(|t| {
                     t.get("function")
                         .and_then(|f| f.get("name"))
@@ -4190,7 +4197,7 @@ impl AgentLoop {
                     // changes when the gate grows or the budget tool joins,
                     // and re-encoding every schema each step near the edge
                     // was the single largest BPE cost of a long turn.
-                    let schema_tokens = if in_wrapup {
+                    let schema_tokens = if tools_for_turn.is_empty() {
                         0
                     } else {
                         let key = tools_fingerprint(&tools_for_turn);
@@ -4453,7 +4460,19 @@ impl AgentLoop {
                     // `None` is the model's default (xhigh on a self-hosted
                     // Qwen3.8 template), which would spend the whole clamped
                     // budget thinking and leave the wrap-up empty.
-                    sampling.effort = delegate_effort.clone();
+                    //
+                    // All of that is about a request whose tools were
+                    // withdrawn, which only the pre-flight valve still does
+                    // (it has no room left for them). The context valve keeps
+                    // the tools and rules out the call, so the guard above
+                    // still holds and the effort stays the turn's own: the
+                    // effort is rendered at the front of the prompt on some
+                    // servers, and changing it lost the whole cached prefix.
+                    if tools_for_turn.is_empty() {
+                        sampling.effort = delegate_effort.clone();
+                    } else {
+                        sampling.no_tool_calls = true;
+                    }
                     sampling.max_tokens = Some(tokens::wrapup_max_tokens(
                         context_length,
                         projected_input,
@@ -4501,7 +4520,7 @@ impl AgentLoop {
                         // `None`, not `Some(vec![])`: `openai_compat` writes the
                         // vec through unconditionally, and a bare `"tools": []`
                         // is a 400 on several OpenAI-compatible endpoints.
-                        if in_wrapup {
+                        if tools_for_turn.is_empty() {
                             None
                         } else {
                             Some(tools_for_turn.clone())
@@ -5258,6 +5277,15 @@ impl AgentLoop {
                 let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 !crate::agent::checkpoint::cannot_write(name, &call_args(tc))
             });
+            // A page or document a scrape saved is a source, not the
+            // deliverable, wherever the model put it.
+            for tc in &real_calls {
+                if tc.function.get("name").and_then(|v| v.as_str()) == Some("lean_web_scrape") {
+                    if let Some(path) = call_args(tc).get("path").and_then(|v| v.as_str()) {
+                        outputs.note_scrape_save(path);
+                    }
+                }
+            }
             let outputs_changed = outputs.after_step_of(could_write);
             if budget_granted_this_step {
                 trim_after_checkpoint = true;

@@ -96,6 +96,16 @@ pub struct SamplingParams {
     /// reasoning. The agent loop sets it after merging presets/floors, so
     /// `merge`'s `or()` semantics never combine two efforts.
     pub effort: Option<Effort>,
+    /// Offer the tools but ask for no call (`tool_choice: none`).
+    ///
+    /// The wrap-up reply used to withdraw every tool instead. The tools are
+    /// rendered at the very front of the prompt, so withdrawing them made the
+    /// one request already near the window limit read its whole prompt
+    /// again on a prefix-caching server. Keeping them and saying "none"
+    /// leaves the prefix byte-identical. A server that ignores the field
+    /// may still call one; the wrap-up drops such calls
+    /// (`wrapup_persist_shape`).
+    pub no_tool_calls: bool,
 }
 
 /// A requested reasoning-effort level, provider-agnostic. Mapped to each

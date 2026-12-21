@@ -82,7 +82,9 @@ pub struct WebScrapeRequest {
     /// from the chat's folder), or for a document link the document itself,
     /// instead of returning it. The reply then gives the file, its size and
     /// its opening lines; query, offset and max_chars do not apply. Use it to
-    /// keep a page, rather than copying the page's text into a file.
+    /// keep a page, rather than copying the page's text into a file. Sources
+    /// and data go under work/ (e.g. work/sources/); outputs/ only for a file
+    /// the user asked for.
     pub path: Option<String>,
 }
 
@@ -302,7 +304,7 @@ impl KittyWebServer {
 
     #[tool(
         name = "lean_web_scrape",
-        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or downloading via curl, wget or Invoke-WebRequest in lean_shell (use this tool with `path` instead).\nHow: pass `url` (or `urls` for up to 6 pages at once); continue a single page with metadata.next_offset as offset, or pass `query` for only matching parts. Pass `path` (a file path for one URL, or a folder path for `urls`) to save pages or documents to disk directly, which is faster and exact. Once you have enough to write, save a first version of the deliverable before reading more pages to fill gaps. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
+        description = "Use for: reading a web page as Markdown (or plain text), 12,000 characters at a time, or downloading a document a URL points to (PDF, Word, Excel, CSV, text): the reply gives its local path (cached_path) and which reader opens it.\nNot for: finding pages (lean_web_search), or downloading via curl, wget or Invoke-WebRequest in lean_shell (use this tool with `path` instead).\nHow: pass `url` (or `urls` for up to 6 pages at once); continue a single page with metadata.next_offset as offset, or pass `query` for only matching parts. Pass `path` (a file path for one URL, or a folder path for `urls`) to save pages or documents to disk directly, which is faster and exact: sources and data go under work/ (e.g. work/sources/), and outputs/ holds only files the user asked for, such as a document they asked you to download. Once you have enough to write, save a first version of the deliverable before reading more pages to fill gaps. A blocked or vanished page may be answered from an archived copy, with its date; document files a page links to or hides are listed in document_candidates."
     )]
     pub async fn web_scrape(&self, Parameters(req): Parameters<WebScrapeRequest>) -> String {
         let mut urls: Vec<String> = Vec::new();
@@ -379,6 +381,10 @@ impl KittyWebServer {
             let mut msg = format!("Saved {} pages to {}.", pages.len(), dir.display());
             if skipped > 0 {
                 msg.push_str(&format!(" ({skipped} extra URLs skipped; max {MAX_PAGES_PER_CALL} per call.)"));
+            }
+            if let Some(note) = scrape::saved_in_outputs_note(dir) {
+                msg.push(' ');
+                msg.push_str(note);
             }
             return crate::envelope::success_response(
                 serde_json::json!({ "pages": pages, "dir": path }),

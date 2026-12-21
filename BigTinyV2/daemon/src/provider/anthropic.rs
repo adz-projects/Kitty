@@ -672,6 +672,12 @@ impl Provider for AnthropicProvider {
         }
         if !converted.is_empty() {
             body["tools"] = Value::Array(converted);
+            // Offered but not to be called (`SamplingParams::no_tool_calls`),
+            // so the cached tools + system prefix still matches. A forced
+            // structured-answer tool keeps its own `tool_choice`.
+            if sampling.no_tool_calls && body.get("tool_choice").is_none() {
+                body["tool_choice"] = serde_json::json!({"type": "none"});
+            }
         }
         // `id_slot` is a llama.cpp/vLLM-only field (`parallel_slots`, self-hosted
         // providers only, see openai_compat.rs's dialect gate) — Anthropic's
@@ -1774,6 +1780,58 @@ mod sse_tests {
     /// forced tool must reach `tools` alongside `tool_choice`, and — because
     /// it is a real tools entry — must suppress extended thinking, which
     /// 400s when sent with tools.
+    /// The wrap-up keeps its tools (the cached tools + system prefix) and asks
+    /// for no call.
+    #[tokio::test]
+    async fn no_tool_calls_keeps_the_tools_and_sends_tool_choice_none() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/messages")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "tools": [{"name": "lean_web_search"}],
+                "tool_choice": {"type": "none"},
+            })))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: {\"type\":\"message_stop\"}\n\n")
+            .create_async()
+            .await;
+
+        let provider = AnthropicProvider::new(
+            "test",
+            ProviderConfig {
+                base_url: server.url(),
+                ..Default::default()
+            },
+            Arc::new(TailscaleClient::new()),
+            CacheConfig::default(),
+        );
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let sampling = SamplingParams {
+            no_tool_calls: true,
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {"name": "lean_web_search", "description": "d", "parameters": {"type": "object", "properties": {}}}
+        });
+        let stream = provider
+            .chat_completion(
+                &messages,
+                Some(vec![tool]),
+                sampling,
+                None,
+                None,
+                SchemaDirective::None,
+            )
+            .await
+            .unwrap();
+        let _: Vec<Delta> = stream.collect().await;
+
+        mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn a_forced_tool_directive_reaches_tools_and_suppresses_thinking() {
         let mut server = mockito::Server::new_async().await;

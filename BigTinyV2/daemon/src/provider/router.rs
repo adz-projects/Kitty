@@ -235,6 +235,7 @@ impl ProviderRouter {
             // Effort is a per-turn request applied by the agent loop, never a
             // provider-config default — there's nothing to resolve here.
             effort: None,
+            no_tool_calls: false,
         };
         let resolved_sampling = sampling::resolve(
             &config.provider_type,

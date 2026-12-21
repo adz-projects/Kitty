@@ -34,6 +34,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             // A preset is about creativity, not reasoning — effort is set by
             // the loop from the session's own thinking-effort choice.
             effort: None,
+            no_tool_calls: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,
@@ -49,6 +50,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             // A preset is about creativity, not reasoning — effort is set by
             // the loop from the session's own thinking-effort choice.
             effort: None,
+            no_tool_calls: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,
@@ -66,6 +68,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             // A preset is about creativity, not reasoning — effort is set by
             // the loop from the session's own thinking-effort choice.
             effort: None,
+            no_tool_calls: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,
