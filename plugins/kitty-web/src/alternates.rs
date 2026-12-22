@@ -74,6 +74,19 @@ pub fn wayback_snapshot(body: &str, page_url: &str) -> Option<(String, String)> 
     ))
 }
 
+/// The address that leads to `page_url`'s latest capture, whatever its date.
+/// The availability API above often answers "none" for a page that has one.
+pub fn wayback_latest(page_url: &str) -> String {
+    format!("https://web.archive.org/web/2id_/{page_url}")
+}
+
+/// The timestamp in a snapshot's own address.
+pub fn wayback_timestamp(snapshot_url: &str) -> Option<String> {
+    let rest = snapshot_url.split_once("web.archive.org/web/")?.1;
+    let ts: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (ts.len() >= 8).then_some(ts)
+}
+
 /// `20240131120000` as `2024-01-31`.
 pub fn wayback_date(ts: &str) -> String {
     if ts.len() >= 8 && ts.as_bytes()[..8].iter().all(|b| b.is_ascii_digit()) {

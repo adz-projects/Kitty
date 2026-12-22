@@ -13,9 +13,12 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::envelope::{error_response, success_response};
-use crate::query_filter::filter_by_query;
+use crate::query_filter::{passages, rank};
 
 pub const SCRAPE_MAX_CHARS_DEFAULT: usize = 12000;
+/// What a scrape with a `query` returns: the best passages of the page.
+const QUERY_MAX_PASSAGES: usize = 8;
+const QUERY_MAX_CHARS_DEFAULT: usize = 6000;
 
 /// Hard cap on a downloaded response body, HTML or PDF (audit #112): a
 /// hostile or broken endpoint streaming gigabytes must not be buffered whole
@@ -801,8 +804,150 @@ const PAGE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 /// `<meta http-equiv="refresh">` redirects followed, at most.
 const MAX_REFRESH_HOPS: usize = 2;
 
+/// The longest a busy site's own "try again in" is waited for, and how long
+/// one that names no time is given.
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(5);
+const RETRY_WAIT_DEFAULT: Duration = Duration::from_secs(2);
+
+/// How long to wait before asking a site that said it is busy once more, or
+/// `None` when it is not worth it.
+fn retry_wait(response: &reqwest::Response) -> Option<Duration> {
+    if !matches!(response.status().as_u16(), 429 | 502 | 503 | 504) {
+        return None;
+    }
+    let asked = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .map(Duration::from_secs);
+    Some(asked.unwrap_or(RETRY_WAIT_DEFAULT)).filter(|w| *w <= RETRY_WAIT_MAX)
+}
+
+/// `url` without what tends to come along when it is copied out of text: a
+/// closing bracket, quote or full stop, and tracking parameters. `None` when
+/// there is nothing to take off.
+fn tidied_url(url: &str) -> Option<String> {
+    let mut cut = url.trim();
+    while let Some(last) = cut.chars().last() {
+        let stray = match last {
+            '.' | ',' | ';' | ':' | '!' | '"' | '\'' | '>' | '*' | '`' | ']' | '\u{2019}'
+            | '\u{201d}' => true,
+            ')' => cut.matches(')').count() > cut.matches('(').count(),
+            _ => false,
+        };
+        if !stray {
+            break;
+        }
+        cut = &cut[..cut.len() - last.len_utf8()];
+    }
+    let tidy = crate::search::strip_tracking_params(cut);
+    let same = |a: &str, b: &str| match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    };
+    (!same(&tidy, url)).then_some(tidy)
+}
+
+/// Addresses that could not be read lately, so they are not offered again.
+fn unreadable(url: &str, add: bool) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+    let key = crate::search::normalize_url_key(url);
+    let Ok(mut seen) = SEEN.get_or_init(Default::default).lock() else {
+        return false;
+    };
+    let known = seen.contains(&key);
+    if add && !known {
+        if seen.len() >= 256 {
+            seen.pop_front();
+        }
+        seen.push_back(key);
+    }
+    known
+}
+
+/// Add to a failed read what the chat's searches already hold: the text a
+/// search engine returned of the page, and other results to read instead.
+/// Without them a failure cost a whole model step to work out what to try.
+fn with_leads(envelope: String, url: &str) -> String {
+    let usable = matches!(
+        error_code(&envelope).as_deref(),
+        Some(
+            "SCRAPE_HTTP_ERROR"
+                | "SCRAPE_TIMEOUT"
+                | "SCRAPE_NETWORK_ERROR"
+                | "SCRAPE_EMPTY"
+                | "SCRAPE_CHALLENGE"
+                | "SCRAPE_ERROR_PAGE"
+                | "SCRAPE_PAYWALL"
+        )
+    );
+    if !usable {
+        return envelope;
+    }
+    unreadable(url, true);
+    let leads = crate::search::leads(url, |u| unreadable(u, false));
+    add_leads(envelope, leads)
+}
+
+fn add_leads(envelope: String, leads: crate::search::Leads) -> String {
+    if leads.excerpt.is_none() && leads.others.is_empty() {
+        return envelope;
+    }
+    let Ok(Value::Object(mut v)) = serde_json::from_str::<Value>(&envelope) else {
+        return envelope;
+    };
+    let mut hint: Vec<&str> = Vec::new();
+    if let Some(excerpt) = leads.excerpt {
+        v.insert("search_excerpt".into(), json!(excerpt));
+        hint.push(
+            "search_excerpt is what the search engine returned of this page: cite it as an \
+             excerpt, not as the whole page.",
+        );
+    }
+    if !leads.others.is_empty() {
+        let others: Vec<Value> = leads
+            .others
+            .iter()
+            .map(|(title, url)| json!({"title": title, "url": url}))
+            .collect();
+        v.insert("other_results".into(), json!(others));
+        hint.push("Read one of other_results (from your searches) instead.");
+    }
+    // The advice about guessed addresses stands; the general advice gives way.
+    let before = v.get("hint").and_then(Value::as_str).unwrap_or("");
+    let keep = before.contains("stop guessing").then_some(before);
+    let hint = keep.into_iter().chain(hint).collect::<Vec<_>>().join(" ");
+    v.insert("hint".into(), json!(hint));
+    Value::Object(v).to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn web_scrape(
+    url: &str,
+    query: Option<&str>,
+    output_format: &str,
+    offset: usize,
+    max_chars: Option<usize>,
+    include_links: bool,
+    favor_precision: bool,
+) -> String {
+    let out = read_page(
+        url,
+        query,
+        output_format,
+        offset,
+        max_chars,
+        include_links,
+        favor_precision,
+    )
+    .await;
+    with_leads(out, url)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_page(
     url: &str,
     query: Option<&str>,
     output_format: &str,
@@ -894,6 +1039,31 @@ pub async fn web_scrape(
         }
     };
 
+    let mut response = response;
+    // A busy site gets one more try, when it asks for no more than a moment.
+    if let Some(wait) = retry_wait(&response) {
+        tokio::time::sleep(wait).await;
+        if let Some(timeout) = fallback_timeout(deadline) {
+            if let Ok(again) = send(&client, url, Some(timeout)).await {
+                response = again;
+            }
+        }
+    }
+    // An address copied with the bracket or full stop after it.
+    let tidied = matches!(response.status().as_u16(), 400 | 404 | 410)
+        .then(|| tidied_url(url))
+        .flatten();
+    let mut url = url;
+    if let (Some(tidy), Some(timeout)) = (&tidied, fallback_timeout(deadline)) {
+        if check_target(tidy).await.is_ok() {
+            if let Ok(found) = send(&client, tidy, Some(timeout)).await {
+                if found.status().is_success() {
+                    (response, url) = (found, tidy);
+                }
+            }
+        }
+    }
+
     let status = response.status();
     if !status.is_success() {
         // A 403/429/503 is often a bot challenge rather than a real refusal;
@@ -904,7 +1074,10 @@ pub async fn web_scrape(
                 "SCRAPE_HTTP_ERROR",
                 &format!("HTTP {} fetching URL.", status.as_u16()),
                 Some(&format!("{url}: HTTP {status}")),
-                Some(&match (status.as_u16() == 404).then(|| guessed_misses(url)).flatten() {
+                Some(&match (status.as_u16() == 404)
+                    .then(|| guessed_misses(url))
+                    .flatten()
+                {
                     Some((host, n)) => format!(
                         "{n} addresses on {host} in the last half hour returned 404. If you are \
                          constructing URLs by hand, stop guessing paths and use lean_web_search \
@@ -1478,8 +1651,14 @@ async fn from_archive(
 ) -> Option<String> {
     let api = url::Url::parse_with_params("https://archive.org/wayback/available", &[("url", url)])
         .ok()?;
-    let body = fetch_text(client, api.as_str(), deadline).await?;
-    let (snapshot, timestamp) = crate::alternates::wayback_snapshot(&body, url)?;
+    let listed = match fetch_text(client, api.as_str(), deadline).await {
+        Some(body) => crate::alternates::wayback_snapshot(&body, url),
+        None => None,
+    };
+    let snapshot = match &listed {
+        Some((snapshot, _)) => snapshot.clone(),
+        None => crate::alternates::wayback_latest(url),
+    };
 
     let timeout = fallback_timeout(deadline)?;
     check_target(&snapshot).await.ok()?;
@@ -1487,6 +1666,15 @@ async fn from_archive(
     if !response.status().is_success() {
         return None;
     }
+    // Asked for the latest capture, the archive redirects to one with a date.
+    let (snapshot, timestamp) = match listed {
+        Some(found) => found,
+        None => {
+            let landed = response.url().to_string();
+            let ts = crate::alternates::wayback_timestamp(&landed)?;
+            (landed, ts)
+        }
+    };
     let (out, page) = read_response(response, url, opts, Some(url)).await;
     if error_code(&out).is_some() {
         return None;
@@ -1801,8 +1989,6 @@ pub fn render_scrape_result(
     }
 
     let blocks = split_markdown_blocks(&body_md);
-    let cap = max_chars.unwrap_or(SCRAPE_MAX_CHARS_DEFAULT);
-
     // Only fields that say something: no `final_url` equal to `url`, no
     // empty title, site name or date. Every page read carried them.
     let mut base_meta = Map::new();
@@ -1825,40 +2011,60 @@ pub fn render_scrape_result(
     }
 
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        let result = filter_by_query(&blocks, Some(q), 50, offset);
-        let (mut capped_text, n_used) = cap_blocks_by_chars(&result.items, cap);
+        let pieces = passages(&blocks);
+        let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+        let ranked = rank(&texts, q);
+        let total = ranked.len();
+        let found: Vec<String> = ranked
+            .into_iter()
+            .skip(offset)
+            .take(QUERY_MAX_PASSAGES)
+            .map(|i| texts[i].to_string())
+            .collect();
+        let (mut capped_text, n_used) =
+            cap_blocks_by_chars(&found, max_chars.unwrap_or(QUERY_MAX_CHARS_DEFAULT));
         if text_mode {
             capped_text = markdown_to_text(&capped_text);
         }
-        let char_truncated = n_used < result.items.len();
-        let message = result
-            .no_match
-            .then(|| format!("No direct matches for query '{q}'. Showing top section."));
+        let next = offset + n_used;
+        let has_more = next < total;
+        let message = if total == 0 {
+            // What the page does cover, so the next call is not a guess.
+            let headings: Vec<String> = blocks
+                .iter()
+                .filter(|b| b.starts_with('#'))
+                .take(12)
+                .map(|b| b.trim_start_matches('#').trim().chars().take(80).collect())
+                .collect();
+            let covers = match headings.is_empty() {
+                true => String::new(),
+                false => format!(" Its headings: {}.", headings.join("; ")),
+            };
+            format!(
+                "Nothing on this page matches '{q}'.{covers} Try other words, or leave out \
+                 `query` to read the page."
+            )
+        } else {
+            format!(
+                "The best of {total} matching passages. Leave out `query` to read the whole page."
+            )
+        };
 
         let mut meta = base_meta;
-        meta.insert("filtered_by_query".into(), json!(q));
-        meta.insert("total_matches".into(), json!(result.total_matches));
-        if offset > 0 {
-            meta.insert("offset".into(), json!(offset));
-        }
-        meta.insert(
-            "char_count_returned".into(),
-            json!(capped_text.chars().count()),
-        );
-        if let Some(next) = result.next_offset {
+        meta.insert("total_matches".into(), json!(total));
+        if has_more {
             meta.insert("next_offset".into(), json!(next));
-        } else if char_truncated {
-            meta.insert("next_offset".into(), json!(offset + n_used));
         }
 
         return success_response(
             json!(capped_text),
-            message.as_deref(),
-            result.truncated || char_truncated,
+            Some(&message),
+            has_more,
             Some(Value::Object(meta)),
         );
     }
 
+    let cap = max_chars.unwrap_or(SCRAPE_MAX_CHARS_DEFAULT);
     let remaining: Vec<String> = blocks.iter().skip(offset).cloned().collect();
     let (mut returned_text, n_used) = cap_blocks_by_chars(&remaining, cap);
     if text_mode {
@@ -1943,7 +2149,12 @@ pub async fn web_scrape_to_file(
     crate::config::spawn_blocking(move || save_scrape_result(&out, &target))
         .await
         .unwrap_or_else(|e| {
-            error_response("SAVE_FAILED", "Could not save the scraped file.", Some(&e.to_string()), None)
+            error_response(
+                "SAVE_FAILED",
+                "Could not save the scraped file.",
+                Some(&e.to_string()),
+                None,
+            )
         })
 }
 
@@ -2022,7 +2233,10 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
     // A document: its file, as downloaded.
     if let Some(cached) = v["data"]["cached_path"].as_str() {
         let cached_path = std::path::Path::new(cached);
-        let same_file = match (std::fs::canonicalize(cached_path), std::fs::canonicalize(target)) {
+        let same_file = match (
+            std::fs::canonicalize(cached_path),
+            std::fs::canonicalize(target),
+        ) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         };
@@ -2442,7 +2656,6 @@ mod tests {
             "non-matching block leaked: {data}"
         );
         assert_eq!(v["metadata"]["total_matches"], json!(2));
-        assert_eq!(v["metadata"]["filtered_by_query"], json!("zebras"));
     }
 
     #[test]
@@ -2461,10 +2674,13 @@ mod tests {
             false,
         );
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert!(v["message"].as_str().unwrap().contains("No direct matches"));
+        assert!(v["message"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing on this page matches"));
         assert_eq!(v["metadata"]["total_matches"], json!(0));
-        // The "no match" notice is a message, never spliced into data.
-        assert!(!v["data"].as_str().unwrap().contains("No direct matches"));
+        // The top of the page is not passed off as an answer.
+        assert_eq!(v["data"], json!(""));
     }
 
     #[test]
@@ -2651,7 +2867,10 @@ mod tests {
         // Different query strings must not collide on the same cache file.
         let q1 = download_cache_filename_for("https://a.com/file?id=1", "pdf");
         let q2 = download_cache_filename_for("https://a.com/file?id=2", "pdf");
-        assert_ne!(q1, q2, "different query strings must not share a cache file");
+        assert_ne!(
+            q1, q2,
+            "different query strings must not share a cache file"
+        );
     }
 
     #[test]
@@ -2971,6 +3190,47 @@ mod tests {
     }
 
     #[test]
+    fn an_address_copied_out_of_text_loses_what_came_with_it() {
+        let tidy = |u: &str| tidied_url(u);
+        assert_eq!(
+            tidy("https://a.org/x).").as_deref(),
+            Some("https://a.org/x")
+        );
+        assert_eq!(
+            tidy("https://a.org/x?utm_source=b&id=3").as_deref(),
+            Some("https://a.org/x?id=3")
+        );
+        assert_eq!(tidy("https://a.org/Mercury_(planet)"), None);
+        assert_eq!(tidy("https://a.org/x"), None);
+        assert_eq!(tidy("https://a.org"), None);
+    }
+
+    #[test]
+    fn a_failed_read_offers_what_the_searches_hold() {
+        let failed = error_response("SCRAPE_HTTP_ERROR", "HTTP 403", None, Some("try a search"));
+        let none = add_leads(failed.clone(), Default::default());
+        assert_eq!(none, failed);
+        let leads = crate::search::Leads {
+            excerpt: Some("the figure was 12%".into()),
+            others: vec![("Other".into(), "https://b.org/".into())],
+        };
+        let v: Value = serde_json::from_str(&add_leads(failed, leads)).unwrap();
+        assert_eq!(v["error_code"], "SCRAPE_HTTP_ERROR");
+        assert_eq!(v["search_excerpt"], "the figure was 12%");
+        assert_eq!(v["other_results"][0]["url"], "https://b.org/");
+        assert!(v["hint"].as_str().unwrap().contains("other_results"));
+        assert!(!v["hint"].as_str().unwrap().contains("try a search"));
+    }
+
+    #[test]
+    fn a_snapshot_address_gives_its_date() {
+        use crate::alternates::{wayback_latest, wayback_timestamp};
+        let at = "https://web.archive.org/web/20240131120000id_/https://a.org/x";
+        assert_eq!(wayback_timestamp(at).as_deref(), Some("20240131120000"));
+        assert_eq!(wayback_timestamp(&wayback_latest("https://a.org/x")), None);
+    }
+
+    #[test]
     fn the_fullest_article_wins_over_a_leading_card() {
         let story = format!("<p>{SPA_PARA}</p>").repeat(3);
         let html = format!(
@@ -3003,7 +3263,9 @@ fn guessed_misses(url: &str) -> Option<(String, u32)> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static MISSES: OnceLock<Mutex<HashMap<(String, String), (Instant, u32)>>> = OnceLock::new();
+    /// By chat and site: when the last miss was, and how many.
+    type Misses = HashMap<(String, String), (Instant, u32)>;
+    static MISSES: OnceLock<Mutex<Misses>> = OnceLock::new();
     const WINDOW: Duration = Duration::from_secs(30 * 60);
     const MAX_ENTRIES: usize = 256;
     let host = reqwest::Url::parse(url)

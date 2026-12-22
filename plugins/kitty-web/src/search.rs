@@ -1902,6 +1902,83 @@ pub async fn web_search(
     success_response(build_index(&shown), None, false, Some(Value::Object(meta)))
 }
 
+/// What the chat's recent searches can offer when a page cannot be read.
+#[derive(Debug, Default, PartialEq)]
+pub struct Leads {
+    /// What a search engine returned of this very page.
+    pub excerpt: Option<String>,
+    /// Title and address of other results: from the search that found the
+    /// page, else pages of the same site.
+    pub others: Vec<(String, String)>,
+}
+
+/// Recent searches looked through for [`leads`], and other results offered.
+const LEAD_SEARCHES: usize = 8;
+const LEAD_RESULTS: usize = 4;
+const LEAD_EXCERPT_CHARS: usize = 1500;
+
+/// See [`Leads`]. `skip` says which addresses are not worth offering.
+pub fn leads(url: &str, skip: impl Fn(&str) -> bool) -> Leads {
+    leads_in(&search_store_dir(), url, skip)
+}
+
+fn leads_in(dir: &std::path::Path, url: &str, skip: impl Fn(&str) -> bool) -> Leads {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Leads::default();
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("search-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+
+    let key = normalize_url_key(url);
+    let domain = domain_of(url);
+    let mut same_site: Vec<(String, String)> = Vec::new();
+    for (_, path) in files.into_iter().take(LEAD_SEARCHES) {
+        let Some(stored) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            continue;
+        };
+        let results: Vec<SearchItem> = stored["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(SearchItem::from_stored_json)
+            .collect();
+        let other = |r: &&SearchItem| normalize_url_key(&r.url) != key && !skip(&r.url);
+        let lead = |r: &SearchItem| (r.title.clone(), r.url.clone());
+        if let Some(this) = results.iter().find(|r| normalize_url_key(&r.url) == key) {
+            let text = match this.snippet_full.is_empty() {
+                true => &this.snippet,
+                false => &this.snippet_full,
+            };
+            return Leads {
+                excerpt: (!text.trim().is_empty())
+                    .then(|| text.chars().take(LEAD_EXCERPT_CHARS).collect()),
+                others: results
+                    .iter()
+                    .filter(other)
+                    .take(LEAD_RESULTS)
+                    .map(lead)
+                    .collect(),
+            };
+        }
+        for r in results.iter().filter(other).filter(|r| r.domain == domain) {
+            if same_site.len() < LEAD_RESULTS && !same_site.iter().any(|(_, u)| *u == r.url) {
+                same_site.push(lead(r));
+            }
+        }
+    }
+    Leads {
+        excerpt: None,
+        others: same_site,
+    }
+}
+
 pub fn web_search_read_chunk(search_id: &str, ids: &[i64]) -> String {
     // `:` alongside the traversal characters: on NTFS `id:stream` names an
     // alternate data stream, which reads and writes outside the plain file the
@@ -2037,6 +2114,40 @@ pub fn web_search_read_chunk(search_id: &str, ids: &[i64]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_that_cannot_be_read_leads_to_the_search_that_found_it() {
+        let dir = std::env::temp_dir().join(format!("kitty-web-leads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let item = |id: usize, url: &str, full: &str| super::SearchItem {
+            id,
+            title: format!("Result {id}"),
+            domain: super::domain_of(url),
+            url: url.into(),
+            date: None,
+            snippet: "short".into(),
+            snippet_full: full.into(),
+            engine: "brave".into(),
+        };
+        let results = [
+            item(1, "https://a.example/one", "what the page says"),
+            item(2, "https://b.example/two", ""),
+            item(3, "https://c.example/three", ""),
+        ];
+        super::write_offload_to(&dir, "1", "q", &results).unwrap();
+
+        let skip = |u: &str| u.contains("c.example");
+        let found = super::leads_in(&dir, "https://a.example/one?utm_source=x", skip);
+        assert_eq!(found.excerpt.as_deref(), Some("what the page says"));
+        let two = ("Result 2".to_string(), "https://b.example/two".to_string());
+        assert_eq!(found.others, std::slice::from_ref(&two));
+        // An address no search returned: the site's own pages, if any.
+        let guessed = super::leads_in(&dir, "https://b.example/guess", skip);
+        assert_eq!((guessed.excerpt, guessed.others), (None, vec![two]));
+        let unknown = super::leads_in(&dir, "https://z.example/", skip);
+        assert_eq!(unknown, super::Leads::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// Nothing asked for: Brave keeps its `en`/`US`, DuckDuckGo stays

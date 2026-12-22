@@ -337,7 +337,7 @@ pub async fn search(
     }
     let body = request_body(query, count, false, locale, freshness);
     FirecrawlOutcome {
-        results: call(&client, None, &body).await,
+        results: call(client, None, &body).await,
         key_failure,
     }
 }

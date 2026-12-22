@@ -64,7 +64,7 @@ pub struct WebScrapeRequest {
     /// several are read). With `path`, pass a directory to save each page as a
     /// numbered file.
     pub urls: Option<Vec<String>>,
-    /// Optional keyword filter — returns only the markdown blocks matching it.
+    /// Optional keywords: returns only the page's best matching passages.
     pub query: Option<String>,
     /// "markdown" (default) or "text".
     pub output_format: Option<String>,
