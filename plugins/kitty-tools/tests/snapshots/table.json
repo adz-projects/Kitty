@@ -1,9 +1,1 @@
-{
-  "status": "success",
-  "render_config": {
-    "target": "inline",
-    "kind": "table",
-    "title": "Regional sales"
-  },
-  "html_payload": "<figure class=\"viz viz-table\"><figcaption class=\"viz-title\">Regional sales</figcaption><p class=\"sr-only\">Sales rose in both regions.</p><div class=\"viz-table-wrap\"><table class=\"viz-table\" aria-label=\"Regional sales\"><thead><tr><th scope=\"col\">Region</th><th scope=\"col\" class=\"num\">Q1</th><th scope=\"col\" class=\"num\">Q2</th></tr></thead><tbody><tr><th scope=\"row\">West</th><td class=\"num\">120</td><td class=\"num\">130</td></tr><tr><th scope=\"row\">East</th><td class=\"num\">90</td><td class=\"num\">95</td></tr></tbody></table></div></figure>"
-}
+{"status":"success","render_config":{"target":"inline","kind":"table","title":"Regional sales"},"html_payload":"<figure class=\"viz viz-table\"><figcaption class=\"viz-title\">Regional sales</figcaption><p class=\"sr-only\">Sales rose in both regions.</p><div class=\"viz-table-wrap\"><table class=\"viz-table\" aria-label=\"Regional sales\"><thead><tr><th scope=\"col\">Region</th><th scope=\"col\" class=\"num\">Q1</th><th scope=\"col\" class=\"num\">Q2</th></tr></thead><tbody><tr><th scope=\"row\">West</th><td class=\"num\">120</td><td class=\"num\">130</td></tr><tr><th scope=\"row\">East</th><td class=\"num\">90</td><td class=\"num\">95</td></tr></tbody></table></div></figure>"}
