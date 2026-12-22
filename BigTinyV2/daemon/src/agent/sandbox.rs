@@ -1266,9 +1266,15 @@ mod tests {
         qualify_relative_path_args("lean_analyze_workspace", &mut rel, "C:/proj");
         assert_eq!(rel["path"], json!("C:/proj/src"));
 
-        let mut abs = json!({"path": "D:/elsewhere"});
+        // A drive letter makes a path absolute only on Windows.
+        let elsewhere = if cfg!(windows) {
+            "D:/elsewhere"
+        } else {
+            "/elsewhere"
+        };
+        let mut abs = json!({"path": elsewhere});
         qualify_relative_path_args("lean_analyze_workspace", &mut abs, "C:/proj");
-        assert_eq!(abs["path"], json!("D:/elsewhere"));
+        assert_eq!(abs["path"], json!(elsewhere));
     }
 
     /// Only tools that actually take an optional `path` get one inserted:
@@ -1341,9 +1347,12 @@ mod tests {
     #[test]
     fn absolute_and_home_relative_paths_are_left_alone() {
         for input in [
-            "C:/elsewhere/file.txt",
             "/etc/hosts",
             "~/notes.md",
+            // Drive letters and shares are absolute only on Windows.
+            #[cfg(windows)]
+            "C:/elsewhere/file.txt",
+            #[cfg(windows)]
             r"\\server\share\f.txt",
         ] {
             let mut args = json!({ "path": input });

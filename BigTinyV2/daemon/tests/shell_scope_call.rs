@@ -76,6 +76,9 @@ const OUTSIDE: &str = "C:\\Windows";
 #[cfg(not(windows))]
 const OUTSIDE: &str = "/etc";
 
+/// A command the read list has on this system.
+const LIST: &str = if cfg!(windows) { "dir" } else { "ls" };
+
 fn calls_sse() -> String {
     let call = |i: usize, name: &str, args: Value| {
         json!({
@@ -88,7 +91,7 @@ fn calls_sse() -> String {
     let calls = vec![
         call(0, "lean_shell", json!({"command": "del notes.md"})),
         call(1, "lean_shell_ro", json!({"command": "copy a.txt b.txt"})),
-        call(2, "lean_shell", json!({"command": "dir", "cwd": OUTSIDE})),
+        call(2, "lean_shell", json!({"command": LIST, "cwd": OUTSIDE})),
     ];
     let delta = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": calls}, "finish_reason": null}]});
     let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});

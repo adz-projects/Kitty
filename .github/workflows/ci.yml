@@ -117,7 +117,7 @@ jobs:
         run: pip install openpyxl pymupdf python-docx
       - name: test
         working-directory: ${{ matrix.crate }}
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   # The engine and its plugins also run as a headless Linux service
   # (BigTinyV2/README.md, "Running on a Linux server"). The Android leg
@@ -167,7 +167,7 @@ jobs:
       - run: mkdir -p "$HOME/tmp" && echo "TMPDIR=$HOME/tmp" >> "$GITHUB_ENV"
       - name: test
         working-directory: ${{ matrix.crate }}
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   windows-bundle:
     name: bundle (Windows NSIS)
