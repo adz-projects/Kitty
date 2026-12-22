@@ -66,6 +66,12 @@ pub struct GuestStatusRequest {
     pub install: Option<bool>,
 }
 
+/// Never offered. In months of real chats `wasm_run_module` was not called
+/// once, and `wasm_guest_status` once, to install the interpreter, which
+/// `execute_math_python` does itself with `install`. Their definitions cost
+/// every request about 440 tokens. The code stays: Python runs on it.
+const RETIRED_TOOLS: [&str; 2] = ["wasm_guest_status", "wasm_run_module"];
+
 #[derive(Debug, Clone)]
 pub struct KittyWasmServer {
     tool_router: ToolRouter<Self>,
@@ -88,8 +94,12 @@ impl KittyWasmServer {
     /// A server configured explicitly rather than from the process
     /// environment - what an in-process host builds.
     pub fn with_config(config: InProcessConfig) -> Self {
+        let mut tool_router = Self::wasm_tool_router();
+        for name in RETIRED_TOOLS {
+            tool_router.remove_route(name);
+        }
         Self {
-            tool_router: Self::wasm_tool_router(),
+            tool_router,
             config: Arc::new(config),
         }
     }
@@ -378,11 +388,7 @@ mod tests {
         // this module's header.
         assert_eq!(
             KittyWasmServer::new().tool_names(),
-            vec![
-                "execute_math_python".to_string(),
-                "wasm_guest_status".to_string(),
-                "wasm_run_module".to_string(),
-            ]
+            vec!["execute_math_python".to_string()]
         );
     }
 

@@ -38,7 +38,7 @@ fn run_with(
     let path = guest();
     assert!(
         path.is_file(),
-        "guest not found at {}. Install it first (wasm_guest_status install=true) \
+        "guest not found at {}. Install it first (execute_math_python with install=true) \
          or set KITTY_WASM_PYTHON.",
         path.display()
     );
