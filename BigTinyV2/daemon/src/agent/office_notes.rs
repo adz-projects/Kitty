@@ -137,7 +137,7 @@ fn changed_files(roots: &[PathBuf], since: SystemTime) -> Vec<PathBuf> {
         }
         walk(root, 0, since, &mut budget, &mut found, &mut seen);
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 

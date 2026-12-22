@@ -174,7 +174,7 @@ mod tests {
         let v = extract_truncated_json(raw).unwrap();
         assert_eq!(v["current_task_state"], "fix it");
         assert_eq!(v["decision_rationale"], json!(["a", "b"]));
-        assert!(v.get("active_artifacts").map_or(true, |a| a.as_object().is_some()));
+        assert!(v.get("active_artifacts").is_none_or(|a| a.as_object().is_some()));
     }
 
     #[test]

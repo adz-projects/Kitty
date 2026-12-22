@@ -15,6 +15,9 @@
 //!
 //! `BIGTINYV2_MEMORY_LIMIT_MB` overrides the ceiling; `0` turns it off.
 
+// Compiled everywhere so its tests run everywhere, used only on Windows.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// Default ceiling as a share of physical RAM.
 const DEFAULT_SHARE_OF_RAM: f64 = 0.5;
 /// Never cap below this, whatever the machine: the summarizer model alone

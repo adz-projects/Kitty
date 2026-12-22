@@ -171,7 +171,7 @@ pub(super) fn api_root(base_url: &str) -> String {
     let has_scheme_only = base
         .split("://")
         .nth(1)
-        .map_or(true, |rest| !rest.contains('/'));
+        .is_none_or(|rest| !rest.contains('/'));
     let versioned = !has_scheme_only
         && last.len() > 1
         && last.starts_with('v')

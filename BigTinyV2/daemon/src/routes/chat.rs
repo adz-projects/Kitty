@@ -931,7 +931,7 @@ pub async fn approve_action(
             &state.db,
             &identity.app_id,
             &tool_name,
-            args_pattern.as_deref(),
+            args_pattern,
             "always_allow",
         )
         .await

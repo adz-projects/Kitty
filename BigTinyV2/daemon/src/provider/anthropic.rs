@@ -1233,7 +1233,7 @@ impl AnthropicSSEStream {
                 // `content_block_stop`), so partial tool calls aren't lost.
                 self.flush_open_tool_blocks();
                 let tool_calls = if !self.pending_tool_calls.is_empty() {
-                    Some(self.pending_tool_calls.drain(..).collect())
+                    Some(std::mem::take(&mut self.pending_tool_calls))
                 } else {
                     None
                 };
@@ -1400,7 +1400,7 @@ impl Stream for AnthropicSSEStream {
                     self.flush_open_tool_blocks();
                     if !self.pending_tool_calls.is_empty() {
                         let tool_calls: Vec<super::base::ToolCall> =
-                            self.pending_tool_calls.drain(..).collect();
+                            std::mem::take(&mut self.pending_tool_calls);
                         self.pending.push_back(Delta {
                             reasoning_blocks: None,
                             role: "assistant".into(),

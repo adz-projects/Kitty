@@ -39,6 +39,7 @@ fn scheduler_status(e: SchedulerError) -> (StatusCode, String) {
 }
 
 /// The calling app's schedule, or the response to send instead.
+#[allow(clippy::result_large_err)]
 async fn owned(
     state: &AppState,
     schedule_id: &str,
