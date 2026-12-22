@@ -60,9 +60,16 @@ const MAX_STORED_DOCS: usize = 100;
 /// for the pretty-printed envelope and metadata.
 pub const RESPONSE_BUDGET_BYTES: usize = 80 * 1024;
 
-/// An outline larger than this is left out of a read response rather than
-/// spent against its budget; `lean_pdf_read_outline` still returns it whole.
-pub const OUTLINE_INLINE_MAX_BYTES: usize = 16 * 1024;
+/// How much text a read returns when the caller did not say how far to read,
+/// counted in characters other than whitespace: about 13 full pages, or many
+/// more of a slide deck's. A PDF's text is broken into short lines and layout
+/// gaps, so the same bytes hold less of it than of a text file, which stops at
+/// 24 KB. A page range or a `limit` reads up to `RESPONSE_BUDGET_BYTES`.
+pub const READ_TEXT_CHARS: usize = 34_000;
+
+/// The most outline a read response carries. A longer one keeps its upper
+/// levels; `lean_pdf_read_outline` still returns it whole.
+pub const OUTLINE_INLINE_MAX_BYTES: usize = 6 * 1024;
 
 /// Ceiling on the total extracted text held for one document.
 ///
@@ -383,14 +390,6 @@ pub fn display_range(doc: &StoredDoc, start: usize, end: usize) -> Vec<String> {
     }
 }
 
-/// Display forms of every unit. Used by whole-document scans (keyword
-/// search), which score the same numbered text the old pre-numbered records
-/// carried; windowed reads should use `display_window` to number only the
-/// served slice.
-pub fn display_all(doc: &StoredDoc) -> Vec<String> {
-    display_range(doc, 0, doc.units.len())
-}
-
 /// Display forms of one window plus whether anything follows it — the
 /// numbered equivalent of `window` for records that store raw lines.
 pub fn display_window(doc: &StoredDoc, offset: usize, limit: usize) -> (Vec<String>, bool) {
@@ -452,7 +451,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+    }))
 }
 
 /// One window of units, plus whether anything follows it. Clamps rather than
@@ -468,19 +469,112 @@ pub fn window(units: &[String], offset: usize, limit: usize) -> (Vec<String>, bo
 ///
 /// Only on the first window of a document: the outline used to ride along on
 /// *every* page of a paged read, so a long document with a large table of
-/// contents paid for it again on each chunk. And not at all when it is large
-/// enough to crowd out the text — `outline_available` then tells the caller it
-/// exists and where to get it.
+/// contents paid for it again on each chunk. One too large to send whole keeps
+/// as many of its upper levels as fit; the caller compares lengths and says
+/// `outline_available` when some of it is missing.
 pub fn outline_for_window(outline: &[Value], first_window: bool) -> (Option<Value>, usize) {
     if !first_window {
         return (None, 0);
     }
-    let value = Value::Array(outline.to_vec());
-    let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(0);
-    if size > OUTLINE_INLINE_MAX_BYTES {
-        return (None, 0);
+    let level = |v: &Value| v["level"].as_u64().unwrap_or(1);
+    let mut levels: Vec<u64> = outline.iter().map(level).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    // Deepest first. An empty outline is still sent, as an empty list.
+    for deepest in levels
+        .into_iter()
+        .rev()
+        .chain(outline.is_empty().then_some(0))
+    {
+        let kept: Vec<Value> = outline
+            .iter()
+            .filter(|v| level(v) <= deepest)
+            .cloned()
+            .collect();
+        let value = Value::Array(kept);
+        let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(0);
+        if size <= OUTLINE_INLINE_MAX_BYTES {
+            return (Some(value), size);
+        }
     }
-    (Some(value), size)
+    (None, 0)
+}
+
+/// The passages of a stored document that answer a query.
+pub struct Found {
+    /// Each with its position first: `[page 12]`, `[paragraph 40]`, or the
+    /// line number a text file's lines are always served with.
+    pub items: Vec<String>,
+    pub total_matches: usize,
+    pub next_offset: Option<usize>,
+    /// What to tell the model: where to read on, or that nothing matched.
+    pub message: String,
+}
+
+/// Most passages one search returns, and most lines of a text file.
+const MAX_PASSAGES: usize = 8;
+const MAX_LINES: usize = 30;
+/// Most text one search returns, as JSON.
+const SEARCH_BUDGET_BYTES: usize = 10 * 1024;
+
+/// Search units `within` of `doc`, starting at match `offset`.
+pub fn search(
+    doc: &StoredDoc,
+    within: std::ops::Range<usize>,
+    query: &str,
+    offset: usize,
+) -> Found {
+    let end = within.end.min(doc.units.len());
+    let start = within.start.min(end);
+    let query = query.trim();
+    let passages = crate::query_filter::passages(&doc.units[start..end]);
+    let texts: Vec<&str> = passages.iter().map(|p| p.text.as_str()).collect();
+    let ranked = crate::query_filter::rank(&texts, query);
+    let total = ranked.len();
+    if total == 0 {
+        return Found {
+            items: Vec::new(),
+            total_matches: 0,
+            next_offset: None,
+            message: format!(
+                "Nothing here matches '{query}'. Try other words, or read on with \
+                 lean_doc_read_chunk."
+            ),
+        };
+    }
+    let lines = doc.unit == UNIT_LINE;
+    let max = if lines { MAX_LINES } else { MAX_PASSAGES };
+    let shown: Vec<String> = ranked
+        .into_iter()
+        .skip(offset)
+        .take(max)
+        .map(|i| {
+            let (n, text) = (start + passages[i].unit + 1, texts[i]);
+            match lines {
+                // Old records hold their lines already numbered.
+                true if doc.format_version < STORED_FORMAT_VERSION => text.to_string(),
+                true => format!("{n}: {text}"),
+                false => format!("[{} {n}] {text}", doc.unit),
+            }
+        })
+        .collect();
+    let items = fit_to_budget(&shown, SEARCH_BUDGET_BYTES).items;
+    let next = offset + items.len();
+    let next_offset = (next < total).then_some(next);
+    let more = next_offset.map_or(String::new(), |n| {
+        format!(" More with lean_doc_search, offset {n}.")
+    });
+    Found {
+        message: format!(
+            "{} of {total} matches, best first. Read around one with lean_doc_read_chunk, \
+             offset = its {} number - 1.{more}",
+            items.len(),
+            doc.unit
+        ),
+        items,
+        total_matches: total,
+        next_offset,
+    }
 }
 
 /// What survived `fit_to_budget`.
@@ -531,6 +625,31 @@ pub fn fit_to_budget<S: AsRef<str>>(items: &[S], budget: usize) -> Fitted {
     }
 }
 
+/// The pages, paragraphs or lines a read returns: up to `budget` JSON bytes
+/// when the caller said how far to read (`asked`), else about
+/// `READ_TEXT_CHARS` of text. What would leave only a short remainder for a
+/// second call is returned whole.
+pub fn fit_read<S: AsRef<str>>(items: &[S], asked: bool, budget: usize) -> Fitted {
+    let mut keep = items.len();
+    if !asked {
+        let mut used = 0;
+        let mut full_at = None;
+        for (i, item) in items.iter().enumerate() {
+            used += item.as_ref().chars().filter(|c| !c.is_whitespace()).count();
+            if used > READ_TEXT_CHARS && full_at.is_none() {
+                full_at = Some(i.max(1));
+            }
+            if used > READ_TEXT_CHARS * 3 / 2 {
+                keep = full_at.unwrap_or(items.len());
+                break;
+            }
+        }
+    }
+    let mut fitted = fit_to_budget(&items[..keep], budget);
+    fitted.stopped_early |= keep < items.len();
+    fitted
+}
+
 /// Serialized length of `s` as a JSON string literal, quotes included.
 pub fn json_len(s: &str) -> usize {
     serde_json::to_string(s).map(|j| j.len()).unwrap_or(s.len())
@@ -557,6 +676,39 @@ fn cap_json_len(s: &str, budget: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_read_stops_by_text_not_whitespace_and_never_for_a_short_rest() {
+        let full = READ_TEXT_CHARS / 10;
+        let page = "x".repeat(full);
+        let served = |pages: &[String], asked| {
+            let f = fit_read(pages, asked, RESPONSE_BUDGET_BYTES);
+            (f.items.len(), f.stopped_early)
+        };
+        assert_eq!(served(&vec![page.clone(); 30], false), (10, true));
+        assert_eq!(served(&vec![page.clone(); 14], false), (14, false));
+        // Layout costs nothing against it; a slide deck reads on.
+        let spaced = format!("{}{page}", " \n".repeat(200));
+        assert_eq!(served(&vec![spaced; 30], false), (10, true));
+        assert_eq!(served(&vec!["a slide".to_string(); 90], false), (90, false));
+        let (asked, more) = served(&vec![page; 30], true);
+        assert!(asked > 20 && more);
+        // A first page past the budget is still served.
+        assert_eq!(served(&vec!["y".repeat(60_000); 2], false), (1, true));
+    }
+
+    #[test]
+    fn a_long_outline_keeps_its_upper_levels() {
+        let entry = |level: u64| json!({"level": level, "title": "A heading", "page": 1});
+        let sent = |outline: &[Value]| outline_for_window(outline, true).0.unwrap();
+        let mut outline = vec![entry(1); 20];
+        assert_eq!(outline_for_window(&outline, false).0, None);
+        assert_eq!(sent(&outline).as_array().unwrap().len(), 20);
+        outline.extend(vec![entry(2); 500]);
+        assert_eq!(sent(&outline).as_array().unwrap().len(), 20);
+        assert_eq!(sent(&[]), json!([]));
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kt-docstore-{tag}-{}", std::process::id()));
@@ -720,7 +872,7 @@ mod tests {
             mtime_nanos: 0,
         };
         assert_eq!(
-            display_all(&raw),
+            display_range(&raw, 0, usize::MAX),
             vec!["1: alpha".to_string(), "2: beta".to_string()]
         );
         assert_eq!(
@@ -735,7 +887,7 @@ mod tests {
         };
         // Legacy units are already numbered: serve verbatim, never double up.
         assert_eq!(
-            display_all(&legacy),
+            display_range(&legacy, 0, usize::MAX),
             vec!["1: alpha".to_string(), "2: beta".to_string()]
         );
         assert_eq!(

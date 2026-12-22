@@ -1,298 +1,243 @@
-//! In-tool keyword RAG helper — Rust port of `lean_mcp.py`'s
-//! `_filter_by_query`, with the Track E fixes applied (offset-based
-//! continuation; no fabricated "no direct matches" string spliced into the
-//! returned data — callers surface that as a `message` instead).
+//! Keyword search inside one document: cut it into short passages and rank
+//! them. A query used to return every whole page or paragraph sharing one word
+//! with it, up to 80 KB, and the top of the document when nothing did.
 
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-fn word_regex() -> &'static Regex {
-    // `\w` is Unicode-aware by default in the `regex` crate (matching
-    // Python's `re` module default) — do not add `(?-u)` or otherwise
-    // disable Unicode support, that would silently make this ASCII-only.
+/// About how long one passage is, in characters: a paragraph, or eight or
+/// nine lines of a PDF page.
+const PASSAGE_CHARS: usize = 700;
+
+/// A hit scoring under this share of the best one is noise: it has only the
+/// words nearly every passage has.
+const NOISE: f64 = 0.25;
+
+fn words(lowered: &str) -> HashSet<&str> {
+    // `\w` is Unicode-aware by default in the `regex` crate.
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\w+").unwrap())
-}
-
-fn words_lower(s: &str) -> HashSet<String> {
-    words_in_lowered(&s.to_lowercase())
-}
-
-fn words_in_lowered(lowered: &str) -> HashSet<String> {
-    word_regex()
         .find_iter(lowered)
-        .map(|m| m.as_str().to_string())
+        .map(|m| m.as_str())
         .collect()
 }
 
-/// Stable score-descending indices of haystacks sharing at least one word
-/// with the query. Ties keep document order (built in index order + stable
-/// sort — do **not** sort ascending then reverse, which flips tie order).
+/// The items that answer `query`, best first; ties keep document order.
 ///
-/// Sound substring pre-filter: sharing a word implies containing it as a
-/// substring, so a haystack containing none of the query words as substrings
-/// scores 0 without paying for the regex + `HashSet` build. No false
-/// negatives — every skipped item would have scored 0 anyway.
-fn rank(haystacks: &[String], query_words: &HashSet<String>) -> Vec<usize> {
-    let mut scored: Vec<(usize, usize)> = Vec::new();
-    for (idx, item) in haystacks.iter().enumerate() {
-        let lowered = item.to_lowercase();
-        if !query_words.iter().any(|w| lowered.contains(w.as_str())) {
+/// Each query word counts by how rare it is among the items, so "the" adds
+/// next to nothing and a name found once decides. An item holding the query as
+/// a phrase ranks above one holding its words apart. When no whole word
+/// matches, items containing every query word as part of a longer one do.
+pub fn rank<S: AsRef<str>>(items: &[S], query: &str) -> Vec<usize> {
+    let phrase = query.trim().to_lowercase();
+    if phrase.is_empty() {
+        return Vec::new();
+    }
+    let query_words: Vec<&str> = {
+        let mut w: Vec<&str> = words(&phrase).into_iter().collect();
+        w.sort_unstable();
+        w
+    };
+    // Item, which query words it has, whether it has the phrase.
+    let mut hits: Vec<(usize, Vec<bool>, bool)> = Vec::new();
+    let mut inside: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let lowered = item.as_ref().to_lowercase();
+        // Sharing a word implies containing it, so most items are ruled out
+        // here without being split into words.
+        let contained = query_words.iter().filter(|w| lowered.contains(**w)).count();
+        if query_words.is_empty() {
+            if lowered.contains(&phrase) {
+                inside.push(idx);
+            }
             continue;
         }
-        let score = words_in_lowered(&lowered).intersection(query_words).count();
-        if score > 0 {
-            scored.push((score, idx));
+        if contained == 0 {
+            continue;
+        }
+        if contained == query_words.len() {
+            inside.push(idx);
+        }
+        let have = words(&lowered);
+        let found: Vec<bool> = query_words.iter().map(|w| have.contains(w)).collect();
+        if found.contains(&true) {
+            hits.push((
+                idx,
+                found,
+                query_words.len() > 1 && lowered.contains(&phrase),
+            ));
         }
     }
-
-    // Stable descending sort by score, ties keep document order. `Reverse`
-    // only flips the comparator (not the whole vec), so — unlike
-    // `sort_by_key(...); .reverse()`, which WOULD flip tie order — this
-    // stays correct.
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, idx)| idx).collect()
-}
-
-pub struct QueryFilterResult {
-    pub items: Vec<String>,
-    pub truncated: bool,
-    pub total_matches: usize,
-    pub next_offset: Option<usize>,
-    /// True when a query was given but nothing scored > 0 — the caller
-    /// should surface this as a message, never fabricate a line inside the
-    /// returned data.
-    pub no_match: bool,
-}
-
-impl QueryFilterResult {
-    /// Trim `items` to the response byte budget (`doc_store::fit_to_budget`),
-    /// moving `next_offset` back to the first item not returned. `offset` is
-    /// the one this result was computed with.
-    ///
-    /// Fifty hits is the count cap, but a hit can be a whole PDF page, so
-    /// fifty of them overran the daemon's 100 KB cut and lost the metadata
-    /// that says how to continue.
-    pub fn fit_to_budget(mut self, offset: usize, budget: usize) -> Self {
-        let fitted = crate::doc_store::fit_to_budget(&self.items, budget);
-        if fitted.stopped_early {
-            self.next_offset = Some(offset + fitted.items.len());
-        }
-        self.truncated |= fitted.stopped_early || fitted.item_capped;
-        self.items = fitted.items;
-        self
+    if hits.is_empty() {
+        return inside;
     }
-}
-
-fn page(
-    items: &[String],
-    offset: usize,
-    max_results: usize,
-    total: usize,
-) -> (Vec<String>, bool, Option<usize>) {
-    let page: Vec<String> = items
-        .iter()
-        .skip(offset)
-        .take(max_results)
-        .cloned()
+    let weights: Vec<f64> = (0..query_words.len())
+        .map(|w| {
+            let with = hits.iter().filter(|(_, found, _)| found[w]).count();
+            (1.0 + items.len() as f64 / with.max(1) as f64).ln()
+        })
         .collect();
-    let has_more = offset + page.len() < total;
-    let next_offset = if has_more {
-        Some(offset + page.len())
-    } else {
-        None
-    };
-    (page, has_more, next_offset)
-}
-
-/// Filters lines/paragraphs/rows by keyword match score.
-///
-/// Stable descending sort — ties keep document order. `scored` is built in
-/// index order and Rust's `sort_by` is stable, so sorting once by score
-/// descending preserves original order among ties. Do **not** sort ascending
-/// then reverse — that flips tie order (see the base plan's warning on this
-/// exact trap).
-pub fn filter_by_query_with_indices(
-    items: &[String],
-    query: Option<&str>,
-    max_results: usize,
-    offset: usize,
-) -> (QueryFilterResult, Vec<usize>) {
-    let query = query.map(str::trim).filter(|q| !q.is_empty());
-
-    let Some(query) = query else {
-        let (p, truncated, next_offset) = page(items, offset, max_results, items.len());
-        let indices: Vec<usize> = (0..items.len()).skip(offset).take(max_results).collect();
-        return (
-            QueryFilterResult {
-                items: p,
-                truncated,
-                total_matches: items.len(),
-                next_offset,
-                no_match: false,
-            },
-            indices,
-        );
-    };
-
-    let query_words = words_lower(query);
-    let ranked: Vec<usize> = if query_words.is_empty() {
-        let q_lower = query.to_lowercase();
-        items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.to_lowercase().contains(&q_lower))
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        let mut r = rank(items, &query_words);
-        if r.is_empty() {
-            let q_lower = query.to_lowercase();
-            let q_words_vec: Vec<&str> = query_words.iter().map(String::as_str).collect();
-            r = items
+    let mut scored: Vec<(f64, bool, usize)> = hits
+        .into_iter()
+        .map(|(idx, found, phrase)| {
+            let score = found
                 .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    let il = item.to_lowercase();
-                    il.contains(&q_lower) || q_words_vec.iter().all(|w| il.contains(w))
-                })
-                .map(|(i, _)| i)
-                .collect();
+                .zip(&weights)
+                .filter(|(f, _)| **f)
+                .map(|(_, w)| w)
+                .sum();
+            (score, phrase, idx)
+        })
+        .collect();
+    let best = scored.iter().map(|s| s.0).fold(0.0, f64::max);
+    scored.retain(|s| s.0 >= best * NOISE);
+    // Stable, so ties keep document order.
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.total_cmp(&a.0)));
+    scored.into_iter().map(|(_, _, idx)| idx).collect()
+}
+
+/// A piece of a document short enough to answer a search with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passage {
+    /// Index of the page, paragraph or line it comes from.
+    pub unit: usize,
+    pub text: String,
+}
+
+/// Cut each unit into passages: a short one stays whole, a page is divided at
+/// line ends, and a line too long for one passage at spaces.
+pub fn passages<S: AsRef<str>>(units: &[S]) -> Vec<Passage> {
+    let mut out = Vec::with_capacity(units.len());
+    for (unit, text) in units.iter().enumerate() {
+        let mut text = text.as_ref();
+        // A page's own header says no more than the position given with it.
+        if text.starts_with("--- Page ") {
+            text = text.split_once('\n').map_or("", |(_, rest)| rest);
         }
-        r
-    };
-
-    if ranked.is_empty() {
-        let (p, truncated, _) = page(items, offset, max_results, items.len());
-        let indices: Vec<usize> = (0..items.len()).skip(offset).take(max_results).collect();
-        return (
-            QueryFilterResult {
-                items: p,
-                truncated,
-                total_matches: 0,
-                next_offset: None,
-                no_match: true,
-            },
-            indices,
-        );
+        let mut push = |piece: &str| {
+            if !piece.trim().is_empty() {
+                out.push(Passage {
+                    unit,
+                    text: piece.trim_end().to_string(),
+                });
+            }
+        };
+        if text.chars().count() <= PASSAGE_CHARS + PASSAGE_CHARS / 2 {
+            push(text);
+            continue;
+        }
+        let mut current = String::new();
+        let mut length = 0;
+        for line in text.split_inclusive('\n') {
+            for piece in line.split_inclusive(' ') {
+                // Only a very long line is broken before its end.
+                if length > PASSAGE_CHARS * 3 / 2 {
+                    push(&current);
+                    current.clear();
+                    length = 0;
+                }
+                current.push_str(piece);
+                length += piece.chars().count();
+            }
+            if length >= PASSAGE_CHARS {
+                push(&current);
+                current.clear();
+                length = 0;
+            }
+        }
+        push(&current);
     }
-
-    let total_matches = ranked.len();
-    let page_indices: Vec<usize> = ranked.iter().copied().skip(offset).take(max_results).collect();
-    let p: Vec<String> = page_indices.iter().map(|&idx| items[idx].clone()).collect();
-    let has_more = offset + p.len() < total_matches;
-    let next_offset = has_more.then_some(offset + p.len());
-    (
-        QueryFilterResult {
-            items: p,
-            truncated: has_more,
-            total_matches,
-            next_offset,
-            no_match: false,
-        },
-        page_indices,
-    )
+    out
 }
 
-pub fn filter_by_query(
-    items: &[String],
-    query: Option<&str>,
-    max_results: usize,
-    offset: usize,
-) -> QueryFilterResult {
-    filter_by_query_with_indices(items, query, max_results, offset).0
-}
-
-/// Index-based sibling of `filter_by_query` for callers whose haystacks are
-/// not the payload (e.g. Excel rows: plain-text haystacks for scoring, JSON
-/// objects for output). Same ranking, same pagination — only the mapping
-/// from rank to value differs, so results stay identical while the caller
-/// clones just the returned page instead of every scanned row.
-pub fn filter_indices(
+/// One page of matching rows, for a caller whose haystacks are not the payload
+/// (Excel rows: plain text to score, JSON objects to return). The indices, how
+/// many matched in all, and where the next page starts. A query of only
+/// punctuation that nothing contains is a miss like any other.
+pub fn matching_rows(
     haystacks: &[String],
     query: &str,
     max_results: usize,
     offset: usize,
-) -> (Vec<usize>, bool, usize, Option<usize>, bool) {
-    // Punctuation-only query: verbatim page, mirroring `filter_by_query`'s
-    // empty-word early return rather than reporting no match.
-    let query_words = words_lower(query.trim());
-    if query_words.is_empty() {
-        let total = haystacks.len();
-        let end = offset.saturating_add(max_results).min(total);
-        let start = offset.min(total);
-        let has_more = end < total;
-        return (
-            (start..end).collect(),
-            has_more,
-            total,
-            has_more.then_some(end),
-            false,
-        );
-    }
-    let ranked = rank(haystacks, &query_words);
-    if ranked.is_empty() {
-        let total = haystacks.len();
-        let end = offset.saturating_add(max_results).min(total);
-        let start = offset.min(total);
-        let idx: Vec<usize> = (start..end).collect();
-        let has_more = end < total;
-        return (idx, has_more, 0, has_more.then_some(end), true);
-    }
-    let total_matches = ranked.len();
-    let end = offset.saturating_add(max_results).min(total_matches);
-    let start = offset.min(total_matches);
-    let idx: Vec<usize> = ranked[start..end].to_vec();
-    let has_more = end < total_matches;
-    (idx, has_more, total_matches, has_more.then_some(end), false)
+) -> (Vec<usize>, usize, Option<usize>) {
+    let ranked = rank(haystacks, query);
+    let total = ranked.len();
+    let page: Vec<usize> = ranked.into_iter().skip(offset).take(max_results).collect();
+    let next = offset + page.len();
+    (page, total, (next < total).then_some(next))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn v(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn a_rare_word_outranks_common_ones_and_noise_is_left_out() {
+        let mut items = vec!["the cost of the plan and the budget"; 40];
+        items[30] = "the tariff schedule";
+        let got = rank(&items, "what is the tariff in the plan");
+        assert_eq!(got[0], 30);
+        let got = rank(
+            &["the end", "a zebra crossing", "the start", "the rest"],
+            "the zebra",
+        );
+        assert_eq!(got[0], 1);
     }
 
     #[test]
-    fn no_match_reports_no_match_without_fabricating_data() {
-        let items = v(&["apple", "banana", "cherry"]);
-        let r = filter_by_query(&items, Some("zzz-nonexistent"), 50, 0);
-        assert!(r.no_match);
-        assert_eq!(r.items, items);
-        assert_eq!(r.total_matches, 0);
+    fn ties_keep_document_order_and_a_phrase_goes_first() {
+        assert_eq!(
+            rank(&["dog cat", "cat dog", "dog only"], "cat dog"),
+            [1, 0, 2]
+        );
+        assert_eq!(rank(&["cat x", "cat y", "cat z"], "cat"), [0, 1, 2]);
     }
 
     #[test]
-    fn stable_sort_keeps_tie_order() {
-        let items = v(&["cat dog", "dog cat", "dog only"]);
-        let r = filter_by_query(&items, Some("cat dog"), 50, 0);
-        assert_eq!(r.items[0], "cat dog");
-        assert_eq!(r.items[1], "dog cat");
-        assert_eq!(r.items[2], "dog only");
+    fn a_miss_is_empty_and_part_of_a_word_is_a_last_resort() {
+        assert!(rank(&["apple", "banana"], "zzz").is_empty());
+        assert!(rank(&["apple"], "  ").is_empty());
+        assert_eq!(rank(&["apple", "configuration file"], "config"), [1]);
+        assert_eq!(rank(&["a -> b", "a b"], "->"), [0]);
     }
 
     #[test]
-    fn offset_and_next_offset_paginate_correctly() {
-        let items: Vec<String> = (0..10).map(|i| format!("apple item {i}")).collect();
-        let first = filter_by_query(&items, Some("apple"), 4, 0);
-        assert_eq!(first.items.len(), 4);
-        assert!(first.truncated);
-        assert_eq!(first.next_offset, Some(4));
-
-        let second = filter_by_query(&items, Some("apple"), 4, first.next_offset.unwrap());
-        assert_eq!(second.items, items[4..8]);
-        assert_eq!(second.next_offset, Some(8));
+    fn a_page_is_cut_at_line_ends_and_a_paragraph_stays_whole() {
+        let page = format!(
+            "--- Page 3 ---\n{}",
+            "a line of about forty characters, more\n".repeat(60)
+        );
+        let got = passages(&["short", &page, "", &"word ".repeat(1000)]);
+        assert_eq!(
+            got[0],
+            Passage {
+                unit: 0,
+                text: "short".into()
+            }
+        );
+        let from_page: Vec<_> = got.iter().filter(|p| p.unit == 1).collect();
+        assert!((3..=5).contains(&from_page.len()));
+        assert!(from_page
+            .iter()
+            .all(|p| p.text.ends_with("more") && !p.text.contains("---")));
+        assert!(!got.iter().any(|p| p.unit == 2));
+        assert!(got.iter().all(|p| p.text.chars().count() < 1200));
+        let words = got
+            .iter()
+            .filter(|p| p.unit == 3)
+            .map(|p| p.text.matches("word").count());
+        assert_eq!(words.sum::<usize>(), 1000);
     }
 
     #[test]
-    fn no_query_pages_items_verbatim() {
-        let items: Vec<String> = (0..5).map(|i| format!("line {i}")).collect();
-        let r = filter_by_query(&items, None, 3, 0);
-        assert_eq!(r.items, items[0..3]);
-        assert!(r.truncated);
-        assert_eq!(r.total_matches, 5);
+    fn rows_page_through_every_match() {
+        let rows: Vec<String> = (0..10).map(|i| format!("apple {i}")).collect();
+        assert_eq!(
+            matching_rows(&rows, "apple", 4, 0),
+            (vec![0, 1, 2, 3], 10, Some(4))
+        );
+        assert_eq!(matching_rows(&rows, "apple", 4, 8), (vec![8, 9], 10, None));
+        assert_eq!(matching_rows(&rows, "pear", 4, 0), (vec![], 0, None));
     }
 }

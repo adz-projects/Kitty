@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::envelope::{error_response, success_response};
 use crate::paths::{path_within_allowed, resolve};
-use crate::query_filter::filter_indices;
+use crate::query_filter::matching_rows;
 
 /// Same default as the Python plugin's `EXCEL_MAX_ROWS_DEFAULT` — rows beyond
 /// this per page are exposed via `next_offset`, never dumped unbounded.
@@ -549,14 +549,12 @@ pub fn excel_read_rows(
                 survivor += 1;
             }
         }
-        let (idx, truncated, total_matches, next_offset, no_match) =
-            filter_indices(&haystacks, q, 50, offset);
+        let (idx, total_matches, next_offset) = matching_rows(&haystacks, q, 50, offset);
         let page: Vec<Value> = idx
             .into_iter()
             .filter_map(|i| objects.get(i).cloned())
             .collect();
-        let message =
-            no_match.then(|| format!("No direct matches for query '{q}'. Showing top section."));
+        let message = (total_matches == 0).then(|| format!("No row matches '{q}'."));
         let mut meta = serde_json::Map::new();
         meta.insert("filtered_by_query".into(), json!(q));
         meta.insert("total_matches".into(), json!(total_matches));
@@ -578,7 +576,7 @@ pub fn excel_read_rows(
         return success_response(
             data,
             message.as_deref(),
-            truncated || scan_capped,
+            next_offset.is_some() || scan_capped,
             Some(Value::Object(meta)),
         );
     }

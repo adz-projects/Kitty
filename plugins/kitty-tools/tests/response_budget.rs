@@ -82,11 +82,14 @@ async fn a_long_pdf_read_with_defaults_fits_and_continues_to_the_end() {
         v["message"]
             .as_str()
             .unwrap()
-            .contains("response size limit"),
-        "the model must be told why it stopped: {}",
+            .contains("the rest is not shown"),
+        "the model must be told there is more: {}",
         v["message"]
     );
     let id = meta["document_id"].as_str().unwrap().to_string();
+    // Asked for by page, more comes back at once.
+    let asked = within_cap(&pdf_read_text(p, Some(1), Some(100), None, 0));
+    assert!(asked["metadata"]["end_page"].as_u64().unwrap() > served + 5);
 
     // Walk the rest by handle with default limits (200 units = 200 pages):
     // every response must fit, and together they must cover every page once.
@@ -232,7 +235,7 @@ fn a_file_query_with_many_matches_points_at_the_continuation() {
         Some("warning"),
     ));
     assert_eq!(v["metadata"]["total_matches"], 300);
-    assert_eq!(v["metadata"]["next_offset"], 50);
+    assert_eq!(v["metadata"]["next_offset"], 30);
     assert!(v["message"].as_str().unwrap().contains("lean_doc_search"));
     std::fs::remove_dir_all(&dir).ok();
 }

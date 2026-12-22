@@ -33,7 +33,6 @@ use serde_json::{json, Value};
 use crate::doc_store::{self, Extraction};
 use crate::envelope::{error_response, success_response};
 use crate::paths::{path_within_allowed, resolve};
-use crate::query_filter::filter_by_query;
 
 /// Hard cap on pages extracted in one call when no `end_page` is given — a
 /// 10,000-page PDF must not balloon the payload. The response byte budget
@@ -679,39 +678,30 @@ pub fn pdf_read_text(
     let note = diagnostics_note(&doc);
 
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        let result = filter_by_query(extracted_pages, Some(q), 50, offset)
-            .fit_to_budget(offset, doc_store::RESPONSE_BUDGET_BYTES);
-        let message = join_messages([
-            result
-                .no_match
-                .then(|| format!("No direct matches for query '{q}'. Showing top section.")),
-            note,
-        ]);
+        let found = doc_store::search(&doc, (s_page as usize - 1)..e_page as usize, q, offset);
+        let message = join_messages([Some(found.message), note]);
         let mut meta = serde_json::Map::new();
         meta.insert("document_id".into(), json!(doc.document_id));
         meta.insert("start_page".into(), json!(s_page));
         meta.insert("end_page".into(), json!(e_page));
-        meta.insert("filtered_by_query".into(), json!(q));
-        meta.insert("total_matches".into(), json!(result.total_matches));
-        if offset > 0 {
-            meta.insert("offset".into(), json!(offset));
-        }
-        if let Some(next) = result.next_offset {
+        meta.insert("total_pages".into(), json!(total_pages));
+        meta.insert("total_matches".into(), json!(found.total_matches));
+        if let Some(next) = found.next_offset {
             meta.insert("next_offset".into(), json!(next));
         }
         meta.extend(doc.diagnostics.clone());
-        let any_truncated = truncated || result.truncated;
         return success_response(
-            json!(result.items),
+            json!(found.items),
             message.as_deref(),
-            any_truncated,
+            truncated || found.next_offset.is_some(),
             Some(Value::Object(meta)),
         );
     }
 
     let (outline, outline_bytes) = doc_store::outline_for_window(&doc.outline, s_page == 1);
-    let fitted = doc_store::fit_to_budget(
+    let fitted = doc_store::fit_read(
         extracted_pages,
+        end_page.is_some(),
         doc_store::RESPONSE_BUDGET_BYTES.saturating_sub(outline_bytes),
     );
     // Where this response actually ends, which the byte budget can bring in
@@ -734,9 +724,9 @@ pub fn pdf_read_text(
         ))
     } else if fitted.stopped_early {
         Some(format!(
-            "Showing pages {s_page}-{served_end} of {total_pages} — stopped there to stay within \
-             the response size limit. Read on with lean_doc_read_chunk (document_id, offset \
-             {served_end}) or search it with lean_doc_search."
+            "Showing pages {s_page}-{served_end} of {total_pages}; the rest is not shown. Read on \
+             with lean_doc_read_chunk (document_id, offset {served_end}) or search it with \
+             lean_doc_search."
         ))
     } else if has_more {
         Some(format!(
@@ -765,6 +755,9 @@ pub fn pdf_read_text(
     }
     match outline {
         Some(outline) => {
+            if outline.as_array().map_or(0, Vec::len) < doc.outline.len() {
+                meta.insert("outline_available".into(), json!(true));
+            }
             meta.insert("outline".into(), outline);
         }
         None if !doc.outline.is_empty() => {

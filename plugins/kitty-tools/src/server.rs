@@ -15,7 +15,6 @@ use crate::docx;
 use crate::docx::write::WriteMode;
 use crate::envelope::{error_response, success_response};
 use crate::paths::{path_within_allowed, resolve};
-use crate::query_filter::filter_by_query;
 use crate::tools;
 use crate::tools::viz::model as viz_model;
 
@@ -44,12 +43,13 @@ fn outside_home(resolved: &std::path::Path) -> Option<String> {
 pub struct WordReadTextRequest {
     /// Path to the .docx file.
     pub path: String,
-    /// Optional keyword filter over paragraphs.
+    /// Optional keywords: returns the matching paragraphs, best first.
     pub query: Option<String>,
     /// Zero-based paragraph index to start from (pagination / query
     /// continuation — see `metadata.next_offset` on a truncated response).
     pub offset: Option<u32>,
-    /// Max paragraphs to return when no query is given (default 200).
+    /// Max paragraphs to return when no query is given. Omit for about 13
+    /// pages of text at a time.
     pub limit: Option<u32>,
 }
 
@@ -61,7 +61,8 @@ pub struct DocReadChunkRequest {
     /// Zero-based unit index to start from. Units are pages, paragraphs or
     /// lines depending on the source — the response's `unit` says which.
     pub offset: Option<u32>,
-    /// Max units to return (default 200).
+    /// Max units to return. Omit for about 13 pages of text at a time; give
+    /// one to read up to twice that.
     pub limit: Option<u32>,
 }
 
@@ -250,7 +251,7 @@ pub struct PdfReadTextRequest {
     pub start_page: Option<u32>,
     /// Last page to read (1-based, inclusive); defaults to the last page.
     pub end_page: Option<u32>,
-    /// Optional keyword filter over page text.
+    /// Optional keywords: returns the matching passages with their pages.
     pub query: Option<String>,
     /// Page offset to start from (pagination / query continuation).
     pub offset: Option<u32>,
@@ -944,25 +945,19 @@ impl KittyToolsServer {
                 let offset = req.offset.unwrap_or(0) as usize;
 
                 if let Some(query) = req.query.as_deref().filter(|q| !q.trim().is_empty()) {
-                    let result = filter_by_query(texts, Some(query), 50, offset)
-                        .fit_to_budget(offset, doc_store::RESPONSE_BUDGET_BYTES);
-                    let message = result.no_match.then(|| {
-                        format!("No direct matches for query '{query}'. Showing top section.")
-                    });
+                    let found = doc_store::search(&doc, 0..texts.len(), query, offset);
                     let mut metadata = json!({
-                        "read_method": "xml_scan",
                         "document_id": doc.document_id,
-                        "filtered_by_query": query,
-                        "total_matches": result.total_matches,
-                        "offset": offset,
+                        "total_paragraphs": texts.len(),
+                        "total_matches": found.total_matches,
                     });
-                    if let Some(next) = result.next_offset {
+                    if let Some(next) = found.next_offset {
                         metadata["next_offset"] = json!(next);
                     }
                     return success_response(
-                        json!(result.items),
-                        message.as_deref(),
-                        result.truncated,
+                        json!(found.items),
+                        Some(&found.message),
+                        found.next_offset.is_some(),
                         Some(metadata),
                     );
                 }
@@ -972,8 +967,9 @@ impl KittyToolsServer {
                 let (window, _) = doc_store::window_slice(texts, offset, limit);
                 let (outline, outline_bytes) =
                     doc_store::outline_for_window(&doc.outline, offset == 0);
-                let fitted = doc_store::fit_to_budget(
+                let fitted = doc_store::fit_read(
                     window,
+                    req.limit.is_some(),
                     doc_store::RESPONSE_BUDGET_BYTES.saturating_sub(outline_bytes),
                 );
                 let page = fitted.items;
@@ -993,7 +989,12 @@ impl KittyToolsServer {
                     metadata["has_more"] = json!(true);
                 }
                 match outline {
-                    Some(outline) => metadata["outline"] = outline,
+                    Some(outline) => {
+                        if outline.as_array().map_or(0, Vec::len) < doc.outline.len() {
+                            metadata["outline_available"] = json!(true);
+                        }
+                        metadata["outline"] = outline;
+                    }
                     None if !doc.outline.is_empty() => {
                         metadata["outline_available"] = json!(true);
                     }
@@ -1003,13 +1004,8 @@ impl KittyToolsServer {
                     metadata["next_offset"] = json!(next);
                     // 1-based for the reader; `offset`/`next_offset` stay
                     // 0-based indices, which is what the tools take.
-                    let limit_note = if fitted.stopped_early {
-                        " — stopped there to stay within the response size limit"
-                    } else {
-                        ""
-                    };
                     Some(format!(
-                        "Showing paragraphs {}-{next} of {total}{limit_note}. The whole \
+                        "Showing paragraphs {}-{next} of {total}. The whole \
                          document is already extracted and cached — continue with \
                          lean_doc_read_chunk (document_id, offset {next}) or search it with \
                          lean_doc_search.",
@@ -1048,7 +1044,11 @@ impl KittyToolsServer {
                 // 200 units is the count default, but for a PDF a unit is a
                 // page: 200 pages overran the daemon's 100 KB cut on any
                 // ordinary document and lost this metadata with it.
-                let fitted = doc_store::fit_to_budget(&window, doc_store::RESPONSE_BUDGET_BYTES);
+                let fitted = doc_store::fit_read(
+                    &window,
+                    req.limit.is_some(),
+                    doc_store::RESPONSE_BUDGET_BYTES,
+                );
                 let page = fitted.items;
                 let next = offset.min(doc.stored_units()) + page.len();
                 let has_more = next < doc.stored_units();
@@ -1077,10 +1077,11 @@ impl KittyToolsServer {
                 }
                 let message = fitted.stopped_early.then(|| {
                     format!(
-                        "Returned {} {}(s) — stopped there to stay within the response size \
-                         limit. Continue from offset {next}.",
+                        "Returned {} {}(s) of {}. Continue from offset {next}, or set \
+                         `limit` to read more at once.",
                         page.len(),
-                        doc.unit
+                        doc.unit,
+                        doc.total_units
                     )
                 });
                 success_response(
@@ -1096,7 +1097,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_search",
-        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet (open it first with lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline), or searching many files at once (lean_file_search).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
+        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the best matching passages, each with its page, paragraph or line number.\nNot for: a file no reader has opened yet (open it first with lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline), or searching many files at once (lean_file_search).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
     )]
     pub async fn doc_search(&self, Parameters(req): Parameters<DocSearchRequest>) -> String {
         offload(move || guarded(move || {
@@ -1113,34 +1114,20 @@ impl KittyToolsServer {
                 Err(e) => return doc_load_error(&req.document_id, e),
             };
             let offset = req.offset.unwrap_or(0) as usize;
-            // Search scores the numbered display forms, matching what
-            // pre-numbered records carried before raw-line storage.
-            let numbered = doc_store::display_all(&doc);
-            let result = filter_by_query(&numbered, Some(&req.query), 50, offset)
-                .fit_to_budget(offset, doc_store::RESPONSE_BUDGET_BYTES);
-            let message = result.no_match.then(|| {
-                format!(
-                    "No direct matches for query '{}'. Showing top section.",
-                    req.query
-                )
-            });
+            let found = doc_store::search(&doc, 0..doc.units.len(), &req.query, offset);
             let mut metadata = json!({
                 "document_id": doc.document_id,
                 "unit": doc.unit,
-                "filtered_by_query": req.query,
-                "total_matches": result.total_matches,
+                "total_matches": found.total_matches,
                 "total_units": doc.total_units,
             });
-            if offset > 0 {
-                metadata["offset"] = json!(offset);
-            }
-            if let Some(next) = result.next_offset {
+            if let Some(next) = found.next_offset {
                 metadata["next_offset"] = json!(next);
             }
             success_response(
-                json!(result.items),
-                message.as_deref(),
-                result.truncated || doc.extraction_truncated,
+                json!(found.items),
+                Some(&found.message),
+                found.next_offset.is_some() || doc.extraction_truncated,
                 Some(metadata),
             )
         }))
@@ -1392,7 +1379,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_pdf_read_text",
-        description = "Use for: reading a PDF's text page by page: a page range, or only the pages containing `query`.\nNot for: Word files (lean_word_read_text), plain text files (lean_file_read), or images of pages (lean_read_image).\nHow: for a long PDF, read lean_pdf_read_outline first; continue with lean_doc_read_chunk by the reply's document_id."
+        description = "Use for: reading a PDF's text page by page: a page range, or only the passages that match `query`.\nNot for: Word files (lean_word_read_text), plain text files (lean_file_read), or images of pages (lean_read_image).\nHow: without `end_page` it returns the outline and about the first 13 pages, more when they hold little text; continue with lean_doc_read_chunk by the reply's document_id, to the end when the whole document matters."
     )]
     pub async fn pdf_read_text(&self, Parameters(req): Parameters<PdfReadTextRequest>) -> String {
         offload(move || {

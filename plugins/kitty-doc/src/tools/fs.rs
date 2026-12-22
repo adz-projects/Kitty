@@ -86,7 +86,8 @@ fn decode_text(bytes: &[u8]) -> (String, &'static str, bool) {
     }
     // Check UTF-32LE (`FF FE 00 00`) BEFORE UTF-16LE (`FF FE`) so UTF-32 files
     // are not misidentified as UTF-16LE and corrupted on edit.
-    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
         return (String::from_utf8_lossy(bytes).into_owned(), "utf-32", true);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -285,48 +286,16 @@ pub fn file_read(
     let total_lines = doc.total_units;
 
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        // Score raw units (not `"N: "` prefixed lines, so searching `"42"`
-        // never falsely matches line 42), then attach `"N: "` only to the
-        // winning lines.
-        let (mut result, indices) =
-            crate::query_filter::filter_by_query_with_indices(&doc.units, Some(q), 50, 0);
-        result = result.fit_to_budget(0, doc_store::RESPONSE_BUDGET_BYTES);
-        if !result.no_match {
-            result.items = result
-                .items
-                .into_iter()
-                .zip(indices)
-                .map(|(line, idx)| format!("{}: {line}", idx + 1))
-                .collect();
-        }
-        // If there were zero matches, do not advertise `next_offset` on the
-        // fallback top slice.
-        if result.no_match {
-            result.next_offset = None;
-        }
-        let message = result
-            .no_match
-            .then(|| format!("No direct matches for query '{q}'. Showing top section."));
+        let found = doc_store::search(&doc, 0..doc.units.len(), q, 0);
         let mut meta = serde_json::Map::new();
         if persisted {
             meta.insert("document_id".into(), json!(doc.document_id));
         }
         meta.insert("total_lines".into(), json!(total_lines));
-        meta.insert("filtered_by_query".into(), json!(q));
-        meta.insert("total_matches".into(), json!(result.total_matches));
-        let message = match result.next_offset {
-            Some(next) if persisted => {
-                meta.insert("next_offset".into(), json!(next));
-                Some(format!(
-                    "{}Showing {} of {} matching lines. For the rest, call lean_doc_search \
-                     (document_id, the same query, offset {next}).",
-                    message.map(|m| format!("{m} ")).unwrap_or_default(),
-                    result.items.len(),
-                    result.total_matches,
-                ))
-            }
-            _ => message,
-        };
+        meta.insert("total_matches".into(), json!(found.total_matches));
+        if let Some(next) = found.next_offset {
+            meta.insert("next_offset".into(), json!(next));
+        }
         meta.extend(doc.diagnostics.clone());
         if start_line.is_some() || end_line.is_some() {
             meta.insert("line_range_ignored".into(), json!(true));
@@ -336,9 +305,10 @@ pub fn file_read(
             );
         }
         return success_response(
-            json!(result.items.join("\n")),
-            message.as_deref(),
-            result.truncated,
+            json!(found.items.join("\n")),
+            // Without a stored copy there is no document_id to read on by.
+            (persisted || found.items.is_empty()).then_some(found.message.as_str()),
+            found.next_offset.is_some(),
             Some(serde_json::Value::Object(meta)),
         );
     }
@@ -358,7 +328,9 @@ pub fn file_read(
     if start_line > window_end {
         return error_response(
             "OUT_OF_BOUNDS",
-            &format!("Invalid line range {start_line}-{window_end} for file with {total_lines} lines."),
+            &format!(
+                "Invalid line range {start_line}-{window_end} for file with {total_lines} lines."
+            ),
             Some(&resolved.to_string_lossy()),
             Some("Ensure 1 <= start_line <= end_line."),
         );
@@ -828,7 +800,10 @@ fn not_found(resolved: &std::path::Path, extra_hint: Option<&str>) -> String {
 /// stats size BEFORE reading (fixes OOM on huge files), sniffs the prefix
 /// first for BOM/ASCII, and only reads/decodes the full file for non-ASCII
 /// BOM-less files.
-fn encoding_and_rewrite_note(resolved: &std::path::Path, content: &str) -> (&'static str, Option<String>) {
+fn encoding_and_rewrite_note(
+    resolved: &std::path::Path,
+    content: &str,
+) -> (&'static str, Option<String>) {
     let Ok((prefix, len)) = sniff_file_prefix(resolved) else {
         return ("utf-8", None);
     };
@@ -938,12 +913,19 @@ fn rewrite_note_from_bytes(raw: &[u8], content: &str) -> Option<String> {
     let old = old.strip_prefix('\u{FEFF}').unwrap_or(old);
     let mut old_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut old_total = 0usize;
-    for l in old.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+    for l in old
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+    {
         *old_counts.entry(l).or_insert(0) += 1;
         old_total += 1;
     }
-    let new_lines: Vec<&str> =
-        content.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let new_lines: Vec<&str> = content
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     if new_lines.len() < MIN_LINES || old_total < MIN_LINES {
         return None;
     }
@@ -1209,10 +1191,17 @@ pub fn file_replace_str(
         } else {
             file.crlf
         };
-        (std::borrow::Cow::Borrowed(old_str), matched_crlf, exact_starts)
+        (
+            std::borrow::Cow::Borrowed(old_str),
+            matched_crlf,
+            exact_starts,
+        )
     } else {
         let adapted = with_file_eol(old_str, file.crlf);
-        let adapted_starts: Vec<usize> = text.match_indices(adapted.as_ref()).map(|(i, _)| i).collect();
+        let adapted_starts: Vec<usize> = text
+            .match_indices(adapted.as_ref())
+            .map(|(i, _)| i)
+            .collect();
         (adapted, file.crlf, adapted_starts)
     };
     let new = with_file_eol(new_str, use_crlf_new);
@@ -1423,9 +1412,8 @@ pub fn file_replace_lines(
         }),
         // Said only when the edit moved the lines after it, which is when a
         // following line edit needs the new numbers.
-        (removed != new_lines.len()).then_some(
-            "The lines after this edit have moved: use the numbers in changed_lines.",
-        ),
+        (removed != new_lines.len())
+            .then_some("The lines after this edit have moved: use the numbers in changed_lines."),
         false,
         None,
     )
@@ -1845,7 +1833,10 @@ mod working_file_tests {
         std::fs::write(&path, &old).unwrap();
         let fixed = old.replace("line_7 = 7", "line_7 = 8");
         let note = rewrite_note(&path, &fixed).expect("a note");
-        assert!(note.contains("all 60 lines") && note.contains("about 1"), "{note}");
+        assert!(
+            note.contains("all 60 lines") && note.contains("about 1"),
+            "{note}"
+        );
         let fresh: String = (0..60).map(|i| format!("other_{i}\n")).collect();
         assert!(rewrite_note(&path, &fresh).is_none());
         assert!(rewrite_note(&dir.path().join("new.py"), &fixed).is_none());
