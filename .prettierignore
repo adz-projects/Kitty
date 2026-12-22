@@ -1,9 +1,10 @@
 dist
-src-tauri/target
+target*/
 src-tauri/gen
 node_modules
 pnpm-lock.yaml
 docs
 *.md
 plugins
+BigTinyV2
 src-tauri/resources

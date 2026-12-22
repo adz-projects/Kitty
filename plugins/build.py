@@ -166,7 +166,9 @@ def tracked_files(dirs: list[Path]) -> list[Path]:
         check=True,
         capture_output=True,
     ).stdout
-    return sorted(REPO_ROOT / p for p in out.decode("utf-8").split("\0") if p)
+    # Sorted as text: `Path` ignores case on Windows and not on Linux, and the
+    # hash depends on the order.
+    return [REPO_ROOT / p for p in sorted(out.decode("utf-8").split("\0")) if p]
 
 
 def source_hash(name: str) -> str:

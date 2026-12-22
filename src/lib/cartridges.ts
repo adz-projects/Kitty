@@ -126,7 +126,9 @@ export function cartridgeHint(c: CartridgeInfo): string {
   if (c.command.input === 'draft') parts.push('Attach or paste the draft.');
   for (const v of c.variants) {
     if (v.id === c.default_variant || !v.triggers.length) continue;
-    parts.push(v.when ? `Say “${v.triggers[0]}” for ${v.when}.` : `Say “${v.triggers[0]}” for ${v.id}.`);
+    parts.push(
+      v.when ? `Say “${v.triggers[0]}” for ${v.when}.` : `Say “${v.triggers[0]}” for ${v.id}.`
+    );
   }
   return parts.join(' ');
 }
