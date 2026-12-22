@@ -295,10 +295,8 @@ result = {{"rows": rows, "same": same, "listed": listed, "via_path": via_path,
     assert_eq!(out["result"]["absolute"], 3, "{out}");
     assert_eq!(out["result"]["cwd"], "/work");
     assert_eq!(out["result"]["upper"], true, "{out}");
-    assert_eq!(
-        out["folders"]["/work"],
-        dir.path().to_string_lossy().as_ref()
-    );
+    // Which folder is which is only worth its tokens when something failed.
+    assert!(out.get("folders").is_none(), "{out}");
     let written = std::fs::read_to_string(dir.path().join("outputs").join("sum.txt")).unwrap();
     assert_eq!(written, "4");
 }
@@ -351,10 +349,6 @@ result = a + b
     let out = run_mounted(&code, Some(work.path()), Some(cache.path()));
     assert_eq!(out["status"], "success", "{out}");
     assert_eq!(out["result"], 84);
-    assert_eq!(
-        out["folders"]["/cache"],
-        cache.path().to_string_lossy().as_ref()
-    );
 
     let out = run_mounted(
         "open('/cache/new.txt', 'w').write('x')",
@@ -413,7 +407,7 @@ fn runaway_output_is_truncated_rather_than_trapping_the_guest() {
     assert_eq!(out["status"], "success", "chatty script must still finish: {out}");
     assert_eq!(out["result"], "finished");
     assert_eq!(out["stdout_truncated"], true);
-    assert!(out["stdout"].as_str().unwrap().contains("bytes omitted"));
+    assert!(out["stdout"].as_str().unwrap().contains("characters not shown"));
     // Bounded regardless of how much the script actually printed.
     assert!(out["stdout"].as_str().unwrap().len() < 60_000);
 }

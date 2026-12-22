@@ -570,10 +570,8 @@ fn failing_script_line(stderr: &str) -> Option<String> {
         }
     }
     let (file, n) = found?;
-    let name = std::path::Path::new(&file)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or(file);
+    // Either separator, whatever system this runs on.
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(&file);
     Some(format!(
         "The error is at line {n} of {name}. Fix that line with lean_file_replace_lines or \
          lean_file_replace_str and run it again, rather than writing the whole script again."
