@@ -213,6 +213,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          # The default also asks for `tools`, which Google has removed.
+          packages: platform-tools
       - name: Install the NDK
         id: ndk
         uses: nttld/setup-ndk@v1
