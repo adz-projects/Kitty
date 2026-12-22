@@ -12,6 +12,27 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.6.1 ↔ BigTiny 3.0.1
+
+Same API (3). The engine is **3.0.1**, the tool plugins **2.0.1**, the app
+**1.6.1**. From a code-review chat that lost two answers to a full window:
+
+- **A turn always answers.** One step's tool results may add at most a
+  quarter of the window (`compaction::fit_step_results`); a turn that still
+  does not fit (our count, or the provider's `context_exceeded`) is rebuilt
+  from the model's notes, the specialist reports and the files it read for
+  one last answer without tools (`compaction::salvage_turn`).
+- **Shortened output says what it was.** A masked result is headed by its
+  call and the trim notes list each part read, instead of "re-run the tool".
+- **`lean_file_search`** (kitty-tools): text across a folder's files with
+  line numbers. `lean_file_read` serves at most 300 lines / 24 KB a read;
+  a search's exit 1 is "no matches", with findstr's syntax hint.
+- **Specialists** cite file and line ranges (built-ins version 4), and the
+  caller is told to check those lines rather than re-read files.
+- **Memorabilia** never shows a claim under 0.15 confidence, nor a request
+  or reply rule learned from pasted text; intake skips paragraphs that are
+  instructions to an assistant (`PrefilterReason::Instructions`).
+
 ## Kitty 1.6 ↔ BigTiny 3.0.0
 
 Kitty 1.6 requires the engine's **API version 3** (`bigtiny2_protocol::API_VERSION`;

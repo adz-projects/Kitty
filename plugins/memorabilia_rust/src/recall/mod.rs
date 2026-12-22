@@ -86,6 +86,9 @@ const ITEM_WINDOW: f64 = 0.08;
 /// Items below this confidence (weakly corroborated) are shown only when
 /// they clear the inject bar by `LOW_CONFIDENCE_MARGIN` themselves.
 const LOW_CONFIDENCE: f64 = 0.5;
+/// Items below this confidence are never shown: a claim at 0.09 about a
+/// draft's paragraph reached a code review's prompt.
+const MIN_SHOWN_CONFIDENCE: f64 = 0.15;
 const LOW_CONFIDENCE_MARGIN: f64 = 0.10;
 
 /// The items worth showing this turn, in rank order: not already shown in
@@ -101,6 +104,12 @@ fn select_shown(
     let fresh: Vec<RankedItem> = items
         .into_iter()
         .filter(|i| !exclude.contains(&i.item_id))
+        // Never shown, however close: a claim almost nothing supports
+        // (unless it is one side of a dispute, which a dispute itself lowers), and
+        // a request or a reply rule learned from pasted text before intake
+        // knew to skip them (`text::is_request_or_instruction`).
+        .filter(|i| i.confidence >= MIN_SHOWN_CONFIDENCE || i.is_disputed || i.disputed_by.is_some())
+        .filter(|i| !crate::text::is_request_or_instruction(&i.claim))
         .collect();
     let best = fresh
         .iter()

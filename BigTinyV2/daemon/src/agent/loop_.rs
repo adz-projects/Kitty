@@ -858,7 +858,9 @@ const AUTO_COLLECT_BEFORE_WRAPUP: &str =
 const SPECIALIST_REPORT_ARRIVED: &str =
     "A specialist you started has finished and its report is above. Use it now if it changes \
      what you were about to do; otherwise carry on. Anything listed in `still_running` is still \
-     working and will reach you the same way, so there is no need to wait for it.";
+     working and will reach you the same way, so there is no need to wait for it. The report \
+     names where each point came from: check a point by reading those lines, not the whole \
+     file again.";
 
 /// Synthetic tool name for the wrap-up valve's notice. Deliberately NOT
 /// `__budget__`: Kitty suppresses that one (`bigtiny/stream.rs`) because the
@@ -898,6 +900,33 @@ const WRAPUP_SYSTEM_MESSAGE: &str =
      attempt any tool calls. Give the best answer you can from what you already \
      have, briefly and directly. If anything still needs checking, say plainly \
      what it is and that it will need a follow-up turn to verify.]";
+
+/// The closing instruction of a turn rebuilt by `compaction::salvage_turn`.
+const SALVAGE_INSTRUCTION: &str =
+    "No tools are available for this reply, and it ends the turn. Answer the request \
+     above now, as fully as what you learned allows: your notes and the reports above \
+     are what you found. Say plainly what you did not get to check.";
+
+/// The most a salvaged turn's answer may write: more than the wrap-up valve's
+/// ceiling, since it is the turn's whole answer and the request is small.
+const SALVAGE_MAX_TOKENS: i32 = 8192;
+
+/// A turn that no longer fits `window`, rebuilt to half of it so the model
+/// can still answer (`compaction::salvage_turn`). `None` when even that does
+/// not fit (a system prompt bigger than the window).
+fn salvage_request(
+    messages: &[Value],
+    window: i32,
+    plan_position: Option<&str>,
+) -> Option<(Vec<Value>, i32)> {
+    let (out, n) = crate::agent::compaction::salvage_turn(
+        messages,
+        window / 2,
+        plan_position,
+        SALVAGE_INSTRUCTION,
+    );
+    (n.saturating_add(SALVAGE_MAX_TOKENS.min(window / 4)) <= window).then_some((out, n))
+}
 
 /// The same valve, fired because the run is nearly out of *time* rather than
 /// out of context.
@@ -3583,6 +3612,9 @@ impl AgentLoop {
         // iteration; the unconditional `break` in the completion block is the
         // braces. Both, deliberately — see that block's comment.
         let mut wrapup_issued = false;
+        // The turn was rebuilt to fit after it ran out of room
+        // (`salvage_request`); its next reply ends it.
+        let mut salvaged = false;
         // Latch for the one step-limit extension outstanding specialists earn.
         let mut specialist_extension_granted = false;
         // Count of automatic checkpoint extensions granted for forward progress.
@@ -4296,7 +4328,42 @@ impl AgentLoop {
                     // next send, and the session does not become a wall the
                     // user can only escape with a manual `/compact`.
                     let final_count = tokens::count_messages_tokens(&messages);
-                    if final_count > context_length {
+                    if final_count > context_length && !salvaged {
+                        let plan_pos = task_plan.as_ref().and_then(crate::plan::Plan::position);
+                        if let Some((rebuilt, n)) =
+                            salvage_request(&messages, context_length, plan_pos.as_deref())
+                        {
+                            tracing::warn!(
+                                session_id,
+                                step,
+                                context_length,
+                                final_count,
+                                after = n,
+                                "pre-flight: the turn no longer fits even after shrinking — \
+                                 rebuilt it from the model's notes for a final answer"
+                            );
+                            messages = rebuilt;
+                            tools_for_turn.clear();
+                            in_wrapup = true;
+                            wrapup_issued = true;
+                            salvaged = true;
+                            last_usage = None;
+                            projected_input = n;
+                            let _ = event_tx.send(SSEEvent {
+                                event_type: SSEEventType::ToolFinish,
+                                tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
+                                tool_result: Some(format!(
+                                    "This turn's tool output no longer fits this model's \
+                                     context window ({final_count} of {context_length} tokens), \
+                                     so it was set aside; the answer is written from the \
+                                     model's notes and reports."
+                                )),
+                                session_id: Some(session_id.to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    if final_count > context_length && !salvaged {
                         tracing::warn!(
                             session_id,
                             step,
@@ -4477,7 +4544,11 @@ impl AgentLoop {
                         context_length,
                         projected_input,
                         WRAPUP_MAX_TOKENS_FLOOR,
-                        WRAPUP_MAX_TOKENS_CEILING,
+                        if salvaged {
+                            SALVAGE_MAX_TOKENS
+                        } else {
+                            WRAPUP_MAX_TOKENS_CEILING
+                        },
                     ));
                 }
                 // The ephemeral thought-seed prefill rides the FIRST provider
@@ -4565,6 +4636,55 @@ impl AgentLoop {
                         // health probe flips it back.
                         if e.is_transport_error() {
                             self.router.mark_unhealthy(&provider_id, &format!("{e}"));
+                        }
+                        // The provider counted more than we did (a code-heavy
+                        // turn tokenizes worse than our estimate): rebuild the
+                        // turn from the model's notes and ask once more,
+                        // rather than end it with nothing.
+                        if let ProviderError::ContextExceeded { context_window, .. } = &e {
+                            let window = context_window.unwrap_or(context_length).max(1);
+                            if let Some(real) = context_window {
+                                if Some(*real) != self.router.context_length(&provider_id) {
+                                    self.router.set_context_length(&provider_id, *real);
+                                }
+                            }
+                            let plan_pos =
+                                task_plan.as_ref().and_then(crate::plan::Plan::position);
+                            if !salvaged {
+                                if let Some((rebuilt, n)) =
+                                    salvage_request(&messages, window, plan_pos.as_deref())
+                                {
+                                    tracing::warn!(
+                                        session_id,
+                                        step,
+                                        window,
+                                        after = n,
+                                        "provider says the turn exceeds its window — rebuilt \
+                                         it from the model's notes for a final answer"
+                                    );
+                                    messages = rebuilt;
+                                    tools_for_turn.clear();
+                                    in_wrapup = true;
+                                    wrapup_issued = true;
+                                    salvaged = true;
+                                    last_usage = None;
+                                    projected_input = n;
+                                    let _ = event_tx.send(SSEEvent {
+                                        event_type: SSEEventType::ToolFinish,
+                                        tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
+                                        tool_result: Some(
+                                            "This turn's tool output no longer fits this \
+                                             model's context window, so it was set aside; the \
+                                             answer is written from the model's notes and \
+                                             reports."
+                                                .into(),
+                                        ),
+                                        session_id: Some(session_id.to_string()),
+                                        ..Default::default()
+                                    });
+                                    continue;
+                                }
+                            }
                         }
                         // A fatal classification (bad key, exhausted billing,
                         // overlong context) won't be fixed by another attempt
@@ -5230,6 +5350,32 @@ impl AgentLoop {
                     Some(text) => text,
                 })
                 .collect();
+            // One step may not fill the window on its own: a batch of 40
+            // reads carried a turn past it before any shrink could run
+            // (`compaction::fit_step_results`).
+            let mut tool_results = tool_results;
+            {
+                let keep: Vec<bool> = turn_tool_calls
+                    .iter()
+                    .map(|tc| {
+                        matches!(
+                            tc.function.get("name").and_then(|v| v.as_str()),
+                            Some("await_specialists" | "call_specialist" | "plan")
+                                | Some(BUDGET_TOOL)
+                        )
+                    })
+                    .collect();
+                let budget = crate::agent::compaction::step_output_budget(
+                    context_length,
+                    tokens::projected_input_tokens(last_usage, &messages),
+                    wrapup_reserve,
+                );
+                let cut =
+                    crate::agent::compaction::fit_step_results(&mut tool_results, &keep, budget);
+                if cut > 0 {
+                    tracing::info!(session_id, step, cut, budget, "cut this step's tool results to fit");
+                }
+            }
 
             // A step that called exactly one distinct non-budget tool continues
             // (or starts) a run; a step that fanned out across several tools or

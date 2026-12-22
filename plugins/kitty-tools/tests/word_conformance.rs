@@ -211,6 +211,8 @@ async fn word_write_doc_create_mode_opens_in_python_docx() {
         &server
             .word_write_doc(Parameters(WordWriteDocRequest {
                 path: path.to_string_lossy().to_string(),
+                from_path: None,
+                section_heading: None,
                 doc_text: Some(doc_text.to_string()),
                 write_mode: Some(WordWriteModeParam::Create),
                 title: Some("My Test Doc".to_string()),
@@ -255,6 +257,8 @@ async fn word_write_doc_bold_and_italic_runs_are_actually_formatted() {
     server
         .word_write_doc(Parameters(WordWriteDocRequest {
             path: path.to_string_lossy().to_string(),
+            from_path: None,
+            section_heading: None,
             doc_text: Some("**bold word** and *italic word*".to_string()),
             write_mode: Some(WordWriteModeParam::Create),
             title: None,
@@ -287,6 +291,8 @@ async fn word_write_doc_strikethrough_runs_are_actually_struck() {
     server
         .word_write_doc(Parameters(WordWriteDocRequest {
             path: path.to_string_lossy().to_string(),
+            from_path: None,
+            section_heading: None,
             doc_text: Some(
                 "keep ~~struck word~~ keep and **bold ~~both~~** and ~5 or ~6".to_string(),
             ),
@@ -342,6 +348,8 @@ doc.save(r"{}")
         &server
             .word_write_doc(Parameters(WordWriteDocRequest {
                 path: path.to_string_lossy().to_string(),
+                from_path: None,
+                section_heading: None,
                 doc_text: Some("Appended paragraph.".to_string()),
                 write_mode: Some(WordWriteModeParam::Append),
                 title: None,
@@ -462,6 +470,8 @@ async fn word_write_doc_append_to_missing_file_errors() {
                     .to_string_lossy()
                     .to_string(),
                 doc_text: Some("text".to_string()),
+                from_path: None,
+                section_heading: None,
                 write_mode: Some(WordWriteModeParam::Append),
                 title: None,
                 language: None,
@@ -501,6 +511,8 @@ async fn word_write_doc_hyperlinks_resolve_through_the_relationships_part() {
         &server
             .word_write_doc(Parameters(WordWriteDocRequest {
                 path: path.to_string_lossy().to_string(),
+                from_path: None,
+                section_heading: None,
                 doc_text: Some(
                     "See [the docs](https://example.com/a?x=1&y=2) and [mail us](mailto:x@y.example).\n\n\
                      Not a link: [nope](javascript:alert(1))"
@@ -589,6 +601,8 @@ print("OK")
         &server
             .word_write_doc(Parameters(WordWriteDocRequest {
                 path: path.to_string_lossy().to_string(),
+                from_path: None,
+                section_heading: None,
                 doc_text: Some("Appended [link](https://example.org/z).".to_string()),
                 write_mode: Some(WordWriteModeParam::Append),
                 title: None,
@@ -634,6 +648,8 @@ async fn word_write_doc_default_template_matches_editorial_grayscale_spec() {
         &server
             .word_write_doc(Parameters(WordWriteDocRequest {
                 path: path.to_string_lossy().to_string(),
+                from_path: None,
+                section_heading: None,
                 doc_text: Some(
                     "# Heading One\n\n## Heading Two\n\n### Heading Three\n\nBody with [link](https://example.com).\n\n- item 1\n- item 2\n\n| Col A | Col B |\n|---|---|\n| r1a | r1b |\n| r2a | r2b |"
                         .to_string(),

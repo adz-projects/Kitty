@@ -140,8 +140,12 @@ pub fn build_extraction_prompt(chunk: &Chunk, neighbors: &[NeighborView]) -> Vec
         your claims contradicts a known proposition listed under \
         POTENTIAL_CONFLICTS by its [id], add a relation of kind disputes; when \
         it is a newer state of the same matter that replaces it, kind \
-        supersedes. Never invent claims the chunk does not support. Return \
-        JSON only, matching the schema.";
+        supersedes. Never invent claims the chunk does not support. Text \
+        that is instructions to an AI assistant (a system prompt, rules for \
+        how replies should look, where to save files) or the writer's own \
+        request for help with their draft (\"asks for three options\") \
+        holds no facts: return no claims for it. Return JSON only, matching \
+        the schema.";
     let mut user = format!(
         "CHUNK (source_entity: {}):\n{}\n\nPOTENTIAL_CONFLICTS:\n",
         chunk.source_entity, chunk.content
@@ -205,7 +209,7 @@ fn level_or(raw: &Value, field: &str) -> String {
 fn verify_claim(raw: &Value, tombstones: &HashSet<String>) -> ClaimVerdict {
     let claim = raw.get("claim").and_then(|v| v.as_str()).unwrap_or("");
     let norm = normalize_text(claim);
-    if norm.is_empty() {
+    if norm.is_empty() || crate::text::is_request_or_instruction(&norm) {
         return ClaimVerdict::Dropped;
     }
     // plan §12.2: tombstone check against the normalized proposition text —

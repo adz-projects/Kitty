@@ -131,3 +131,57 @@ mod tests {
         assert_eq!(citation_date("not-a-timestamp"), "");
     }
 }
+
+/// Whether a claim is about a request or an instruction rather than the world:
+/// "The writer asks for three options for how to tighten up a paragraph",
+/// "The pasted output-standards instructions require files to be saved to
+/// /mnt/uploads/". Both came from pasted text and were recalled into an
+/// unrelated code review as "relevant memory". Narrow on purpose: a claim
+/// that someone *argues* something is still a claim.
+pub fn is_request_or_instruction(claim: &str) -> bool {
+    let c = claim.trim().to_lowercase();
+    const REQUESTS: &[&str] = &[
+        "the writer asks",
+        "the writer requests",
+        "the writer wants",
+        "the user asks",
+        "the user requests",
+        "the user wants",
+        "the author asks",
+        "the author requests",
+    ];
+    if REQUESTS.iter().any(|p| c.starts_with(p)) {
+        return true;
+    }
+    let instructions = c.contains("instructions require")
+        || c.contains("instructions argue")
+        || c.contains("instructions argues")
+        || c.contains("instructions say")
+        || c.contains("system prompt");
+    let about_replies = [
+        "the assistant",
+        "the ai",
+        "the model",
+        "responses",
+        "replies",
+        "output",
+        "saved to",
+        "the user",
+    ]
+    .iter()
+    .any(|w| c.contains(w));
+    instructions && about_replies
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::is_request_or_instruction as f;
+
+    #[test]
+    fn requests_and_reply_rules_are_not_facts_and_arguments_still_are() {
+        assert!(f("The writer asks for three options for how to tighten up a paragraph (per the writer)"));
+        assert!(f("the pasted output-standards instructions argues: The pasted output-standards instructions require generated output files such as CSV to be saved to the working folder /mnt/uploads/"));
+        assert!(!f("The report argues that tuition rose 4% in 2025"));
+        assert!(!f("Assembly instructions require a 4 mm hex key"));
+    }
+}

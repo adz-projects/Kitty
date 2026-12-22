@@ -303,7 +303,7 @@ async fn shell_impl(
                 stdout: out_bytes,
                 stderr: err_bytes,
             };
-            (finish(output, out_truncated || err_truncated), pid)
+            (finish_command(output, out_truncated || err_truncated, command), pid)
         }
         Err(_) => {
             // `kill_on_drop` reaps only the direct `cmd.exe` / `sh`; take down
@@ -396,6 +396,64 @@ fn cap_chars(text: &str) -> (String, bool) {
         format!("{head}\n... [{omitted} chars omitted] ...\n{tail}"),
         true,
     )
+}
+
+/// The text searcher a command runs, if it is one: `findstr`, `grep`, `rg`
+/// or Windows `find`. Their exit code 1 means "no match", not a failure.
+fn search_command(command: &str) -> Option<String> {
+    let first = command.split_whitespace().next()?;
+    let name = first
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()?
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    matches!(name.as_str(), "findstr" | "grep" | "egrep" | "rg" | "find").then_some(name)
+}
+
+/// How a `findstr` search is more likely to find what was meant: in a code
+/// review, 13 searches came back empty because `|` is not "or" to findstr and
+/// a folder given to `/s` without a file pattern searches nothing.
+fn findstr_hint(command: &str) -> String {
+    let mut hint = String::from(
+        "findstr's rules: alternatives are separated by spaces inside the quotes \
+         (findstr /i \"alpha beta\"), not | or \\|; with /s give a file pattern \
+         (findstr /s /n \"name\" src\\*.py), since a bare folder name searches nothing.",
+    );
+    if !command.contains('|') && command.contains("/s") {
+        hint.push_str(" Check that the file pattern names the files you mean.");
+    }
+    hint.push_str(" lean_file_search does this across a folder in one call.");
+    hint
+}
+
+/// [`finish`], knowing the command: a search that found nothing (exit 1 with
+/// no error text) is a result, "no matches", rather than an error.
+fn finish_command(output: std::process::Output, capture_truncated: bool, command: &str) -> String {
+    let code = output.status.code();
+    if let (Some(1), Some(tool)) = (code, search_command(command)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() && stderr.trim().is_empty() {
+            let mut msg = format!("No matches: {tool} exited with 1, which means it found nothing.");
+            if tool == "findstr" {
+                msg.push(' ');
+                msg.push_str(&findstr_hint(command));
+            }
+            return success_response(json!(""), Some(&msg), false, None);
+        }
+        if tool == "findstr" {
+            let out = finish(output, capture_truncated);
+            return match serde_json::from_str::<serde_json::Value>(&out) {
+                Ok(mut v) if v["status"] == "error" => {
+                    v["hint"] = json!(findstr_hint(command));
+                    v.to_string()
+                }
+                _ => out,
+            };
+        }
+    }
+    finish(output, capture_truncated)
 }
 
 fn finish(output: std::process::Output, capture_truncated: bool) -> String {
@@ -550,6 +608,31 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["status"], "success");
         assert!(v["data"].as_str().unwrap().contains("hello-kitty"));
+    }
+
+    #[tokio::test]
+    async fn a_search_that_finds_nothing_is_a_result_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("kt-shell-nomatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        #[cfg(windows)]
+        let cmd = "findstr /n \"nothing-here|or-here\" a.txt";
+        #[cfg(not(windows))]
+        let cmd = "grep -n nothing-here a.txt";
+        let s = shell(cmd, dir.to_str(), None, false).await;
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["status"], "success", "{s}");
+        assert!(v["message"].as_str().unwrap().starts_with("No matches"), "{s}");
+        #[cfg(windows)]
+        assert!(v["message"].as_str().unwrap().contains("not | or"), "{s}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_text_searchers_count_as_searches() {
+        assert_eq!(search_command("findstr /s x *.py").as_deref(), Some("findstr"));
+        assert_eq!(search_command("C:\\Tools\\rg.exe foo").as_deref(), Some("rg"));
+        assert_eq!(search_command("python x.py"), None);
     }
 
     #[tokio::test]

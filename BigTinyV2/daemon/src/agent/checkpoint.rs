@@ -231,6 +231,7 @@ fn human_size(n: u64) -> String {
 pub fn cannot_write(tool: &str, args: &serde_json::Value) -> bool {
     const READS: &[&str] = &[
         "lean_file_read",
+        "lean_file_search",
         "lean_doc_read_chunk",
         "lean_doc_search",
         "lean_word_read_text",

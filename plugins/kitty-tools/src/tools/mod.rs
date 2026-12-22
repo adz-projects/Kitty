@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod office;
 pub mod scratchpad;
+pub mod search;
 pub mod shell;
 pub mod viz;
 pub mod workspace;

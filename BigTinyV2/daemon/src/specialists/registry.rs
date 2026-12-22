@@ -152,7 +152,7 @@ shape asks for — no preamble, no restating the request, no commentary around i
 /// 3: the locator searches with the shell's read commands as its
 ///    description lists them for the OS, not `grep`, `find` and `ls`, which
 ///    Windows does not have.
-pub const BUILTIN_VERSION: i64 = 3;
+pub const BUILTIN_VERSION: i64 = 4;
 
 pub fn researcher() -> Specialist {
     builtin(
@@ -227,12 +227,15 @@ pub fn summarizer() -> Specialist {
         "You read source material and report its substance. Work through the document with the \
          search and chunk tools rather than reading it end to end; the caller wants what the \
          document says about their request, not a précis of everything in it. Anchor every key \
-         point to where you found it so the caller can go back to it. Do not speculate beyond \
-         what the text supports.",
+         point to where you found it so the caller can go back to it: for a file, its path and \
+         line range (`core/chain.py`, `lines 484-640`), so the caller can check a point by \
+         reading those lines alone instead of the whole file. To find something across files, \
+         use lean_file_search. Do not speculate beyond what the text supports.",
         &[
             "lean_doc_search",
             "lean_doc_read_chunk",
             "lean_file_read",
+            "lean_file_search",
             "lean_pdf_read_text",
             "lean_pdf_read_outline",
             "lean_word_read_text",
@@ -252,8 +255,8 @@ pub fn summarizer() -> Specialist {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "document_id": {"type": "string"},
-                            "locator": {"type": "string", "description": "Page, section, or line range."}
+                            "document_id": {"type": "string", "description": "The file's path, or the document_id a reader returned."},
+                            "locator": {"type": "string", "description": "Page, section, or line range (lines 484-640)."}
                         },
                         "required": ["document_id", "locator"],
                         "additionalProperties": false
@@ -272,8 +275,8 @@ pub fn locator() -> Specialist {
          to know which files or sections are relevant before reading anything. Returns paths and \
          anchors only, never file contents — read them yourself once you know where to look.",
         "You find where things are; you do not report what they say. Search with \
-         lean_shell, using the read commands its description lists for this system, and the \
-         workspace analysis tools before opening anything, and open a file only far \
+         lean_file_search (text across a folder's files, with line numbers) and the workspace \
+         analysis tools before opening anything, and open a file only far \
          enough to confirm a hit is real. Return locations with a one-line reason \
          each. Never paste file contents into your \
          answer — the caller will read what it needs from the locations you give it, and copying \
@@ -282,6 +285,7 @@ pub fn locator() -> Specialist {
         // because the prompt above sends the locator to it first. Absent on
         // Android, where the remaining tools still do the job.
         &[
+            "lean_file_search",
             "lean_shell_ro",
             "lean_analyze_workspace",
             "lean_doc_search",
@@ -323,6 +327,7 @@ pub fn extractor() -> Specialist {
             "lean_doc_search",
             "lean_doc_read_chunk",
             "lean_file_read",
+            "lean_file_search",
             "lean_pdf_read_text",
             "lean_pdf_read_outline",
             "lean_word_read_text",

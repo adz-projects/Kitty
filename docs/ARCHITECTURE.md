@@ -239,8 +239,8 @@ they run in-process (`transport: "in_process"`), configured through an explicit
 builds them and the engine, and `--verify-manifest` checks the committed
 binaries match their source.
 
-- **`kitty-tools`**: 20 tools on desktop, 19 on Android (no `lean_shell`)
-  — workspace, files, Word, Excel (reading, and writing through
+- **`kitty-tools`**: 21 tools on desktop, 20 on Android (no `lean_shell`)
+  — workspace, files, the folder search (`lean_file_search`), Word, Excel (reading, and writing through
   `office-check`'s IronCalc writer), PDF, the office check
   (`plugins/office-check/`, also linked by the engine's
   `agent/office_notes.rs`), the download list, the shell,

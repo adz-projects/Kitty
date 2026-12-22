@@ -408,7 +408,9 @@ Not for: while other work is left: reports arrive on their own.\n\
 How: no `tickets` means every outstanding report. `wait`: \"any\" returns the next to finish \
 (prefer it, and act on each report as it lands); \"all\" (default) waits for every selected \
 ticket; \"none\" returns only what is already finished. `still_running` lists tickets still \
-working; they will reach you without being asked for."
+working; they will reach you without being asked for. A report names where each point came \
+from (a file and its lines): to check a point, read those lines (start_line/end_line), not the \
+whole file again, and trust what you do not need to check."
     )]
     pub async fn await_specialists(&self, Parameters(req): Parameters<AwaitRequest>) -> String {
         let Some(session_id) = req.session_id.as_deref().filter(|s| !s.is_empty()) else {

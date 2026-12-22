@@ -38,6 +38,7 @@ pub enum PrefilterReason {
     References,
     Repeated,
     Boilerplate,
+    Instructions,
 }
 
 impl PrefilterReason {
@@ -50,6 +51,7 @@ impl PrefilterReason {
             PrefilterReason::References => "references",
             PrefilterReason::Repeated => "repeated",
             PrefilterReason::Boilerplate => "boilerplate",
+            PrefilterReason::Instructions => "instructions",
         }
     }
 }
@@ -302,6 +304,61 @@ fn is_reference_line(line: &str) -> bool {
         || lower.contains("isbn ")
 }
 
+/// Phrases that address an AI assistant: a system prompt or a style guide
+/// for replies, which a user pastes to set a chat up, not to be learned.
+const ASSISTANT_MARKERS: &[&str] = &[
+    "you are a",
+    "you are an",
+    "your purpose",
+    "your role",
+    "your task is",
+    "chain-of-thought",
+    "chain of thought",
+    "system prompt",
+    "the user",
+    "respond ",
+    "your response",
+    "your output",
+    "your answer",
+    "before generating",
+];
+
+/// Sentence openings that give an order.
+const DIRECTIVE_OPENINGS: &[&str] = &[
+    "you ", "your ", "always ", "never ", "do not ", "don't ", "avoid ", "use ", "write ",
+    "keep ", "make ", "ensure ", "respond", "output", "provide ", "include ", "save ",
+    "tell ", "ask ", "before ", "when ", "if the user", "style:", "format:", "tone:",
+];
+
+/// Whether `text` reads as instructions to an assistant: it names one
+/// (`ASSISTANT_MARKERS`) and at least two in five of its sentences or bullet
+/// lines give an order.
+fn is_assistant_instructions(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if !ASSISTANT_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    let units: Vec<String> = lower
+        .split(['.', '!', '?', '\n'])
+        .map(|u| {
+            u.trim()
+                .trim_start_matches(|c: char| {
+                    c == '*' || c == '-' || c == '#' || c.is_ascii_digit() || c == ')' || c.is_whitespace()
+                })
+                .to_string()
+        })
+        .filter(|u| u.split_whitespace().count() >= 2)
+        .collect();
+    if units.is_empty() {
+        return false;
+    }
+    let orders = units
+        .iter()
+        .filter(|u| DIRECTIVE_OPENINGS.iter().any(|d| u.starts_with(d)))
+        .count();
+    orders * 5 >= units.len() * 2
+}
+
 /// Why `p` is junk, or `None` to send it to the screen. `seen` counts
 /// paragraph texts across the document, for headers and footers that repeat.
 pub fn prefilter(p: &Paragraph, seen: &HashMap<String, usize>) -> Option<PrefilterReason> {
@@ -339,6 +396,9 @@ pub fn prefilter(p: &Paragraph, seen: &HashMap<String, usize>) -> Option<Prefilt
     // an article that mentions cookies in passing is still an article.
     if word_count(text) < 80 && BOILERPLATE.iter().any(|b| lower.contains(b)) {
         return Some(PrefilterReason::Boilerplate);
+    }
+    if is_assistant_instructions(text) {
+        return Some(PrefilterReason::Instructions);
     }
     None
 }
@@ -443,6 +503,15 @@ mod tests {
         assert_eq!(prefilter(&p(refs), &seen), Some(PrefilterReason::References));
         let cookie = "We use cookies to improve your experience on this site. By continuing you agree to our privacy policy.";
         assert_eq!(prefilter(&p(cookie), &seen), Some(PrefilterReason::Boilerplate));
+        let prompt = "You are a skilled research assistant and thought partner. Your purpose \
+            is to help the user locate high-quality information. Avoid passive voice and \
+            introductory filler. Before generating your final output, analyze the prompt. \
+            Save generated files to the working folder and tell the user they are ready.";
+        assert_eq!(prefilter(&p(prompt), &seen), Some(PrefilterReason::Instructions));
+        let article = "The university said the new policy will require students to disclose \
+            AI use in every assignment. Faculty asked for clearer guidance, and the user \
+            survey found most students want examples of acceptable use before the term.";
+        assert_eq!(prefilter(&p(article), &seen), None);
         let good = "Memory bandwidth, not raw compute, sets the price of accelerators for large models, because each generated token must stream every weight through the chip once.";
         assert_eq!(prefilter(&p(good), &seen), None);
     }

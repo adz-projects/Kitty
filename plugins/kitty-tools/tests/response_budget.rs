@@ -157,10 +157,13 @@ fn an_explicit_huge_line_range_fits_and_continues() {
     let end = v["metadata"]["end_line"].as_u64().unwrap();
     assert!(end < 20_000);
     assert_eq!(v["metadata"]["has_more"], true);
-    assert!(v["message"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("offset {end}")));
+    // A range wider than one read serves stops at the range cap and says
+    // where to go on from.
+    let msg = v["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!("offset {end}")) || msg.contains(&format!("start_line {}", end + 1)),
+        "{msg}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

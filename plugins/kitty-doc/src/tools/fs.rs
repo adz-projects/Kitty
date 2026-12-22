@@ -11,6 +11,13 @@ use crate::paths::resolve;
 use serde_json::json;
 
 const FILE_PAGE_SIZE: usize = 200;
+/// The most lines one `lean_file_read` range serves, however wide the range
+/// asked: a code review read `1-380` and `1727-1970` slices of 30-40 KB each,
+/// 188 times, and ran out of context twice.
+const FILE_RANGE_MAX: usize = 300;
+/// The most bytes one `lean_file_read` range serves (the shared response
+/// budget is 80 KB, which is a quarter of a small model's window).
+const FILE_READ_BUDGET_BYTES: usize = 24 * 1024;
 /// `decode_text`'s name for a file that is neither UTF-8 nor marked.
 const WINDOWS_1252: &str = "windows-1252";
 /// Hard cap on full-file reads (`file_read`/`file_replace_str`/
@@ -345,7 +352,9 @@ pub fn file_read(
         .filter(|e| *e >= 1)
         .and_then(|e| usize::try_from(e).ok())
         .unwrap_or_else(|| start_line.saturating_add(FILE_PAGE_SIZE - 1));
-    let actual_end = window_end.min(total_lines);
+    let actual_end = window_end
+        .min(total_lines)
+        .min(start_line.saturating_add(FILE_RANGE_MAX - 1));
     if start_line > window_end {
         return error_response(
             "OUT_OF_BOUNDS",
@@ -363,7 +372,7 @@ pub fn file_read(
     };
     // An explicit `end_line` is not capped by count, and one minified line can
     // be megabytes, so the byte budget applies here as everywhere else.
-    let fitted = doc_store::fit_to_budget(&window, doc_store::RESPONSE_BUDGET_BYTES);
+    let fitted = doc_store::fit_to_budget(&window, FILE_READ_BUDGET_BYTES);
     let page = fitted.items;
     let served_end = if window.is_empty() {
         actual_end
@@ -372,7 +381,16 @@ pub fn file_read(
     };
     let has_more = served_end < total_lines;
 
-    let message = if fitted.stopped_early || fitted.item_capped {
+    let range_capped = served_end < window_end.min(total_lines) && !fitted.stopped_early;
+    let message = if range_capped {
+        Some(format!(
+            "Showing lines {start_line}-{served_end} of {total_lines}: one read serves at most \
+             {FILE_RANGE_MAX} lines. To find something, search first (`query`, or \
+             lean_file_search across a folder) and read the lines around the match; continue \
+             with start_line {} only if you need what follows.",
+            served_end + 1
+        ))
+    } else if fitted.stopped_early || fitted.item_capped {
         Some(format!(
             "Showing lines {start_line}-{served_end} of {total_lines} — stopped there to stay \
              within the response size limit{}. Continue with lean_doc_read_chunk (document_id, \

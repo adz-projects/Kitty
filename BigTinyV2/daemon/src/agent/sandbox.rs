@@ -607,7 +607,7 @@ const PATH_ARG_KEYS: [&str; 2] = ["path", "cwd"];
 ///
 /// Deliberately a list, not "every `lean_` tool": inserting a `path` into a
 /// tool that takes none would fail its schema validation.
-const OPTIONAL_PATH_TOOLS: [&str; 1] = ["lean_analyze_workspace"];
+const OPTIONAL_PATH_TOOLS: [&str; 2] = ["lean_analyze_workspace", "lean_file_search"];
 
 /// Tools whose `cwd` is optional and defaults to the session's working
 /// folder: the shell, which otherwise runs in the tool process's own folder

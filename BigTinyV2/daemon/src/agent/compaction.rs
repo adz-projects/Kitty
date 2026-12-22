@@ -604,7 +604,8 @@ pub fn mask_tool_content(content: &str, head: usize, tail: usize) -> Option<Stri
         return None;
     }
     Some(format!(
-        "{}\n[...{} bytes elided; re-run the tool if you need the full output...]\n{}",
+        "{}\n[...{} bytes set aside to save room. You have read this: work from what you \
+         noted, and re-read only a part you still need...]\n{}",
         &content[..head_idx],
         tail_idx - head_idx,
         &content[tail_idx..]
@@ -629,7 +630,8 @@ pub fn tool_mask_in_place(messages: &mut [Value], reserve_floor_rowid: i64, cfg:
     // panicking the slice arithmetic below.
     let head = cfg.tool_mask_head.max(0) as usize;
     let tail = cfg.tool_mask_tail.max(0) as usize;
-    for msg in messages.iter_mut() {
+    for i in 0..messages.len() {
+        let msg = &messages[i];
         let role = msg.get("role").and_then(|v| v.as_str());
         let rowid = msg.get("rowid").and_then(|v| v.as_i64());
         if role != Some("tool") || !rowid.is_some_and(|r| r < reserve_floor_rowid) {
@@ -642,6 +644,8 @@ pub fn tool_mask_in_place(messages: &mut [Value], reserve_floor_rowid: i64, cfg:
         else {
             continue;
         };
+        let masked_content = labelled(call_label(messages, i), masked_content);
+        let msg = &mut messages[i];
         if let Some(obj) = msg.as_object_mut() {
             obj.insert("content".to_string(), json!(masked_content));
         }
@@ -1056,6 +1060,7 @@ fn mask_one(
     else {
         return false;
     };
+    let masked = labelled(call_label(out, idx), masked);
     if let Some(obj) = out[idx].as_object_mut() {
         obj.insert("content".to_string(), json!(masked));
     }
@@ -1069,78 +1074,33 @@ fn mask_one(
 /// Deterministic, bounded summary of files already read/inspected/written and
 /// key sandbox facts discovered earlier in the turn, so live-turn trimming
 /// does not cause small models to re-read the same inputs or re-probe WASM.
+///
+/// Each read keeps the part it covered (`lines 484-640`, `query "def x"`):
+/// a code review that lost its tool output used to see only "Already read:
+/// chain.py" and read the whole file again, 16 times in one chat.
 pub fn workspace_facts_note(messages: &[Value]) -> Option<String> {
-    let mut read_paths: Vec<String> = Vec::new();
+    let reads = read_ledger(messages, FACTS_READ_FILES);
     let mut written_paths: Vec<String> = Vec::new();
     let mut wasm_stdlib_note = false;
-    let push_unique = |list: &mut Vec<String>, s: &str, cap: usize| {
-        let s = s.trim();
-        if s.is_empty() || list.len() >= cap {
-            return;
-        }
-        // Keep only the basename or last 2 path segments so the note stays tiny.
-        let norm = s.replace('\\', "/");
-        let short = norm
-            .rsplit('/')
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("/");
-        if !list.iter().any(|x| x == &short) {
-            list.push(short);
-        }
-    };
     for msg in messages {
         match msg.get("role").and_then(Value::as_str) {
             Some("assistant") => {
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let name = tc
-                            .get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let raw_args = tc
-                            .get("function")
-                            .and_then(|f| f.get("arguments"))
-                            .unwrap_or(&Value::Null);
-                        let parsed;
-                        let args = match raw_args {
-                            Value::String(s) => {
-                                parsed = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-                                &parsed
-                            }
-                            other => other,
-                        };
-                        let path = args.get("path").and_then(Value::as_str);
-                        match name {
-                            "lean_excel_inspect"
-                            | "lean_excel_read_rows"
-                            | "lean_file_read"
-                            | "lean_word_read_text"
-                            | "lean_word_read_outline"
-                            | "lean_pdf_read_text"
-                            | "lean_pdf_read_outline" => {
-                                if let Some(p) = path {
-                                    if let Some(sh) = args.get("sheet").and_then(Value::as_str) {
-                                        let label = format!("{p} [{sh}]");
-                                        push_unique(&mut read_paths, &label, 8);
-                                    } else {
-                                        push_unique(&mut read_paths, p, 8);
-                                    }
-                                }
-                            }
-                            "lean_excel_write"
+                for (name, args) in assistant_calls(msg) {
+                    if matches!(
+                        name.as_str(),
+                        "lean_excel_write"
                             | "lean_word_write_doc"
                             | "lean_file_write"
-                            | "lean_file_append" => {
-                                if let Some(p) = path {
-                                    push_unique(&mut written_paths, p, 8);
-                                }
+                            | "lean_file_append"
+                    ) {
+                        if let Some(p) = args.get("path").and_then(Value::as_str) {
+                            let short = short_path(p);
+                            if !short.is_empty()
+                                && written_paths.len() < 8
+                                && !written_paths.contains(&short)
+                            {
+                                written_paths.push(short);
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -1160,8 +1120,10 @@ pub fn workspace_facts_note(messages: &[Value]) -> Option<String> {
         }
     }
     let mut parts: Vec<String> = Vec::new();
-    if !read_paths.is_empty() {
-        parts.push(format!("Already read/inspected: {}.", read_paths.join(", ")));
+    if let Some(r) = reads {
+        parts.push(format!(
+            "Already read (work from what you noted; re-read only a part not listed): {r}."
+        ));
     }
     if !written_paths.is_empty() {
         parts.push(format!("Already written: {}.", written_paths.join(", ")));
@@ -1173,6 +1135,171 @@ pub fn workspace_facts_note(messages: &[Value]) -> Option<String> {
         );
     }
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// How many files [`workspace_facts_note`] lists.
+const FACTS_READ_FILES: usize = 24;
+/// How many parts of one file a ledger entry lists before "and N more".
+const LEDGER_PARTS_PER_FILE: usize = 6;
+
+/// The tools whose reads the ledger records.
+const READ_TOOLS: &[&str] = &[
+    "lean_excel_inspect",
+    "lean_excel_read_rows",
+    "lean_file_read",
+    "lean_word_read_text",
+    "lean_word_read_outline",
+    "lean_pdf_read_text",
+    "lean_pdf_read_outline",
+    "lean_file_search",
+];
+
+/// A masked result headed by the call that produced it, so the model knows
+/// which read it already did without doing it again.
+fn labelled(label: Option<String>, masked: String) -> String {
+    match label {
+        Some(l) => format!("[{l}]\n{masked}"),
+        None => masked,
+    }
+}
+
+/// Every tool call of one assistant message, as (name, parsed arguments).
+fn assistant_calls(msg: &Value) -> Vec<(String, Value)> {
+    let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    tcs.iter()
+        .map(|tc| {
+            let f = tc.get("function");
+            let name = f
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args = match f.and_then(|f| f.get("arguments")) {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            (name, args)
+        })
+        .collect()
+}
+
+/// The last two segments of a path, `/`-separated, so a note stays small.
+fn short_path(p: &str) -> String {
+    let norm = p.trim().replace('\\', "/");
+    let segs: Vec<&str> = norm.rsplit('/').take(2).collect();
+    segs.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
+/// Which part of a file one read call covered, in words.
+fn read_part(name: &str, args: &Value) -> String {
+    let num = |k: &str| args.get(k).and_then(Value::as_i64);
+    if let Some(q) = args
+        .get("query")
+        .or_else(|| args.get("pattern"))
+        .and_then(Value::as_str)
+    {
+        let q: String = q.chars().take(40).collect();
+        return format!("search \"{q}\"");
+    }
+    if let Some(sh) = args.get("sheet").and_then(Value::as_str) {
+        return format!("sheet {sh}");
+    }
+    match (num("start_line"), num("end_line")) {
+        (Some(a), Some(b)) => format!("lines {a}-{b}"),
+        (Some(a), None) => format!("from line {a}"),
+        (None, Some(b)) => format!("lines 1-{b}"),
+        _ if name.ends_with("_outline") => "outline".to_string(),
+        _ => match (num("offset"), num("page")) {
+            (Some(o), _) => format!("from offset {o}"),
+            (_, Some(p)) => format!("page {p}"),
+            _ => "first page".to_string(),
+        },
+    }
+}
+
+/// The files the model read in `messages`, each with the parts it read:
+/// `core/chain.py (lines 1-220, lines 484-640), output/html.py (first page)`.
+/// At most `max_files` files, in the order first read; `None` when none.
+pub fn read_ledger(messages: &[Value], max_files: usize) -> Option<String> {
+    let mut files: Vec<(String, Vec<String>)> = Vec::new();
+    let mut more_files = 0usize;
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        for (name, args) in assistant_calls(msg) {
+            if !READ_TOOLS.contains(&name.as_str()) {
+                continue;
+            }
+            let Some(p) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+            else {
+                continue;
+            };
+            let short = short_path(p);
+            let part = read_part(&name, &args);
+            if let Some((_, parts)) = files.iter_mut().find(|(f, _)| *f == short) {
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
+            } else if files.len() < max_files {
+                files.push((short, vec![part]));
+            } else {
+                more_files += 1;
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut out = files
+        .iter()
+        .map(|(f, parts)| {
+            let shown = parts.len().min(LEDGER_PARTS_PER_FILE);
+            let mut list = parts[..shown].join(", ");
+            if parts.len() > shown {
+                list.push_str(&format!(", {} more", parts.len() - shown));
+            }
+            format!("{f} ({list})")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if more_files > 0 {
+        out.push_str(&format!("; and {more_files} more reads of other files"));
+    }
+    Some(out)
+}
+
+/// A short label for the call that produced the tool result at `idx`:
+/// `lean_file_read core/chain.py, lines 484-640`. Found by the result's
+/// `tool_call_id` among the assistant messages before it.
+fn call_label(messages: &[Value], idx: usize) -> Option<String> {
+    let id = messages[idx].get("tool_call_id").and_then(Value::as_str)?;
+    for msg in messages[..idx].iter().rev() {
+        let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(pos) = tcs
+            .iter()
+            .position(|tc| tc.get("id").and_then(Value::as_str) == Some(id))
+        else {
+            continue;
+        };
+        let (name, args) = assistant_calls(msg).into_iter().nth(pos)?;
+        return Some(match args.get("path").and_then(Value::as_str) {
+            Some(p) if READ_TOOLS.contains(&name.as_str()) => {
+                format!("{name} {}, {}", short_path(p), read_part(&name, &args))
+            }
+            Some(p) => format!("{name} {}", short_path(p)),
+            None => name,
+        });
+    }
+    None
 }
 
 /// Mask the tool output of `eligible` groups, oldest first, stopping once
@@ -1284,7 +1411,8 @@ pub fn shrink_live_turn_counted(
                 "role": "system",
                 "content": format!(
                     "[{} earlier steps of this turn were elided to stay within the \
-                     context window. Re-run a tool if you need its output again.{extra}]",
+                     context window. Work from what you noted; re-read only a part you still \
+                     need.{extra}]",
                     dropped.len(),
                 )
             });
@@ -1318,6 +1446,281 @@ pub fn shrink_live_turn_counted(
     }
 
     changed.then_some((out, current))
+}
+
+/// The most of the window one step's tool results may take together.
+pub const STEP_OUTPUT_MAX_SHARE: f64 = 0.25;
+/// What one step's results may always take, however full the turn is.
+pub const STEP_OUTPUT_MIN_SHARE: f64 = 0.10;
+
+/// How many tokens this step's tool results may add: the room left before the
+/// wrap-up reserve, kept between [`STEP_OUTPUT_MIN_SHARE`] and
+/// [`STEP_OUTPUT_MAX_SHARE`] of the window.
+pub fn step_output_budget(context_length: i32, projected_input: i32, reserve: i32) -> i32 {
+    let window = context_length.max(0) as f64;
+    let room = context_length
+        .saturating_sub(reserve)
+        .saturating_sub(projected_input)
+        .max(0) as f64;
+    room.clamp(window * STEP_OUTPUT_MIN_SHARE, window * STEP_OUTPUT_MAX_SHARE) as i32
+}
+
+/// Cut one step's tool results so together they fit `budget_tokens`.
+///
+/// A model that reads 40 files at once can carry a turn from half full to
+/// past the window in one step, before any shrink can run; a code review
+/// lost two answers that way. The budget is shared out evenly: results
+/// smaller than their share keep all of it, and what they leave goes to the
+/// bigger ones, which are cut at a line end with a note saying how to read the
+/// rest. `keep` marks results never cut (a specialist's report, the plan);
+/// they still count. Returns how many results were cut.
+pub fn fit_step_results(results: &mut [String], keep: &[bool], budget_tokens: i32) -> usize {
+    let sizes: Vec<i32> = results
+        .iter()
+        .map(|r| crate::agent::tokens::count_text_tokens(r))
+        .collect();
+    let total: i32 = sizes.iter().sum();
+    if total <= budget_tokens.max(0) {
+        return 0;
+    }
+    let fixed: i32 = sizes
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| **k)
+        .map(|(s, _)| *s)
+        .sum();
+    let mut open: Vec<usize> = (0..results.len())
+        .filter(|&i| !keep.get(i).copied().unwrap_or(false))
+        .collect();
+    let mut left = budget_tokens.saturating_sub(fixed).max(0);
+    // Water-filling: settle every result under the even share, then share
+    // what remains among the rest, until the share stops moving.
+    let share = loop {
+        if open.is_empty() {
+            return 0;
+        }
+        let share = left / open.len() as i32;
+        let (small, big): (Vec<usize>, Vec<usize>) =
+            open.iter().partition(|&&i| sizes[i] <= share);
+        if small.is_empty() {
+            break share;
+        }
+        left -= small.iter().map(|&i| sizes[i]).sum::<i32>();
+        open = big;
+    };
+    let n = results.len();
+    let mut cut = 0;
+    for i in open {
+        let r = &results[i];
+        let keep_bytes = (r.len() as f64 * (share.max(0) as f64 / sizes[i].max(1) as f64)) as usize;
+        let mut end = floor_char_boundary(r, keep_bytes.min(r.len()));
+        if let Some(nl) = r[..end].rfind('\n').filter(|&nl| nl > end / 2) {
+            end = nl;
+        }
+        let dropped = r.len() - end;
+        results[i] = format!(
+            "{}\n[...{dropped} more bytes cut: this step's {n} results together were more than \
+             the room left in the context window. Read the rest in smaller parts \
+             (start_line/end_line, or query to find a definition) and only if you need it.]",
+            &r[..end]
+        );
+        cut += 1;
+    }
+    cut
+}
+
+/// Rebuild a turn that no longer fits its window as the smallest request
+/// that can still answer, instead of ending the turn with an error.
+///
+/// Keeps the system prompt, the earlier exchanges' own words (user messages
+/// and the assistant's text, newest first while they fit), and this turn's
+/// request; this turn's tool output is replaced by one closing note holding
+/// the model's own interim notes, the specialist reports it collected, the
+/// files it read, and where it is in its plan. The note is tagged `wrapup`,
+/// like the wrap-up valve's, so the reply that follows ends the turn.
+/// Returns the messages and their token count.
+pub fn salvage_turn(
+    messages: &[Value],
+    budget_tokens: i32,
+    plan_position: Option<&str>,
+    instruction: &str,
+) -> (Vec<Value>, i32) {
+    let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_string);
+    let is_ephemeral = |m: &Value| m.get("_ephemeral").and_then(Value::as_bool) == Some(true);
+    let is_image_return = |m: &Value| {
+        m.get("content")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("Image(s) returned by the tool call"))
+    };
+    let anchor = messages
+        .iter()
+        .rposition(|m| role(m).as_deref() == Some("user") && !is_ephemeral(m) && !is_image_return(m))
+        .unwrap_or(messages.len());
+    let text_of = |m: &Value| -> Option<String> {
+        match m.get("content") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Array(parts)) => {
+                let t: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect();
+                (!t.is_empty()).then(|| t.join("\n"))
+            }
+            _ => None,
+        }
+    };
+
+    // This turn: the model's notes and the specialist reports.
+    let turn = if anchor < messages.len() { &messages[anchor + 1..] } else { &[][..] };
+    let mut notes: Vec<String> = Vec::new();
+    let mut reports: Vec<String> = Vec::new();
+    for (i, m) in turn.iter().enumerate() {
+        match role(m).as_deref() {
+            Some("assistant") => {
+                if let Some(t) = m.get("content").and_then(Value::as_str) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        notes.push(t.to_string());
+                    }
+                }
+            }
+            Some("tool") => {
+                let label = call_label(turn, i).unwrap_or_default();
+                if label.starts_with("await_specialists") || label.starts_with("call_specialist") {
+                    if let Some(t) = text_of(m) {
+                        reports.push(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let reads = read_ledger(turn, 60);
+
+    // Fixed part: system messages before the anchor, and the anchor.
+    let mut head: Vec<Value> = messages[..anchor.min(messages.len())]
+        .iter()
+        .filter(|m| role(m).as_deref() == Some("system"))
+        .cloned()
+        .collect();
+    let anchor_msg = messages.get(anchor).cloned();
+    let fixed_tokens: i32 = head.iter().map(count_message_tokens).sum::<i32>()
+        + anchor_msg.as_ref().map(count_message_tokens).unwrap_or(0);
+    // The closing note gets up to 60% of what is left, the history the rest.
+    let room = budget_tokens.saturating_sub(fixed_tokens).max(0);
+    let note_budget = room * 3 / 5;
+    let note = salvage_note(&notes, &reports, reads.as_deref(), plan_position, instruction, note_budget);
+    let note_msg = json!({
+        "role": "user",
+        "content": note,
+        "_ephemeral": true,
+        "_ephemeral_tag": "wrapup",
+    });
+    let mut used = fixed_tokens + count_message_tokens(&note_msg);
+
+    // Earlier exchanges, their words only, newest first while they fit.
+    let mut history: Vec<Value> = Vec::new();
+    for m in messages[..anchor.min(messages.len())].iter().rev() {
+        let r = role(m);
+        if !matches!(r.as_deref(), Some("user") | Some("assistant")) || is_ephemeral(m) {
+            continue;
+        }
+        let Some(t) = text_of(m) else { continue };
+        let mut kept = json!({ "role": r, "content": t });
+        // Its saved identity, so `save_messages` does not store it again.
+        for k in ["id", "rowid"] {
+            if let Some(v) = m.get(k) {
+                kept[k] = v.clone();
+            }
+        }
+        let n = count_message_tokens(&kept);
+        if used + n > budget_tokens {
+            break;
+        }
+        used += n;
+        history.push(kept);
+    }
+    history.reverse();
+    // A conversation may not open on the assistant's side.
+    while history.first().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
+        used -= count_message_tokens(&history[0]);
+        history.remove(0);
+    }
+    head.extend(history);
+    head.extend(anchor_msg);
+    head.push(note_msg);
+    (head, used)
+}
+
+/// The closing note of [`salvage_turn`], kept to `budget` tokens: the
+/// instruction, the plan and the read list always; then the notes and reports,
+/// the newest notes first, each report cut to its share.
+fn salvage_note(
+    notes: &[String],
+    reports: &[String],
+    reads: Option<&str>,
+    plan: Option<&str>,
+    instruction: &str,
+    budget: i32,
+) -> String {
+    use crate::agent::tokens::count_text_tokens;
+    let mut tail = String::new();
+    if let Some(r) = reads {
+        tail.push_str(&format!("\n\nFiles you read this turn: {r}."));
+    }
+    if let Some(p) = plan {
+        tail.push_str(&format!("\n\n{p}"));
+    }
+    tail.push_str(&format!("\n\n{instruction}]"));
+    let opening = "[System: This turn's tool output no longer fits the context window, so \
+                   it has been set aside.";
+    let mut left = budget
+        .saturating_sub(count_text_tokens(opening))
+        .saturating_sub(count_text_tokens(&tail))
+        .max(0);
+    let mut body = String::new();
+    if !reports.is_empty() {
+        let each = (left / 2) / reports.len() as i32;
+        body.push_str("\n\nReports from the specialists you asked:");
+        for r in reports {
+            let cut = cut_to_tokens(r, each);
+            left -= count_text_tokens(&cut);
+            body.push_str("\n\n");
+            body.push_str(&cut);
+        }
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for n in notes.iter().rev() {
+        let t = count_text_tokens(n) + 2;
+        if t > left {
+            break;
+        }
+        left -= t;
+        kept.push(n);
+    }
+    if !kept.is_empty() {
+        kept.reverse();
+        body.push_str("\n\nYour own notes this turn, in order:\n- ");
+        body.push_str(&kept.join("\n- "));
+    }
+    format!("{opening}{body}{tail}")
+}
+
+/// `text` cut to about `tokens` tokens at a line end, marked when cut.
+fn cut_to_tokens(text: &str, tokens: i32) -> String {
+    let have = crate::agent::tokens::count_text_tokens(text);
+    if have <= tokens {
+        return text.to_string();
+    }
+    let keep = (text.len() as f64 * tokens.max(0) as f64 / have.max(1) as f64) as usize;
+    let mut end = floor_char_boundary(text, keep.min(text.len()));
+    if let Some(nl) = text[..end].rfind('\n').filter(|&nl| nl > end / 2) {
+        end = nl;
+    }
+    format!("{}\n[...cut for room]", &text[..end])
 }
 
 #[derive(Debug, Clone)]
@@ -2519,7 +2922,7 @@ mod tests {
         );
         // Long message masked
         let masked_content = masked[1].get("content").and_then(|v| v.as_str()).unwrap();
-        assert!(masked_content.contains("elided"));
+        assert!(masked_content.contains("bytes set aside"));
     }
 
     #[test]
@@ -2826,5 +3229,133 @@ mod tests {
             stored_content_as_text("not json", Some("blocks")),
             "not json"
         );
+    }
+}
+
+#[cfg(test)]
+mod step_and_salvage_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_call(id: &str, path: &str, args: Value) -> Value {
+        let mut a = args;
+        a["path"] = json!(path);
+        json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": id, "type": "function",
+            "function": {"name": "lean_file_read", "arguments": a.to_string()}
+        }]})
+    }
+
+    fn result(id: &str, text: &str) -> Value {
+        json!({"role": "tool", "tool_call_id": id, "content": text})
+    }
+
+    #[test]
+    fn the_ledger_names_each_part_read_and_does_not_repeat_one() {
+        let msgs = vec![
+            read_call("a", "C:\\proj\\core\\chain.py", json!({"start_line": 1, "end_line": 220})),
+            read_call("b", "C:\\proj\\core\\chain.py", json!({"start_line": 484, "end_line": 640})),
+            read_call("c", "C:\\proj\\core\\chain.py", json!({"start_line": 1, "end_line": 220})),
+            read_call("d", "C:\\proj\\output\\html.py", json!({"query": "def render"})),
+            read_call("e", "C:\\proj\\output\\writer.py", json!({})),
+        ];
+        let l = read_ledger(&msgs, 10).unwrap();
+        assert_eq!(
+            l,
+            "core/chain.py (lines 1-220, lines 484-640); output/html.py (search \"def render\"); \
+             output/writer.py (first page)"
+        );
+        assert!(read_ledger(&msgs, 1).unwrap().ends_with("and 2 more reads of other files"));
+    }
+
+    #[test]
+    fn a_masked_result_is_headed_by_the_read_that_made_it() {
+        let big = "x\n".repeat(4000);
+        let mut msgs = vec![
+            json!({"role": "user", "content": "review"}),
+            read_call("a", "src/chain.py", json!({"start_line": 10, "end_line": 900})),
+            result("a", &big),
+            read_call("b", "src/html.py", json!({})),
+            result("b", "small"),
+            read_call("c", "src/w.py", json!({})),
+            result("c", "small"),
+        ];
+        let cfg = TokenManagementConfig::default();
+        let (out, _) = mask_live_turn_counted(&msgs, 200, &cfg).unwrap();
+        let masked = out[2]["content"].as_str().unwrap();
+        assert!(masked.starts_with("[lean_file_read src/chain.py, lines 10-900]\n"), "{masked}");
+        assert!(masked.contains("You have read this"));
+        // The builder's mask labels the same way.
+        msgs[2]["rowid"] = json!(1);
+        tool_mask_in_place(&mut msgs, 99, &cfg);
+        assert!(msgs[2]["content"].as_str().unwrap().starts_with("[lean_file_read src/chain.py"));
+    }
+
+    #[test]
+    fn the_step_budget_stays_between_its_shares() {
+        assert_eq!(step_output_budget(100_000, 0, 10_000), 25_000);
+        assert_eq!(step_output_budget(100_000, 80_000, 10_000), 10_000);
+        assert_eq!(step_output_budget(100_000, 70_000, 10_000), 20_000);
+    }
+
+    #[test]
+    fn a_step_too_big_for_its_budget_cuts_the_big_results_only() {
+        let big = "line of code here\n".repeat(3000);
+        let mut results = vec![big.clone(), "short".to_string(), big.clone(), big];
+        let keep = vec![false, false, false, true];
+        let before = count_text_tokens(&results[3]);
+        let budget = before + 4000;
+        let cut = fit_step_results(&mut results, &keep, budget);
+        assert_eq!(cut, 2);
+        assert_eq!(results[1], "short");
+        assert_eq!(count_text_tokens(&results[3]), before, "a kept result is never cut");
+        assert!(results[0].contains("more bytes cut"));
+        let total: i32 = results.iter().map(|r| count_text_tokens(r)).sum();
+        assert!(total <= budget + 300, "{total} vs {budget}");
+        // Under budget: nothing changes.
+        let mut small = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(fit_step_results(&mut small, &[false, false], 1000), 0);
+    }
+
+    #[test]
+    fn a_salvaged_turn_keeps_the_notes_reports_and_request_and_fits() {
+        let page = "def f():\n    pass\n".repeat(5000);
+        let msgs = vec![
+            json!({"role": "system", "content": "persona"}),
+            json!({"role": "user", "content": "earlier question", "id": "u1", "rowid": 1}),
+            json!({"role": "assistant", "content": "earlier answer", "id": "a1", "rowid": 2}),
+            json!({"role": "user", "content": "review the pipeline", "id": "u2", "rowid": 3}),
+            json!({"role": "assistant", "content": "Tracing the chain first.", "tool_calls": [
+                {"id": "s", "type": "function", "function": {"name": "await_specialists", "arguments": "{}"}},
+                {"id": "r", "type": "function", "function": {"name": "lean_file_read",
+                    "arguments": "{\"path\": \"core/chain.py\", \"start_line\": 1, \"end_line\": 400}"}}
+            ]}),
+            result("s", "REPORT: heading levels are dropped at the adapter"),
+            result("r", &page),
+            json!({"role": "assistant", "content": "Two structural losses are clear.", "tool_calls": [
+                {"id": "r2", "type": "function", "function": {"name": "lean_file_read",
+                    "arguments": "{\"path\": \"output/html.py\"}"}}
+            ]}),
+            result("r2", &page),
+        ];
+        let (out, n) = salvage_turn(&msgs, 2_000, Some("Plan: step 3 of 4"), "Answer now.");
+        assert!(n <= 2_000, "{n}");
+        assert_eq!(out.iter().filter(|m| m["role"] == "tool").count(), 0);
+        let note = out.last().unwrap();
+        assert_eq!(note["_ephemeral_tag"], "wrapup");
+        let t = note["content"].as_str().unwrap();
+        for want in [
+            "Tracing the chain first.",
+            "Two structural losses are clear.",
+            "heading levels are dropped",
+            "core/chain.py (lines 1-400)",
+            "Plan: step 3 of 4",
+            "Answer now.",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in {t}");
+        }
+        assert_eq!(out[0]["content"], "persona");
+        assert_eq!(out[out.len() - 2]["content"], "review the pipeline");
+        assert!(out.iter().any(|m| m["content"] == "earlier answer" && m["id"] == "a1"));
     }
 }

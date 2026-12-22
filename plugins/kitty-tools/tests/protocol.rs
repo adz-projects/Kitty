@@ -48,6 +48,7 @@ const ALWAYS_ON_TOOLS: &[&str] = &[
     "lean_file_read",
     "lean_file_replace_lines",
     "lean_file_replace_str",
+    "lean_file_search",
     "lean_file_write",
     "lean_office_check",
     "lean_pdf_read_outline",

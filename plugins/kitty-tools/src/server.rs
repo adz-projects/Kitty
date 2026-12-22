@@ -323,6 +323,25 @@ pub struct AnalyzeWorkspaceRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileSearchRequest {
+    /// The text to find, as written (or a regular expression with `regex`).
+    pub pattern: String,
+    /// Folder (or one file) to search. Omit for the chat's folder; a relative
+    /// path is taken from the chat's folder.
+    pub path: Option<String>,
+    /// Only files whose name matches, e.g. `*.py` or `*.{ts,tsx}`.
+    pub glob: Option<String>,
+    /// Treat `pattern` as a regular expression (`a|b` for either).
+    #[serde(default)]
+    pub regex: bool,
+    /// Match case exactly. Off by default.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Most matches to return (default 80, at most 400).
+    pub max_results: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FileReadRequest {
     /// Path of the file to read. A relative path is taken from the chat's
     /// folder.
@@ -1077,7 +1096,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_doc_search",
-        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet (open it first with lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline), or searching many files at once (lean_shell with the search command listed in its description).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
+        description = "Use for: finding `query` anywhere in a document one of the readers already opened: the matching pages, paragraphs or lines with their positions.\nNot for: a file no reader has opened yet (open it first with lean_file_read, lean_word_read_text, lean_pdf_read_text or lean_pdf_read_outline), or searching many files at once (lean_file_search).\nHow: pass the reader's document_id and `query`, then read around a match with lean_doc_read_chunk."
     )]
     pub async fn doc_search(&self, Parameters(req): Parameters<DocSearchRequest>) -> String {
         offload(move || guarded(move || {
@@ -1403,7 +1422,7 @@ impl KittyToolsServer {
 
     #[tool(
         name = "lean_analyze_workspace",
-        description = "Use for: seeing which files and folders a folder holds before reading anything, or a file's details.\nNot for: reading what a file says (lean_file_read, lean_word_read_text, lean_pdf_read_text, lean_excel_inspect — group \"office\" for the last three) or searching inside files (lean_shell with the search command listed in its description).\nHow: pass `path`, or omit it for the chat's folder."
+        description = "Use for: seeing which files and folders a folder holds before reading anything, or a file's details.\nNot for: reading what a file says (lean_file_read, lean_word_read_text, lean_pdf_read_text, lean_excel_inspect — group \"office\" for the last three) or searching inside files (lean_file_search).\nHow: pass `path`, or omit it for the chat's folder."
     )]
     pub async fn analyze_workspace(
         &self,
@@ -1421,8 +1440,28 @@ impl KittyToolsServer {
     }
 
     #[tool(
+        name = "lean_file_search",
+        description = "Use for: finding where text appears across a folder's files (a function's definition and its callers, a setting, an error message): each match as path:line: text.\nNot for: reading a file (lean_file_read), searching one document a reader opened (lean_doc_search), or listing a folder (lean_analyze_workspace).\nHow: pass `pattern` and the folder as `path`; narrow with `glob` (*.py); set `regex` for a|b. Then read around a match with lean_file_read start_line/end_line."
+    )]
+    pub async fn file_search(&self, Parameters(req): Parameters<FileSearchRequest>) -> String {
+        offload(move || {
+            guarded(move || {
+                tools::search::file_search(
+                    &req.pattern,
+                    req.path.as_deref(),
+                    req.glob.as_deref(),
+                    req.regex,
+                    req.case_sensitive,
+                    req.max_results,
+                )
+            })
+        })
+        .await
+    }
+
+    #[tool(
         name = "lean_file_read",
-        description = "Use for: reading or inspecting a text file (code, Markdown, CSV rows, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`.\nNot for: PDFs (lean_pdf_read_text), Word files (lean_word_read_text), spreadsheets (lean_excel_inspect + lean_excel_read_rows), images (lean_read_image), or summing/filtering CSV data with code (execute_math_python).\nHow: read the first page, then continue with lean_doc_read_chunk by the reply's document_id; the line numbers are the ones lean_file_replace_lines takes."
+        description = "Use for: reading or inspecting a text file (code, Markdown, CSV rows, logs, JSON and the like) as numbered lines, a page at a time, or only the lines containing `query`.\nNot for: PDFs (lean_pdf_read_text), Word files (lean_word_read_text), spreadsheets (lean_excel_inspect + lean_excel_read_rows), images (lean_read_image), or summing/filtering CSV data with code (execute_math_python).\nHow: to find a definition or a setting, search first (`query` here, or lean_file_search across a folder) and read start_line/end_line around the match rather than whole files; one read serves at most 300 lines. Continue with lean_doc_read_chunk by the reply's document_id; the line numbers are the ones lean_file_replace_lines takes."
     )]
     pub async fn file_read(&self, Parameters(req): Parameters<FileReadRequest>) -> String {
         offload(move || {

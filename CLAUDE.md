@@ -155,8 +155,10 @@ binaries still match their source (CI runs it). Full detail in
 - **`kitty-tools`** — MCP server registered in the engine's own
   `/api/mcp/servers`, not spawned by Kitty (Kitty keeps the registration's
   command path and `enabled` flag in sync with Settings:
-  `bigtiny::mcp::ensure_builtin_servers`). **20 tools on desktop, 19 on
-  Android** (no `lean_shell` there): workspace, 5 file, 3
+  `bigtiny::mcp::ensure_builtin_servers`). **21 tools on desktop, 20 on
+  Android** (no `lean_shell` there): workspace, 5 file, the folder search
+  (`lean_file_search`: text across a folder's files, `path:line: text` per
+  match, the same on both platforms), 3
   Word, 3 Excel, 2 PDF, the office check, image reading, the download list (`lean_cache_list`:
   each download's path and source URL), 2 document-handle, shell — on by
   default, since they are what makes small models usable as agents — plus
@@ -445,7 +447,18 @@ engine-managed) and why mixing them is a bug.
   dedup and the timeline, and the plan supplies the task state. When a
   turn reaches the context reserve, the engine first masks and drops the
   turn's older tool output (`compaction::shrink_live_turn`) and ends the
-  turn only if that does not free enough room.
+  turn only if that does not free enough room. A masked result is headed by
+  the call that made it (`lean_file_read core/chain.py, lines 484-640`) and
+  the trim notes list every part read, so the model does not read it
+  again. One step's tool results may add at most a quarter of the window
+  (at least a tenth; `compaction::fit_step_results`, which cuts the biggest
+  at a line end and says how to read the rest), and a turn that still
+  cannot fit, by our count or the provider's, is rebuilt from the model's
+  own notes, the specialist reports and the list of files read for one
+  last answer with no tools (`compaction::salvage_turn`), never ended with
+  nothing. `lean_file_read` serves at most 300 lines and 24 KB a read, and
+  a search that finds nothing (`findstr`/`grep`/`rg` exit 1) is "no
+  matches", with findstr's syntax when it looks misused.
 - **Scheduling in chat** (`bigtiny/schedule.rs`, `commands/schedule.rs`,
   `lib/schedule.ts`, `SchedulePrompt`; engine
   `BigTinyV2/daemon/src/schedule_draft/`). A message starting
