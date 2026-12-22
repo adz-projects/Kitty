@@ -347,6 +347,23 @@ impl PluginHost {
     }
 }
 
+/// Signal a sweep to stop, give it a moment to finish what it is writing,
+/// then abort it. Aborted straight after the signal (as before), it never got
+/// that chance. A learn pass writes in one transaction, so even an abort
+/// mid-pass leaves nothing half-written.
+async fn stop_sweep(
+    shutdown: tokio::sync::watch::Sender<bool>,
+    mut background: tokio::task::JoinHandle<()>,
+) {
+    let _ = shutdown.send(true);
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut background)
+        .await
+        .is_err()
+    {
+        background.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,22 +487,5 @@ mod tests {
         let (host, _pool) = host(dir.path(), true).await;
         host.close("never-opened").await;
         assert_eq!(host.open_instances().await, 0);
-    }
-}
-
-/// Signal a sweep to stop, give it a moment to finish what it is writing,
-/// then abort it. Aborted straight after the signal (as before), it never got
-/// that chance. A learn pass writes in one transaction, so even an abort
-/// mid-pass leaves nothing half-written.
-async fn stop_sweep(
-    shutdown: tokio::sync::watch::Sender<bool>,
-    mut background: tokio::task::JoinHandle<()>,
-) {
-    let _ = shutdown.send(true);
-    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut background)
-        .await
-        .is_err()
-    {
-        background.abort();
     }
 }

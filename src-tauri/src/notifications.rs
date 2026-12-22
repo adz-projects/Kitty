@@ -288,12 +288,8 @@ static LIVE_CLICK_TRACKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 #[cfg(windows)]
 fn spawn_click_tracker(wait: impl FnOnce() + Send + 'static) {
     use std::sync::atomic::Ordering;
-    let admitted = LIVE_CLICK_TRACKERS
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < MAX_CLICK_TRACKER_THREADS).then_some(n + 1)
-        })
-        .is_ok();
-    if !admitted {
+    if LIVE_CLICK_TRACKERS.fetch_add(1, Ordering::SeqCst) >= MAX_CLICK_TRACKER_THREADS {
+        LIVE_CLICK_TRACKERS.fetch_sub(1, Ordering::SeqCst);
         tracing::warn!(
             "too many unclicked toasts already awaiting a click ({MAX_CLICK_TRACKER_THREADS}); \
              this toast will show without click-to-focus"

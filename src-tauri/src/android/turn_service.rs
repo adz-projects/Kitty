@@ -36,9 +36,14 @@ pub fn acquire() {
 
 /// Release one refcounted hold on the background TurnService.
 pub fn release() {
-    let prev = ACTIVE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
-    if prev == Ok(1) {
-        stop();
+    // Never below zero: `reset_all` may have cleared this hold already.
+    let mut held = ACTIVE.load(Ordering::SeqCst);
+    while held > 0 {
+        match ACTIVE.compare_exchange(held, held - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(1) => return stop(),
+            Ok(_) => return,
+            Err(now) => held = now,
+        }
     }
 }
 

@@ -2340,6 +2340,9 @@ mod tests {
         for p in [
             "C:/chat/outputs/cr_wiley.json",
             "outputs/sources/page-1.md",
+            "C:/chat/Outputs/paper.pdf",
+            // A backslash separates folders only on Windows.
+            #[cfg(windows)]
             "C:\\chat\\Outputs\\paper.pdf",
         ] {
             let note = saved_in_outputs_note(Path::new(p)).unwrap();

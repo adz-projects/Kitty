@@ -45,6 +45,7 @@ fn fake_exe() -> PathBuf {
 }
 
 /// A fresh directory holding only what the test puts there.
+#[cfg(windows)]
 fn scratch_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("bt2-stdio-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
