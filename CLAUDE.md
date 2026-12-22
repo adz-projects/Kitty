@@ -265,7 +265,12 @@ binaries still match their source (CI runs it). Full detail in
   `(path, len, mtime)` and returns a `document_id`; `lean_doc_read_chunk` and
   `lean_doc_search` read the rest of that extraction without re-parsing the
   source. The id derives from the fingerprint, so an unchanged file keeps its
-  handle and an edited one can never be served a stale extraction.
+  handle and an edited one can never be served a stale extraction. A `query`
+  returns at most 8 short passages with their positions, rare words first
+  (`query_filter.rs`, copied in kitty-web), and only a message on a miss. A
+  PDF or Word read without a range stops at about 13 full pages of text
+  (`doc_store::READ_TEXT_CHARS`), counted without whitespace; a range reads
+  up to 80 KB.
 
   The file edits (`plugins/kitty-doc/src/tools/fs.rs`, review in
   `docs/file-tools-review.md`) hold a per-file lock from read to write
@@ -310,7 +315,9 @@ binaries still match their source (CI runs it). Full detail in
   embedded data (framework state, JSON-LD, `<noscript>`; `embedded.rs`), then
   its AMP / WordPress REST / feed version, then — for a block, an error page
   or a dead site, never a paywall or login — the Wayback Machine's snapshot,
-  labelled with its date (`alternates.rs`). All of it runs inside one ~27 s
+  labelled with its date (`alternates.rs`). A busy site is asked once more
+  first, and a read that still fails returns what the chat's own searches hold:
+  the engine's excerpt of the page and other results to read. All of it runs inside one ~27 s
   budget so the call stays under the engine's tool timeout; the page itself
   gets 15 s to start answering. The fetch offers HTTP/2 (retrying HTTP/1.1
   when that fails outright), keeps a cookie jar for the one call, follows a
@@ -322,8 +329,9 @@ binaries still match their source (CI runs it). Full detail in
   `lean_web_find_document` searches for a gated report by title as a file.
   No headless browser: a page that only renders client-side from an API it
   calls at runtime still comes back `SCRAPE_EMPTY`.
-- **`kitty-wasm`** — same pattern. 3 tools running Python or any WASI module
-  in a wasmtime sandbox with time/memory ceilings, no network, and no
+- **`kitty-wasm`** — same pattern. One tool running Python (two more, for any
+  WASI module and the interpreter's status, are built but not offered) in a
+  wasmtime sandbox with time/memory ceilings, no network, and no
   filesystem beyond explicit mounts. Python gets the chat's folder at `/work`
   (the engine fills in `workspace` with the session's working directory, and
   refuses one outside the session's folders: `agent/sandbox.rs`,
@@ -538,7 +546,9 @@ engine-managed) and why mixing them is a bug.
   `systemone`) the engine asks yes/no questions, per app; set up at the foot of
   Settings → Helper Models. Kitty ships four individually switched uses, all
   measured on real chats: per-chat tool gating that only grows while the
-  prompt cache is warm (`agent/tool_gate.rs`, `prompt_determinism.md`),
+  prompt cache is warm, and not even that on a server measured to re-read
+  slowly, where a group's tools are called through `use_tool`
+  (`agent/tool_gate.rs`, `provider/cache_cost.rs`, `prompt_determinism.md`),
   kitty-web's page check, the memorabilia ingest gate, and the shell screen (a
   second opinion before Kitty auto-approves a shell command; escalation only).
   The engine also supports search re-rank, a learn gate, recall relevance and

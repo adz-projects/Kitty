@@ -12,6 +12,40 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.7.0 ↔ BigTiny 3.1.0
+
+Same API (3), new fields only. The engine is **3.1.0**, the tool plugins
+**2.1.0**, the app **1.7.0**. A performance pass, from `docs/PERFORMANCE_REVIEW.md`; the caching
+rules are in `BigTinyV2/prompt_determinism.md`, the usage fields in `API.md`.
+
+- **Provider facts relied on.** Claude caches only what `cache_control` marks,
+  at most 4 marks, and refuses a returned thinking block whose earlier
+  messages changed unless sent the beta header
+  `thinking-binding-controls-2026-08-01` with `prefix_mismatch_behavior:
+  "drop_block"`. OpenRouter needs the marks for Claude and Qwen, routes by
+  `session_id`, and reports the charge in `usage.cost`
+  (`cost_details.upstream_inference_cost` beside it for the user's own key).
+- **Prices and windows** come from OpenRouter's catalog for hosted cards
+  (`CATALOG_FORMAT` 2 adds the cached prices). A server the user runs gets
+  neither: its window is asked of the server at start-up.
+- **Token counts** are corrected per model from what replies report
+  (`agent/calibration.rs`); every budget is still counted in our own tokens.
+- **Migrations** 043 (`messages.reasoning_blocks`), 044 (`llm_usage`, which
+  takes over `metadata.usage`) and 045 (`sessions.workspace_snapshot`). An
+  older engine will not start on a database they have run on.
+- **A document query returns passages** (`query_filter.rs`): at most 8 of a
+  few lines each (30 lines of a text file), about 10 KB, each with its page,
+  paragraph or line; nothing but a message on a miss.
+- **A PDF or Word read without a range** stops at about 34,000 characters of
+  text, whitespace not counted (about 13 full pages), or runs on to the end
+  when little is left. A page range or `limit` reads up to 80 KB.
+- **`wasm_run_module` and `wasm_guest_status` are no longer offered**; their
+  code stays. `execute_math_python` installs the interpreter with `install`.
+- **A failed page read** retries a busy site once, tries the address without
+  stray punctuation or tracking parameters, asks the archive for its latest
+  capture when its index names none, and otherwise returns `search_excerpt`
+  and `other_results` from the chat's own searches.
+
 ## Kitty 1.6.1 ↔ BigTiny 3.0.1
 
 Same API (3). The engine is **3.0.1**, the tool plugins **2.0.1**, the app

@@ -19,7 +19,7 @@ still a Python script only because it owns the target-triple naming convention
 | `memorabilia_rust` | **Not a binary.** Factual memory, linked into the engine the same way; `memorabilia_search`/`memorabilia_read_item` | — (linked, not spawned) |
 | `kitty-tools` | MCP server, 26 tools (24 on Android, which has no `lean_shell`/`lean_shell_ro`): workspace, 5 file, 3 Word, 2 Excel, 2 PDF, image reading, 4 scratchpad, 4 cache, 2 document-handle (`lean_doc_read_chunk`/`lean_doc_search`, reading the extract-once cache in `src/doc_store.rs`), shell — plus 4 visualization tools (table, SVG, chart, Mermaid) behind their own toggle. No network access | the engine, registered via `src-tauri/src/bigtiny/mcp.rs` |
 | `kitty-web` | MCP server, 4 tools: `lean_web_search`, `lean_web_search_read_chunk`, `lean_web_scrape`, `lean_web_find_document`. Firecrawl's search with Wikipedia key-free (or with a Firecrawl key); Brave preferred per query when a key is configured; DuckDuckGo and Bing as a relevance-checked last resort | the engine, same registration path |
-| `kitty-wasm` | MCP server, 3 tools: `execute_math_python`, `wasm_run_module`, `wasm_guest_status`. wasmtime + WASI, no network, no filesystem beyond explicit mounts, enforced time/memory ceilings | the engine, same registration path |
+| `kitty-wasm` | MCP server, 1 tool: `execute_math_python` (`wasm_run_module` and `wasm_guest_status` are built but not offered). wasmtime + WASI, no network, no filesystem beyond explicit mounts, enforced time/memory ceilings | the engine, same registration path |
 
 `build.py` also builds the engine itself (`BigTinyV2/daemon`, target
 `bigtiny`), which Kitty attaches to on desktop and links in on Android.

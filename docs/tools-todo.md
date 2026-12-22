@@ -147,6 +147,7 @@ search was called 2,308 times and file reads 264.
    searches once the chat has been idle for 24 hours, and a read of a cleared file names the URL to fetch
    again.
 3. Take `wasm_run_module` and `wasm_guest_status` out of the tool list too (about 400 tokens).
+   **Done 2026-12-21.**
 4. When `execute_math_python` fails to find a file, say that files are reached by passing `workspace` and
    opening them under `/work`. Done with item 1.
 5. Consider shipping openpyxl (pure Python, MIT) in the sandbox's `site-packages`, so a model can read a
