@@ -313,6 +313,8 @@ pub(crate) async fn install_handle(app: &AppHandle, handle: crate::state::Daemon
     }
     // Which setups read images, before the user reaches for an attach button.
     crate::bigtiny::vision::spawn_discover_all(app);
+    // And how much each one can read, where that is still unknown.
+    crate::bigtiny::context_window::spawn_discover_missing(app);
     // Self-heal the bundled plugins' MCP-server registrations (command path
     // across an update/reinstall, enabled state matching Settings) —
     // deferred to the background if the daemon's own startup probe hasn't

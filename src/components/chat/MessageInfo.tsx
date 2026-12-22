@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { Message } from '@/stores/chatStore';
+import { useChatStore, type Message } from '@/stores/chatStore';
+import { ipc } from '@/lib/ipc';
+import type { ChatUsage } from '@/lib/types';
 import { usePopoverPosition } from '@/lib/usePopoverPosition';
 
 /** `inputTokens` is normalized (bigtiny_rust's `usage_map_from_anthropic`) to
@@ -22,6 +24,49 @@ export function formatCacheHitRate(message: Message): string {
   if (!(total > 0)) return `${parts.join(', ')} (n/a total)`;
   const pct = Math.round((read / total) * 100);
   return `${pct}% hit rate (${parts.join(', ')} of ${total})`;
+}
+
+/** A dollar amount at a useful precision: four places below a dollar. */
+function dollars(usd: number): string {
+  return `$${usd.toFixed(usd >= 1 ? 2 : 4)}`;
+}
+
+/** The whole chat in one line: its calls, how much of what they read came from
+    the cache, and what they cost. Leaves out what nobody reported. */
+export function formatChatUsage(u: ChatUsage): string {
+  const parts = [`${u.calls} model ${u.calls === 1 ? 'call' : 'calls'}`];
+  if (u.cache_reported_prompt_tokens > 0) {
+    const pct = Math.round((u.cache_read_tokens / u.cache_reported_prompt_tokens) * 100);
+    parts.push(`${pct}% of input from cache`);
+  }
+  if (u.unpriced_calls < u.calls) {
+    parts.push(`${u.estimated_calls > 0 ? 'about ' : ''}${dollars(u.cost_usd)}`);
+    if (u.unpriced_calls > 0) parts.push(`${u.unpriced_calls} with no known price`);
+  }
+  return parts.join(' · ');
+}
+
+/** The chat's totals, read when the popover opens. */
+function ChatTotals() {
+  const sessionId = useChatStore((s) => s.sessionId);
+  const [usage, setUsage] = useState<ChatUsage | null>(null);
+  useEffect(() => {
+    if (!sessionId) return;
+    let live = true;
+    ipc
+      .chatUsage(sessionId)
+      .then((u) => live && setUsage(u))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [sessionId]);
+  if (!usage || usage.calls === 0) return null;
+  return (
+    <div>
+      <span className="muted">This chat:</span> {formatChatUsage(usage)}
+    </div>
+  );
 }
 
 /** Hover-revealed info button (Round-4) for an assistant message: model,
@@ -107,6 +152,7 @@ export function MessageInfo({ message }: { message: Message }) {
                 {message.tokensPerSecond.toFixed(1)} tok/s
               </div>
             )}
+            <ChatTotals />
           </div>,
           document.body
         )}

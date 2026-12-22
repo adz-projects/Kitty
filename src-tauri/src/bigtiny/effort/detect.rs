@@ -773,6 +773,8 @@ mod tests {
             context_length: None,
             pricing_prompt: None,
             pricing_completion: None,
+            pricing_cache_read: None,
+            pricing_cache_write: None,
             intelligence_index: None,
             coding_index: None,
             agentic_index: None,

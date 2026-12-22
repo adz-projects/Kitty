@@ -180,6 +180,35 @@ pub(crate) fn provider_body(
     let capability_rank = entry
         .and_then(|e| e.agentic_index.or(e.coding_index).or(e.intelligence_index))
         .map(|rank| rank.clamp(0.0, 100.0) as i32);
+    // The catalog describes a hosted model, never a server the user runs.
+    let hosted_entry = entry.filter(|_| {
+        crate::config::providers::catalog_window_applies(&profile.provider_type, &profile.base_url)
+    });
+    // A card never chatted with (a specialist's, a schedule's) has had no
+    // first turn to detect its window on, and the engine reads "unset" as 64k.
+    let context_length = profile.context_length.or_else(|| {
+        hosted_entry
+            .and_then(|e| e.context_length)
+            .and_then(crate::bigtiny::context_window::plausible)
+    });
+    // What the engine prices a call with when the service does not report its
+    // cost itself. $ per token.
+    let pricing = hosted_entry
+        .filter(|e| e.pricing_prompt.is_some() && e.pricing_completion.is_some())
+        .map(|e| {
+            json!({
+                "prompt": e.pricing_prompt,
+                "completion": e.pricing_completion,
+                "cache_read": e.pricing_cache_read,
+                "cache_write": e.pricing_cache_write,
+            })
+        });
+    // Only a known "no": the user's mark and Claude win over the catalog.
+    let model = profile.models.first().map(String::as_str).unwrap_or("");
+    let vision = (entry.and_then(|e| e.accepts_images) == Some(false)
+        && profile.provider_type != "anthropic"
+        && !profile.vision_models.iter().any(|m| m == model))
+    .then_some(false);
     let config = json!({
         "model": profile.models.first(),
         // `provider_type` is BigTiny's wire-format column (`openai_compat` |
@@ -196,7 +225,9 @@ pub(crate) fn provider_body(
         "presence_penalty": profile.presence_penalty,
         "frequency_penalty": profile.frequency_penalty,
         "max_tokens": profile.max_tokens,
-        "context_length": profile.context_length,
+        "context_length": context_length,
+        "pricing": pricing,
+        "vision": vision,
         "parallel_slots": profile.parallel_slots,
         "subagent_role": profile.subagent_role.as_deref().filter(|r| !r.is_empty()),
         "cost_tier": cost_tier,
@@ -409,6 +440,46 @@ pub async fn set_session_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hosted card with no window of its own takes the catalog's, and its
+    /// prices; a server the user runs takes neither.
+    #[test]
+    fn a_hosted_card_takes_its_window_and_prices_from_the_catalog() {
+        let entry: crate::openrouter::catalog::OpenRouterCatalogEntry =
+            serde_json::from_value(json!({
+                "id": "qwen/qwen3.8-flash", "name": "Qwen3.8 Flash", "context_length": 1_000_000,
+                "pricing_prompt": 1e-7, "pricing_completion": 4e-7, "pricing_cache_read": 1e-8,
+                "accepts_images": false,
+            }))
+            .unwrap();
+        let catalog = crate::openrouter::catalog::OpenRouterCatalog {
+            fetched_at: 0,
+            format: 2,
+            entries: vec![entry],
+        };
+        let mut p = profile(
+            "custom_openai",
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        );
+        p.models = vec!["qwen3.8-flash".into()];
+        let config = provider_body(&p, Some(&catalog), None).config;
+        assert_eq!(config["context_length"], 1_000_000);
+        assert_eq!(config["pricing"]["cache_read"], 1e-8);
+        assert_eq!(config["vision"], false);
+        p.vision_models = vec!["qwen3.8-flash".into()];
+        let config = provider_body(&p, Some(&catalog), None).config;
+        assert_eq!(config["vision"], Value::Null, "the user marked it");
+
+        p.context_length = Some(32_768);
+        let config = provider_body(&p, Some(&catalog), None).config;
+        assert_eq!(config["context_length"], 32_768, "the user's own wins");
+
+        p.context_length = None;
+        p.base_url = "http://192.168.1.5:8080".into();
+        let config = provider_body(&p, Some(&catalog), None).config;
+        assert_eq!(config["context_length"], Value::Null);
+        assert_eq!(config["pricing"], Value::Null);
+    }
 
     fn profile(provider_type: &str, base_url: &str) -> ProviderProfile {
         ProviderProfile {

@@ -422,6 +422,13 @@ pub(crate) fn rebind_session(
     map.insert(keep_label.to_string(), Some(session_id));
 }
 
+/// What a chat's model calls add up to: tokens, the cached share and cost.
+#[tauri::command]
+pub async fn chat_usage(app: AppHandle, session_id: String) -> Result<Value, String> {
+    let stats = crate::bigtiny::sessions::get_stats(&app, &session_id).await?;
+    Ok(stats.get("usage").cloned().unwrap_or(Value::Null))
+}
+
 /// Manually compact the current session's context (`/compact`). Forwards to
 /// the daemon's `POST /api/chat/{id}/compact` and returns the result
 /// `{compacted, messages_compacted, tokens_before, tokens_after}` so the UI

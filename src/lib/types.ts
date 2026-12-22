@@ -1216,3 +1216,18 @@ export function parseSession(raw: Record<string, unknown>): SessionSummary {
     modelId: typeof meta.modelId === 'string' ? meta.modelId : undefined,
   };
 }
+
+/** What a chat's model calls add up to (`chat_usage`). */
+export interface ChatUsage {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens: number;
+  /** Prompt tokens of the calls that reported their cache use. */
+  cache_reported_prompt_tokens: number;
+  cost_usd: number;
+  /** Calls priced from OpenRouter's price list, not by the provider. */
+  estimated_calls: number;
+  /** Calls with no known price, such as a self-hosted model's. */
+  unpriced_calls: number;
+}

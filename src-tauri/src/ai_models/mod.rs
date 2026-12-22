@@ -249,6 +249,8 @@ pub(crate) mod tests {
             context_length: None,
             pricing_prompt: Some(out_per_m / 5.0 / 1_000_000.0),
             pricing_completion: Some(out_per_m / 1_000_000.0),
+            pricing_cache_read: None,
+            pricing_cache_write: None,
             intelligence_index: intelligence,
             coding_index: None,
             agentic_index: None,

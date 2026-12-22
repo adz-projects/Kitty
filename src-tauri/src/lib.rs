@@ -272,6 +272,7 @@ pub fn run() {
             commands::rename_session,
             commands::clear_all_sessions,
             commands::fork_session,
+            commands::chat_usage,
             commands::compact_session,
             commands::set_thinking_effort,
             commands::get_thinking_effort,

@@ -305,7 +305,9 @@ export function Setups({ highlight }: { highlight: string | null }) {
                     level ? `Thinking: ${level}` : null,
                     c.setup.context_length
                       ? `Context: ${c.setup.context_length.toLocaleString()} tokens`
-                      : null,
+                      : c.info.context_length || c.disabled_reason
+                        ? null
+                        : 'Context length unknown: treated as 64,000 tokens. Set it with Edit',
                     c.setup.system_prompt ? 'Own system prompt' : null,
                   ]
                     .filter(Boolean)

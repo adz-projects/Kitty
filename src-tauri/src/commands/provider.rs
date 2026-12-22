@@ -485,7 +485,12 @@ pub async fn custom_openai_context_length(
     base_url: String,
     model: String,
 ) -> Result<Option<u32>, String> {
+    // The base may already end in `/v1`, where both paths below would miss.
     let base = base_url.trim_end_matches('/');
+    let base = base
+        .strip_suffix("/v1")
+        .unwrap_or(base)
+        .trim_end_matches('/');
     let client = crate::util::http_client();
 
     if let Ok(resp) = client

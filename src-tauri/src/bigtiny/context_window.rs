@@ -45,7 +45,7 @@ fn model_key(provider_id: &str, model: &str) -> String {
 /// model: below 1k no chat is possible, and above 10M is past any shipping
 /// model by an order of magnitude. Rejecting here keeps a garbage value from
 /// becoming a reserve that either never fires or fires on every turn.
-fn plausible(n: u32) -> Option<u32> {
+pub(crate) fn plausible(n: u32) -> Option<u32> {
     (1_024..=10_000_000).contains(&n).then_some(n)
 }
 
@@ -220,13 +220,19 @@ pub async fn confirm_model_context_length(app: &AppHandle, session_id: &str) {
     };
     ensure_context_length_cached(app, &card_id).await;
 
+    push_known_window(app, &card_id).await;
+}
+
+/// Put the remembered window on the card, and the card's row in the engine,
+/// when either lacks it.
+async fn push_known_window(app: &AppHandle, card_id: &str) {
     // `providers::sync_all_providers` relays the profile's own
     // `context_length` field, so the remembered value has to be written onto
     // the profile before the daemon can see it. Only when it differs.
     let needs_push = {
         let state = app.state::<AppState>();
         let mut cfg = state.config.lock().unwrap();
-        let changed = write_onto_card(&mut cfg, &card_id);
+        let changed = write_onto_card(&mut cfg, card_id);
         if changed {
             if let Err(e) = crate::config::save(&cfg) {
                 tracing::warn!("failed to persist confirmed context length: {e}");
@@ -236,10 +242,33 @@ pub async fn confirm_model_context_length(app: &AppHandle, session_id: &str) {
     };
 
     if needs_push {
-        if let Err(e) = crate::bigtiny::providers::sync_one_provider(app, &card_id).await {
+        if let Err(e) = crate::bigtiny::providers::sync_one_provider(app, card_id).await {
             tracing::warn!("failed to push confirmed context length to the daemon: {e}");
         }
     }
+}
+
+/// Find the window of every setup that has none, in the background after an
+/// attach. A chat's first turn does the same for its own setup, but one used
+/// only by specialists, schedules or the debate panel never has that turn, and
+/// a self-hosted server can only be asked directly.
+pub fn spawn_discover_missing(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let missing: Vec<String> = {
+            let state = app.state::<AppState>();
+            let cfg = state.config.lock().unwrap();
+            cfg.cards()
+                .into_iter()
+                .filter(|c| c.is_usable() && c.context_length.is_none())
+                .map(|c| c.id)
+                .collect()
+        };
+        for id in missing {
+            ensure_context_length_cached(&app, &id).await;
+            push_known_window(&app, &id).await;
+        }
+    });
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { MenuRequest } from '@/lib/contextMenu';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
+  ChatUsage,
   AdaptivePathwayEmbeddingStatusPayload,
   AdaptivePathwayMcpStatus,
   PathwayBelief,
@@ -404,6 +405,9 @@ export const ipc = {
       reason?: string;
       skip?: string;
     }>('compact_session', { sessionId }),
+  /** A chat's totals: tokens, the share read from cache, cost. `null` when
+      the engine doesn't report them. */
+  chatUsage: (sessionId: string) => invoke<ChatUsage | null>('chat_usage', { sessionId }),
   setThinkingEffort: (sessionId: string, value: string) =>
     invoke<ThinkingEffort | null>('set_thinking_effort', { sessionId, value }),
   /** Re-derive a chat's effort control against the chat's own card — the

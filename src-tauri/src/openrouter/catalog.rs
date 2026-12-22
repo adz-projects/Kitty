@@ -68,7 +68,8 @@ pub fn startup_should_refetch(cached: Option<&OpenRouterCatalog>, now: i64) -> b
 /// Version of the cached catalog's shape. Bump when `parse_entry` starts
 /// reading a new field, so a disk copy written before it is refetched rather
 /// than trusted until it goes stale. 1: reasoning ladders + `hugging_face_id`.
-pub const CATALOG_FORMAT: u32 = 1;
+/// 2: cached-prompt prices.
+pub const CATALOG_FORMAT: u32 = 2;
 
 /// OpenRouter's per-model `reasoning` object — the effort ladder the model
 /// takes. Verified live: `supported_efforts` lists levels highest first with
@@ -111,6 +112,12 @@ pub struct OpenRouterCatalogEntry {
     /// $/token (OpenRouter returns these as stringified decimals).
     pub pricing_prompt: Option<f64>,
     pub pricing_completion: Option<f64>,
+    /// $/token for prompt tokens read from, and written to, the provider's
+    /// cache. `None` when the catalog names no separate price.
+    #[serde(default)]
+    pub pricing_cache_read: Option<f64>,
+    #[serde(default)]
+    pub pricing_cache_write: Option<f64>,
     pub intelligence_index: Option<f64>,
     pub coding_index: Option<f64>,
     pub agentic_index: Option<f64>,
@@ -206,14 +213,16 @@ fn parse_entry(v: &Value) -> Option<OpenRouterCatalogEntry> {
         .map(|n| n as u32);
 
     let pricing = v.get("pricing");
-    let pricing_prompt = pricing
-        .and_then(|p| p.get("prompt"))
-        .and_then(|p| p.as_str())
-        .and_then(|s| s.parse::<f64>().ok());
-    let pricing_completion = pricing
-        .and_then(|p| p.get("completion"))
-        .and_then(|p| p.as_str())
-        .and_then(|s| s.parse::<f64>().ok());
+    let price = |key: &str| {
+        pricing
+            .and_then(|p| p.get(key))
+            .and_then(|p| p.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            // OpenRouter's "price varies" is a negative number.
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let pricing_prompt = price("prompt");
+    let pricing_completion = price("completion");
 
     // The response has carried this all along; the parser just dropped it, so
     // Kitty guessed vision support from model names while the authoritative
@@ -286,6 +295,8 @@ fn parse_entry(v: &Value) -> Option<OpenRouterCatalogEntry> {
         context_length,
         pricing_prompt,
         pricing_completion,
+        pricing_cache_read: price("input_cache_read"),
+        pricing_cache_write: price("input_cache_write"),
         intelligence_index,
         coding_index,
         agentic_index,
@@ -514,6 +525,8 @@ mod tests {
                     context_length: None,
                     pricing_prompt: None,
                     pricing_completion: None,
+                    pricing_cache_read: None,
+                    pricing_cache_write: None,
                     intelligence_index: None,
                     coding_index: None,
                     agentic_index: None,
@@ -584,6 +597,8 @@ mod tests {
             context_length: None,
             pricing_prompt: None,
             pricing_completion: None,
+            pricing_cache_read: None,
+            pricing_cache_write: None,
             intelligence_index: None,
             coding_index: None,
             agentic_index: None,
