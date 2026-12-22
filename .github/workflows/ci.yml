@@ -241,6 +241,12 @@ jobs:
           node-version: '22'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The Gradle project calls back into Tauri as `cargo tauri`; send that to
+      # the same CLI that started the build.
+      - run: |
+          printf '#!/bin/sh\nshift\nexec "%s/node_modules/.bin/tauri" "$@"\n' "$GITHUB_WORKSPACE" > ~/.cargo/bin/cargo-tauri
+          chmod +x ~/.cargo/bin/cargo-tauri
+          cd src-tauri && cargo tauri --version
       # No keystore.properties in CI, so the release variant is unsigned by
       # design (see gen/android/app/build.gradle.kts): this verifies the lane
       # builds, and Play would reject the artifact, which is what we want.
