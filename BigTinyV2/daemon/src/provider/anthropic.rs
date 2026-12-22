@@ -23,18 +23,19 @@ use crate::network::{maybe_direct_url, TailscaleClient};
 /// 1. `budget_tokens >= 1024` (Anthropic's floor).
 /// 2. `budget_tokens` strictly below `max_tokens` — which defaults to 4096, so
 ///    a naive medium/high budget under that cap is an instant 400.
-/// 3. No thinking on a turn that carries tools, until signed thinking blocks
-///    round-trip across tool steps (a flagged follow-up).
+/// 3. No thinking on a request that cannot carry it (`blocked`): a forced tool,
+///    or a tool loop whose first reply was stored without its signed thinking.
 ///
 /// Returns `(max_tokens, thinking_budget)`. A `None` budget means "no thinking
 /// block this turn"; the caller logs why.
 fn anthropic_thinking(
     effort: Option<&Effort>,
     explicit_max: Option<i32>,
-    has_tools: bool,
+    blocked: bool,
+    ceiling: i32,
     budget_cap: Option<i32>,
 ) -> (i32, Option<i32>) {
-    let max = explicit_max.unwrap_or(4096);
+    let max = explicit_max.unwrap_or(DEFAULT_REPLY_TOKENS.min(ceiling));
     let base = match effort {
         Some(Effort::Low) => 4096,
         Some(Effort::Medium) => 16384,
@@ -44,7 +45,7 @@ fn anthropic_thinking(
         // Off / None: no thinking, keep whatever max_tokens was resolved.
         _ => return (max, None),
     };
-    if has_tools {
+    if blocked {
         return (max, None);
     }
     // A run-level cap only ever narrows the level's budget. Applied before the
@@ -57,9 +58,14 @@ fn anthropic_thinking(
         None => base,
     };
     match explicit_max {
-        // No cap was set: give the answer 4096 tokens of headroom *above* the
-        // thinking budget, bounded to Anthropic's output ceiling.
-        None => ((base + 4096).min(65536), Some(base)),
+        // No cap was set: give the answer (which may be a whole file, as a
+        // tool argument) 16k tokens above the thinking budget, bounded to the
+        // model's output ceiling.
+        None => {
+            let max = (base + 16_384).min(ceiling);
+            let budget = base.min(max - 1024);
+            (max, (budget >= 1024).then_some(budget))
+        }
         // A cap was set: the budget must leave >=1024 tokens for the answer.
         Some(cap) => {
             let budget = base.min(cap - 1024);
@@ -69,6 +75,26 @@ fn anthropic_thinking(
                 (cap, None)
             }
         }
+    }
+}
+
+/// Reply cap when none is set. It has to hold a file written as one tool
+/// call; 4096, the old value, cut those off.
+const DEFAULT_REPLY_TOKENS: i32 = 32_000;
+
+/// The most output a model accepts being asked for. Only old models need
+/// naming: every current one takes 64k.
+fn output_ceiling(model: &str) -> i32 {
+    let m = model.to_ascii_lowercase();
+    if m.contains("claude-3-opus") || m.contains("claude-3-sonnet") || m.contains("claude-3-haiku")
+    {
+        4096
+    } else if m.contains("claude-3-5") {
+        8192
+    } else if m.contains("opus-4-1") || m.contains("opus-4-0") || m.contains("opus-4-2025") {
+        32_000
+    } else {
+        64_000
     }
 }
 
@@ -117,6 +143,28 @@ fn anthropic_adaptive(
     }
 }
 
+/// Ask the API to drop thinking blocks whose past has changed instead of
+/// refusing the request. Returns the beta header that takes; `None` when
+/// thinking is off, where the setting itself is refused.
+fn drop_mismatched_thinking(body: &mut Value) -> Option<&'static str> {
+    let Some(thinking) = body.get_mut("thinking").filter(|t| t.is_object()) else {
+        // Unset means the model's default, which on every model that checks
+        // this is adaptive thinking.
+        body["thinking"] = serde_json::json!({
+            "type": "adaptive",
+            "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+        });
+        return Some(BINDING_BETA);
+    };
+    if thinking["type"] == "disabled" {
+        return None;
+    }
+    thinking["block_binding"] = serde_json::json!({ "prefix_mismatch_behavior": "drop_block" });
+    Some(BINDING_BETA)
+}
+
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 pub struct AnthropicProvider {
     pub provider_id: String,
     pub config: ProviderConfig,
@@ -132,6 +180,10 @@ pub struct AnthropicProvider {
     /// — see `direct_is_reachable`.
     direct_probe: dashmap::DashMap<String, (bool, Instant)>,
     cache: CacheConfig,
+    /// Conversations whose earlier thinking the API has refused because
+    /// something before it changed (compaction, trimmed tool output). Their
+    /// later requests ask for such blocks to be dropped instead.
+    rebound: dashmap::DashSet<String>,
     /// SSE idle-read timeout — see `OpenAICompatibleProvider::idle_timeout`.
     idle_timeout: Duration,
 }
@@ -209,6 +261,7 @@ impl AnthropicProvider {
             config,
             tailscale,
             direct_probe: dashmap::DashMap::new(),
+            rebound: dashmap::DashSet::new(),
             cache,
             idle_timeout,
         }
@@ -221,19 +274,46 @@ impl AnthropicProvider {
         &self,
         url: &str,
         body: &Value,
+        beta: Option<&str>,
     ) -> Result<reqwest::Response, reqwest::Error> {
         // Decide the URL first, then send the body exactly once.
         let direct = match maybe_direct_url(&self.tailscale, url).await {
             Some(c) if self.direct_is_reachable(&c).await => Some(c),
             _ => None,
         };
-        self.client
+        let mut req = self
+            .client
             .post(direct.as_deref().unwrap_or(url))
             .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(body)
-            .send()
-            .await
+            .header("anthropic-version", "2023-06-01");
+        if let Some(beta) = beta {
+            req = req.header("anthropic-beta", beta);
+        }
+        req.json(body).send().await
+    }
+
+    /// Send, waiting only so long for the response to start (see
+    /// RESPONSE_HEADERS_TIMEOUT); the SSE body behind it is never capped.
+    async fn send_bounded(
+        &self,
+        url: &str,
+        body: &Value,
+        beta: Option<&str>,
+    ) -> Result<reqwest::Response, ProviderError> {
+        tokio::time::timeout(
+            RESPONSE_HEADERS_TIMEOUT,
+            self.send_preferring_direct(url, body, beta),
+        )
+        .await
+        .map_err(|_| ProviderError::Timeout {
+            user_message: format!(
+                "Anthropic sent no response headers within {}s",
+                RESPONSE_HEADERS_TIMEOUT.as_secs()
+            ),
+            raw_message: "timed out waiting for response headers".into(),
+            http_status: 0,
+        })?
+        .map_err(|e| classify_transport_error(&e, format!("failed to reach Anthropic: {e}")))
     }
 
     /// See `OpenAICompatibleProvider::direct_is_reachable` — same cached
@@ -259,18 +339,18 @@ impl AnthropicProvider {
         ok
     }
 
-    fn group_tool_results(messages: &[Value]) -> Vec<Value> {
-        let mut result = Vec::new();
+    fn group_tool_results(messages: Vec<Value>) -> Vec<Value> {
+        let mut result = Vec::with_capacity(messages.len());
         let mut tool_accumulator: Vec<Value> = Vec::new();
 
-        for msg in messages {
+        for mut msg in messages {
             if msg["role"] == "tool" {
                 let mut block = serde_json::json!({
                     "type": "tool_result",
                     "tool_use_id": msg["tool_call_id"].as_str().unwrap_or(""),
                 });
-                if let Some(content) = msg["content"].as_str() {
-                    block["content"] = content.into();
+                if msg["content"].is_string() {
+                    block["content"] = msg["content"].take();
                 } else {
                     // Anthropic's API rejects `content: null` on a
                     // `tool_result` block (400 on the turn) — a tool message
@@ -283,11 +363,10 @@ impl AnthropicProvider {
                 if !tool_accumulator.is_empty() {
                     result.push(serde_json::json!({
                         "role": "user",
-                        "content": tool_accumulator.clone(),
+                        "content": std::mem::take(&mut tool_accumulator),
                     }));
-                    tool_accumulator.clear();
                 }
-                result.push(msg.clone());
+                result.push(msg);
             }
         }
 
@@ -347,34 +426,54 @@ impl AnthropicProvider {
         tools.iter().filter_map(Self::tool_to_anthropic).collect()
     }
 
-    fn convert_tool_calls(msg: &Value) -> Value {
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            let mut content: Vec<Value> = Vec::with_capacity(calls.len() + 1);
+    fn convert_tool_calls(mut msg: Value) -> Value {
+        let mut taken = |key: &str| match msg.get_mut(key).map(Value::take) {
+            Some(Value::Array(items)) => Some(items),
+            _ => None,
+        };
+        let blocks = taken(super::reasoning_echo::WIRE_KEY);
+        let calls = taken("tool_calls");
+        if blocks.is_some() || calls.is_some() {
+            let no_calls = calls.is_none();
+            let tool_uses: Vec<Value> = calls
+                .into_iter()
+                .flatten()
+                .map(|mut tc| {
+                    let input = tc["function"]["arguments"].take();
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": tc["id"].as_str().unwrap_or(""),
+                        "name": tc["function"]["name"].as_str().unwrap_or(""),
+                        "input": input,
+                    })
+                })
+                .collect();
+            let text = msg["content"].as_str().unwrap_or("");
+            if let Some(content) =
+                blocks.and_then(|b| super::reasoning_echo::claude_content(&b, text, &tool_uses))
+            {
+                return serde_json::json!({ "role": "assistant", "content": content });
+            }
+            if no_calls {
+                return serde_json::json!({ "role": msg["role"], "content": msg["content"] });
+            }
+            let mut content: Vec<Value> = Vec::with_capacity(tool_uses.len() + 1);
             // An assistant message can carry BOTH a text block and tool calls
             // (Anthropic natively allows text before `tool_use` in one
             // message, and some backends stream a short preamble then call
             // tools). Rebuilding content with only the `tool_use` blocks
             // silently dropped that text from the wire body AND from what
             // gets persisted as history.
-            if let Some(text) = msg["content"].as_str() {
-                if !text.is_empty() {
-                    content.push(serde_json::json!({ "type": "text", "text": text }));
-                }
+            if !text.is_empty() {
+                content.push(serde_json::json!({ "type": "text", "text": text }));
             }
-            content.extend(calls.iter().map(|tc| {
-                serde_json::json!({
-                    "type": "tool_use",
-                    "id": tc["id"].as_str().unwrap_or(""),
-                    "name": tc["function"]["name"].as_str().unwrap_or(""),
-                    "input": tc["function"]["arguments"].clone(),
-                })
-            }));
+            content.extend(tool_uses);
             serde_json::json!({
                 "role": "assistant",
                 "content": content,
             })
         } else {
-            msg.clone()
+            msg
         }
     }
 
@@ -385,7 +484,7 @@ impl AnthropicProvider {
     /// folded into the top of the immediately following `user` message (matching
     /// `openai_compat::hoist_all_system_messages` semantics without mutating
     /// `body["system"]` every turn).
-    fn split_system_and_fold_mid_system(messages: &[Value]) -> (Vec<String>, Vec<Value>) {
+    fn split_system_and_fold_mid_system(messages: Vec<Value>) -> (Vec<String>, Vec<Value>) {
         let mut leading_system: Vec<String> = Vec::new();
         let mut non_system: Vec<Value> = Vec::with_capacity(messages.len());
         let mut in_leading = true;
@@ -404,7 +503,7 @@ impl AnthropicProvider {
             in_leading = false;
             if msg["role"] == "user" && !pending_sys.is_empty() {
                 let prefix = std::mem::take(&mut pending_sys).join("\n\n");
-                let mut m = msg.clone();
+                let mut m = msg;
                 match &mut m["content"] {
                     Value::String(s) => {
                         *s = if s.is_empty() {
@@ -422,7 +521,7 @@ impl AnthropicProvider {
                 }
                 non_system.push(m);
             } else {
-                non_system.push(msg.clone());
+                non_system.push(msg);
             }
         }
         if !pending_sys.is_empty() {
@@ -432,42 +531,6 @@ impl AnthropicProvider {
             }));
         }
         (leading_system, non_system)
-    }
-
-    /// When `anthropic_cache_control` is enabled and there is history before
-    /// the current turn, place an ephemeral breakpoint on the last message
-    /// *before the current user message*: everything up to there is the same
-    /// on the next turn. The current user message (with this turn's memory
-    /// folded into it) and anything after it, such as a thought-seed prefill,
-    /// change every turn, so a breakpoint there would only pay for cache
-    /// writes nothing reads.
-    fn apply_history_cache_breakpoint(grouped: &mut [Value]) {
-        let Some(current) = grouped.iter().rposition(|m| m["role"] == "user") else {
-            return;
-        };
-        if current == 0 {
-            return;
-        }
-        let target = &mut grouped[current - 1];
-        match &mut target["content"] {
-            Value::String(s) => {
-                let text = s.clone();
-                target["content"] = serde_json::json!([{
-                    "type": "text",
-                    "text": text,
-                    "cache_control": { "type": "ephemeral" },
-                }]);
-            }
-            Value::Array(arr) => {
-                if let Some(last_obj) = arr.last_mut().and_then(|v| v.as_object_mut()) {
-                    last_obj.insert(
-                        "cache_control".into(),
-                        serde_json::json!({ "type": "ephemeral" }),
-                    );
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -502,7 +565,7 @@ impl Provider for AnthropicProvider {
 
     async fn chat_completion(
         &self,
-        messages: &[Value],
+        messages: Vec<Value>,
         tools: Option<Vec<Value>>,
         sampling: SamplingParams,
         model: Option<String>,
@@ -512,11 +575,24 @@ impl Provider for AnthropicProvider {
         let model = self.resolve_model(model.as_deref());
         let url = format!("{}/v1/messages", self.config.base_url);
 
-        let converted_msgs: Vec<Value> = messages.iter().map(Self::convert_tool_calls).collect();
-        let (leading_system, non_system) = Self::split_system_and_fold_mid_system(&converted_msgs);
-        let mut grouped = Self::group_tool_results(&non_system);
-        if self.cache.anthropic_cache_control {
-            Self::apply_history_cache_breakpoint(&mut grouped);
+        // Every step moves the messages on rather than copying them: with
+        // images attached they run to megabytes.
+        let converted_msgs: Vec<Value> =
+            messages.into_iter().map(Self::convert_tool_calls).collect();
+        let (leading_system, non_system) = Self::split_system_and_fold_mid_system(converted_msgs);
+        let turn_keeps_thinking = super::reasoning_echo::claude_turn_allows_thinking(&non_system);
+        let mut grouped = Value::Array(Self::group_tool_results(non_system));
+        if sampling.effort == Some(Effort::Off) {
+            super::reasoning_echo::strip_claude(&mut grouped);
+        }
+        // Breakpoints: the end of the system prompt (which covers the tools
+        // before it) and the end of the prompt. The next step and the next
+        // turn both extend this prompt, so both read what this one wrote. A
+        // one-off call (a title) has no successor and is not worth a write.
+        if self.cache.anthropic_cache_control && sampling.session_key.is_some() {
+            if let Some(msgs) = grouped.as_array_mut() {
+                super::reasoning_echo::mark_prompt_end(msgs);
+            }
         }
 
         // Clamp max_tokens to a sane range before it hits the wire: a
@@ -529,16 +605,14 @@ impl Provider for AnthropicProvider {
             .max_tokens
             .and_then(|v| (1..=65536).contains(&v).then_some(v));
         // Extended thinking is entangled with max_tokens (the budget must sit
-        // strictly below it), forbids temperature/top_p while on, and — until
-        // we persist *signed* thinking blocks across tool round-trips — can't
-        // ride a turn that carries tools without 400ing the next request. All
-        // of that arithmetic is pure and lives in `anthropic_thinking`.
-        // A forced structured-response tool counts as tools for this
-        // arithmetic: it is a real `tools` entry on the wire, so a `thinking`
-        // block alongside it would 400 exactly as it does for an ordinary
-        // tool-carrying turn.
+        // strictly below it) and forbids temperature/top_p while on. All of
+        // that arithmetic is pure and lives in `anthropic_thinking`. It can't
+        // ride with a forced structured-response tool, nor start in the middle
+        // of a tool loop that began without it.
         let forced_tool = matches!(schema, SchemaDirective::ForcedTool(..));
-        let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty()) || forced_tool;
+        // The wrap-up reply (`no_tool_calls`) has a small cap that thinking
+        // would eat half of.
+        let blocked = forced_tool || !turn_keeps_thinking || sampling.no_tool_calls;
         let adaptive = self.config.anthropic_thinking.as_deref() == Some("adaptive");
         // `thinking_on` gates the sampling knobs below: Anthropic rejects
         // temperature/top_p alongside any thinking block.
@@ -550,13 +624,14 @@ impl Provider for AnthropicProvider {
             );
             // Thinking counts against `max_tokens`, so the no-cap default is
             // well above the budget path's 4096.
-            let max_tokens = explicit_max.unwrap_or(32000);
+            let max_tokens = explicit_max.unwrap_or(DEFAULT_REPLY_TOKENS);
             let mut body = serde_json::json!({
                 "model": model,
-                "messages": grouped,
+                "messages": null,
                 "max_tokens": max_tokens,
                 "stream": true,
             });
+            body["messages"] = grouped;
             let on = thinking.as_ref().is_some_and(|t| t["type"] != "disabled");
             if let Some(t) = thinking {
                 body["thinking"] = t;
@@ -569,17 +644,22 @@ impl Provider for AnthropicProvider {
             let (max_tokens, thinking_budget) = anthropic_thinking(
                 sampling.effort.as_ref(),
                 explicit_max,
-                has_tools,
+                blocked,
+                output_ceiling(&model),
                 sampling.reasoning_max_tokens,
             );
+            // Thinking blocks may only be sent back while thinking is on.
+            if thinking_budget.is_none() {
+                super::reasoning_echo::strip_claude(&mut grouped);
+            }
             if thinking_budget.is_none() && sampling.effort.as_ref().is_some_and(Effort::is_on) {
                 // Effort was asked for but produced no thinking block — say
                 // why, once, rather than silently ignoring it.
-                if has_tools {
+                if blocked {
                     tracing::info!(
                         provider_id = %self.provider_id,
-                        "extended thinking suppressed: this turn carries tools (signed \
-                         thinking-block round-trips are a follow-up)"
+                        "extended thinking left off: a forced tool, or a turn that has \
+                         already called tools without it"
                     );
                 } else {
                     tracing::info!(
@@ -591,10 +671,11 @@ impl Provider for AnthropicProvider {
             }
             let mut body = serde_json::json!({
                 "model": model,
-                "messages": grouped,
+                "messages": null,
                 "max_tokens": max_tokens,
                 "stream": true,
             });
+            body["messages"] = grouped;
             if let Some(budget) = thinking_budget {
                 body["thinking"] = serde_json::json!({
                     "type": "enabled",
@@ -611,7 +692,8 @@ impl Provider for AnthropicProvider {
             // and tail system blocks were folded into user messages above so
             // `body["system"]` stays byte-identical across turns.
             let joined = leading_system.join("\n\n");
-            body["system"] = if self.cache.anthropic_cache_control {
+            body["system"] = if self.cache.anthropic_cache_control && sampling.session_key.is_some()
+            {
                 // A single `cache_control` breakpoint on the (whole,
                 // already-joined) system block caches everything upstream of
                 // it — the conversation turns that follow are downstream of
@@ -684,32 +766,58 @@ impl Provider for AnthropicProvider {
         // real API has no such field, so it's never written onto this wire body.
         let _ = id_slot;
 
-        // Bound time-to-response-headers (see RESPONSE_HEADERS_TIMEOUT);
-        // `send().await` resolves once headers arrive, so the SSE body
-        // streaming behind them is never capped by this.
-        let resp = tokio::time::timeout(
-            RESPONSE_HEADERS_TIMEOUT,
-            self.send_preferring_direct(&url, &body),
-        )
-        .await
-        .map_err(|_| ProviderError::Timeout {
-            user_message: format!(
-                "Anthropic sent no response headers within {}s",
-                RESPONSE_HEADERS_TIMEOUT.as_secs()
-            ),
-            raw_message: "timed out waiting for response headers".into(),
-            http_status: 0,
-        })?
-        .map_err(|e| classify_transport_error(&e, format!("failed to reach Anthropic: {e}")))?;
-
-        let status_code = resp.status().as_u16();
-        if !resp.status().is_success() {
+        // The API ties each thinking block to everything before it, and
+        // refuses one whose past has changed since: compaction rewrote the
+        // head, an old tool result was trimmed, a tool was added. A chat that
+        // was refused once asks for such blocks to be dropped from then on;
+        // anything else wrong with the thinking goes again without it.
+        let mut beta = None;
+        if sampling
+            .session_key
+            .as_ref()
+            .is_some_and(|k| self.rebound.contains(k))
+        {
+            beta = drop_mismatched_thinking(&mut body);
+        }
+        let mut resp = self.send_bounded(&url, &body, beta).await?;
+        while !resp.status().is_success() {
+            let status_code = resp.status().as_u16();
             // `Retry-After` (429/503) must be read before the body is
             // consumed — the retry loop honors it as a backoff floor.
             let retry_after = parse_retry_after(resp.headers());
             // Bounded in both time and size — a stalled error body used to
             // hang the turn forever (see `read_bounded_error_body`).
             let body_text = read_bounded_error_body(resp).await;
+            let lower = body_text.to_ascii_lowercase();
+            let refused_thinking =
+                status_code == 400 && (lower.contains("thinking") || lower.contains("signature"));
+            if refused_thinking {
+                if beta.is_none() && lower.contains("bound to a different conversation") {
+                    beta = drop_mismatched_thinking(&mut body);
+                    if beta.is_some() {
+                        if let Some(k) = &sampling.session_key {
+                            self.rebound.insert(k.clone());
+                        }
+                        resp = self.send_bounded(&url, &body, beta).await?;
+                        continue;
+                    }
+                }
+                if super::reasoning_echo::strip_claude(&mut body["messages"]) {
+                    tracing::warn!(
+                        provider_id = %self.provider_id,
+                        "Claude refused the earlier thinking sent back; asking again without it"
+                    );
+                    // A token budget needs the thinking of the turn in
+                    // progress, which has just been removed.
+                    if body["thinking"]["type"] == "enabled" {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("thinking");
+                        }
+                    }
+                    resp = self.send_bounded(&url, &body, beta).await?;
+                    continue;
+                }
+            }
             return Err(classify_provider_error(
                 status_code,
                 &body_text,
@@ -882,6 +990,10 @@ struct AnthropicSSEStream {
     inner: Pin<Box<tokio_stream::adapters::Timeout<RawBytesStream>>>,
     tool_input_buf: HashMap<usize, PendingToolCall>,
     pending_tool_calls: Vec<super::base::ToolCall>,
+    /// The reply's blocks in order, so its thinking can go back in place.
+    layout: super::reasoning_echo::ClaudeLayout,
+    /// Thinking blocks still streaming, by content index.
+    open_thinking: HashMap<usize, Value>,
     /// Raw bytes between newlines, decoded to UTF-8 only at complete line
     /// boundaries (see openai_compat.rs `buf`).
     buf: Vec<u8>,
@@ -903,6 +1015,8 @@ fn parse_anthropic_sse(
         inner: Box::pin(inner),
         tool_input_buf: HashMap::new(),
         pending_tool_calls: Vec::new(),
+        layout: Default::default(),
+        open_thinking: HashMap::new(),
         buf: Vec::new(),
         pending: std::collections::VecDeque::new(),
         done: false,
@@ -922,6 +1036,17 @@ impl AnthropicSSEStream {
         indices.sort_unstable();
         for idx in indices {
             self.finish_tool_block(idx);
+        }
+    }
+
+    fn grow_thinking(&mut self, index: &Value, field: &str, more: &str) {
+        let idx = index.as_u64().unwrap_or(0) as usize;
+        if let Some(block) = self.open_thinking.get_mut(&idx) {
+            if let Some(Value::String(s)) = block.get_mut(field) {
+                s.push_str(more);
+            } else {
+                block[field] = Value::String(more.to_string());
+            }
         }
     }
 
@@ -995,6 +1120,7 @@ impl AnthropicSSEStream {
                     let msg_usage = &json["message"]["usage"];
                     let usage = usage_map_from_anthropic(msg_usage);
                     self.pending.push_back(Delta {
+                        reasoning_blocks: None,
                         role: role.into(),
                         content: None,
                         reasoning: None,
@@ -1007,8 +1133,15 @@ impl AnthropicSSEStream {
             }
             "content_block_start" => {
                 let block = &json["content_block"];
-                if block["type"] == "tool_use" {
-                    let idx = json["index"].as_u64().unwrap_or(0) as usize;
+                let idx = json["index"].as_u64().unwrap_or(0) as usize;
+                if block["type"] == "text" {
+                    self.layout.text_started();
+                } else if block["type"] == "redacted_thinking" {
+                    self.layout.thinking(block.clone());
+                } else if block["type"] == "thinking" {
+                    self.open_thinking.insert(idx, block.clone());
+                } else if block["type"] == "tool_use" {
+                    self.layout.tool(block["id"].as_str().unwrap_or(""));
                     // `block["name"]` was never captured before — every
                     // tool call ended up with `function` set to just the
                     // parsed arguments object, no `name` key anywhere, so
@@ -1027,7 +1160,9 @@ impl AnthropicSSEStream {
                 let delta = &json["delta"];
                 if delta["type"] == "text_delta" {
                     if let Some(text) = delta["text"].as_str() {
+                        self.layout.text_grew(text.len());
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content: Some(text.into()),
                             reasoning: None,
@@ -1039,7 +1174,9 @@ impl AnthropicSSEStream {
                     }
                 } else if delta["type"] == "thinking_delta" {
                     if let Some(t) = delta["thinking"].as_str() {
+                        self.grow_thinking(&json["index"], "thinking", t);
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content: None,
                             reasoning: Some(t.into()),
@@ -1048,6 +1185,10 @@ impl AnthropicSSEStream {
                             usage: None,
                             error_type: None,
                         });
+                    }
+                } else if delta["type"] == "signature_delta" {
+                    if let Some(t) = delta["signature"].as_str() {
+                        self.grow_thinking(&json["index"], "signature", t);
                     }
                 } else if delta["type"] == "input_json_delta" {
                     if let Some(partial) = delta["partial_json"].as_str() {
@@ -1059,6 +1200,7 @@ impl AnthropicSSEStream {
                                 // error so the turn routes through
                                 // retry/failover.
                                 self.pending.push_back(Delta {
+                                    reasoning_blocks: None,
                                     role: "assistant".into(),
                                     content: None,
                                     reasoning: None,
@@ -1077,6 +1219,12 @@ impl AnthropicSSEStream {
             "content_block_stop" => {
                 let idx = json["index"].as_u64().unwrap_or(0) as usize;
                 self.finish_tool_block(idx);
+                // One that never got its signature cannot be sent back.
+                if let Some(block) = self.open_thinking.remove(&idx) {
+                    if block["signature"].as_str().is_some_and(|s| !s.is_empty()) {
+                        self.layout.thinking(block);
+                    }
+                }
             }
             "message_delta" => {
                 let stop = json["delta"]["stop_reason"].as_str().map(|s| s.into());
@@ -1095,6 +1243,7 @@ impl AnthropicSSEStream {
                 // only appear on message_start.
                 let usage = usage_map_from_anthropic(&json["usage"]);
                 self.pending.push_back(Delta {
+                    reasoning_blocks: self.layout.take(),
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -1115,6 +1264,7 @@ impl AnthropicSSEStream {
             // `process_stream` routes it through retry/failover.
             "error" => {
                 self.pending.push_back(Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -1149,6 +1299,7 @@ impl Stream for AnthropicSSEStream {
             // drained first (the check sits below the drain).
             if self.stream_started.elapsed() >= MAX_STREAM_DURATION {
                 self.pending.push_back(Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -1168,6 +1319,7 @@ impl Stream for AnthropicSSEStream {
                     // mirror of openai_compat.rs.
                     if self.buf.len() > MAX_SSE_LINE_BYTES {
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content: None,
                             reasoning: None,
@@ -1201,6 +1353,7 @@ impl Stream for AnthropicSSEStream {
                 }
                 Poll::Ready(Some(Ok(Err(_)))) => {
                     self.pending.push_back(Delta {
+                        reasoning_blocks: None,
                         role: "assistant".into(),
                         content: None,
                         reasoning: None,
@@ -1214,6 +1367,7 @@ impl Stream for AnthropicSSEStream {
                 // The idle-read timeout fired: see openai_compat.rs.
                 Poll::Ready(Some(Err(_elapsed))) => {
                     self.pending.push_back(Delta {
+                        reasoning_blocks: None,
                         role: "assistant".into(),
                         content: None,
                         reasoning: None,
@@ -1248,6 +1402,7 @@ impl Stream for AnthropicSSEStream {
                         let tool_calls: Vec<super::base::ToolCall> =
                             self.pending_tool_calls.drain(..).collect();
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content: None,
                             reasoning: None,
@@ -1318,53 +1473,53 @@ mod thinking_tests {
 
     #[test]
     fn no_effort_leaves_max_tokens_and_adds_no_thinking() {
-        assert_eq!(anthropic_thinking(None, None, false, None), (4096, None));
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Off), None, false, None),
-            (4096, None)
+            anthropic_thinking(None, None, false, 64_000, None),
+            (DEFAULT_REPLY_TOKENS, None)
+        );
+        assert_eq!(
+            anthropic_thinking(Some(&Effort::Off), None, false, 64_000, None),
+            (DEFAULT_REPLY_TOKENS, None)
         );
         // An explicit cap is preserved untouched.
         assert_eq!(
-            anthropic_thinking(None, Some(8192), false, None),
+            anthropic_thinking(None, Some(8192), false, 64_000, None),
             (8192, None)
         );
     }
 
     #[test]
-    fn tools_suppress_thinking_even_when_asked() {
-        // The trap: a high effort on a tool-carrying turn must NOT emit a
-        // thinking block (it would 400 the next request).
+    fn a_request_that_cannot_carry_thinking_gets_none_even_when_asked() {
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, true, None),
-            (4096, None)
+            anthropic_thinking(Some(&Effort::High), None, true, 64_000, None),
+            (DEFAULT_REPLY_TOKENS, None)
         );
     }
 
     #[test]
     fn without_an_explicit_cap_the_answer_gets_headroom_above_the_budget() {
-        // Low: budget 4096, max = 4096 + 4096 = 8192 (budget strictly below).
+        // Low: budget 4096, max = 4096 + 16384 (budget strictly below).
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Low), None, false, None),
-            (8192, Some(4096))
+            anthropic_thinking(Some(&Effort::Low), None, false, 64_000, None),
+            (20_480, Some(4096))
         );
-        // High: budget 32768, max = 36864.
+        // High: budget 32768, max = 49152.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, false, None),
-            (36864, Some(32768))
+            anthropic_thinking(Some(&Effort::High), None, false, 64_000, None),
+            (49_152, Some(32768))
         );
     }
 
     #[test]
     fn medium_effort_does_not_400_under_the_default_max_tokens() {
-        // The most likely bug in the cluster: default max_tokens is 4096, and a
-        // medium budget of 16384 is >= it. Because no explicit cap was set,
-        // max_tokens is raised to fit rather than the budget colliding with it.
-        let (max, budget) = anthropic_thinking(Some(&Effort::Medium), None, false, None);
+        // Because no explicit cap was set, max_tokens is raised to fit rather
+        // than the budget colliding with it.
+        let (max, budget) = anthropic_thinking(Some(&Effort::Medium), None, false, 64_000, None);
         assert!(
             budget.unwrap() < max,
             "budget must stay strictly below max_tokens"
         );
-        assert_eq!((max, budget), (16384 + 4096, Some(16384)));
+        assert_eq!((max, budget), (16384 * 2, Some(16384)));
     }
 
     /// A run-level budget cap narrows the level's budget, and composes with an
@@ -1373,14 +1528,14 @@ mod thinking_tests {
     fn a_reasoning_cap_narrows_the_budget() {
         // High would be 32768; the run allows 8000.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, false, Some(8_000)),
-            (8_000 + 4096, Some(8_000))
+            anthropic_thinking(Some(&Effort::High), None, false, 64_000, Some(8_000)),
+            (8_000 + 16_384, Some(8_000))
         );
         // A cap above the level's own budget changes nothing — it is a ceiling,
         // not a target.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Low), None, false, Some(30_000)),
-            (8192, Some(4096))
+            anthropic_thinking(Some(&Effort::Low), None, false, 64_000, Some(30_000)),
+            (20_480, Some(4096))
         );
     }
 
@@ -1391,12 +1546,12 @@ mod thinking_tests {
     fn a_reasoning_cap_and_an_explicit_max_compose() {
         // Run cap 6000, explicit max 8192 -> min(6000, 8192-1024=7168) = 6000.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), Some(8192), false, Some(6_000)),
+            anthropic_thinking(Some(&Effort::High), Some(8192), false, 64_000, Some(6_000)),
             (8192, Some(6_000))
         );
         // Run cap 7000, explicit max 4096 -> 4096-1024 = 3072 binds instead.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), Some(4096), false, Some(7_000)),
+            anthropic_thinking(Some(&Effort::High), Some(4096), false, 64_000, Some(7_000)),
             (4096, Some(3072))
         );
     }
@@ -1407,17 +1562,17 @@ mod thinking_tests {
     #[test]
     fn a_cap_under_the_floor_turns_thinking_off_rather_than_clamping_up() {
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, false, Some(500)),
-            (4096, None)
+            anthropic_thinking(Some(&Effort::High), None, false, 64_000, Some(500)),
+            (DEFAULT_REPLY_TOKENS, None)
         );
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, false, Some(0)),
-            (4096, None)
+            anthropic_thinking(Some(&Effort::High), None, false, 64_000, Some(0)),
+            (DEFAULT_REPLY_TOKENS, None)
         );
         // Exactly at the floor is still a real budget.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), None, false, Some(1024)),
-            (1024 + 4096, Some(1024))
+            anthropic_thinking(Some(&Effort::High), None, false, 64_000, Some(1024)),
+            (1024 + 16_384, Some(1024))
         );
     }
 
@@ -1425,34 +1580,44 @@ mod thinking_tests {
     fn an_explicit_cap_clamps_the_budget_below_it() {
         // cap 8192, high base 32768 → budget clamped to 8192-1024 = 7168.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::High), Some(8192), false, None),
+            anthropic_thinking(Some(&Effort::High), Some(8192), false, 64_000, None),
             (8192, Some(7168))
         );
     }
 
-    /// Pins the trap the wrap-up valve has to work around, as *intended*
-    /// behaviour of this function rather than an accident.
-    ///
-    /// `has_tools` is the only thing suppressing thinking on a normal agent
-    /// step. The valve's whole mechanism is emptying the tool list — which
-    /// flips this guard off and, at Medium effort with no explicit cap, raises
-    /// max_tokens from 4096 to 20480 on the one request issued precisely
-    /// because the input is already near the context ceiling.
+    /// An old model's smaller output limit bounds both numbers.
     #[test]
-    fn withdrawing_tools_switches_thinking_on_and_inflates_max_tokens() {
-        // With tools: thinking suppressed, max_tokens at the 4096 default.
+    fn the_models_output_ceiling_bounds_the_budget() {
+        assert_eq!(output_ceiling("claude-haiku-4-5"), 64_000);
+        assert_eq!(output_ceiling("claude-opus-4-1-20250805"), 32_000);
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Medium), None, true, None),
-            (4096, None)
+            anthropic_thinking(Some(&Effort::High), None, false, 32_000, None),
+            (32_000, Some(30_976))
         );
-        // Tools withdrawn, everything else identical: 5x the output budget.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Medium), None, false, None),
-            (20480, Some(16384))
+            anthropic_thinking(None, None, false, 8192, None),
+            (8192, None)
         );
     }
 
-    /// ...and the shape the valve actually sends, which suppresses both halves.
+    /// The setting is refused with thinking off, and unset thinking means the
+    /// model's adaptive default.
+    #[test]
+    fn dropping_mismatched_thinking_needs_thinking_on() {
+        let mut off = serde_json::json!({"thinking": {"type": "disabled"}});
+        assert!(drop_mismatched_thinking(&mut off).is_none());
+        let mut unset = serde_json::json!({});
+        assert!(drop_mismatched_thinking(&mut unset).is_some());
+        assert_eq!(unset["thinking"]["type"], "adaptive");
+        let mut on = serde_json::json!({"thinking": {"type": "adaptive"}});
+        assert!(drop_mismatched_thinking(&mut on).is_some());
+        assert_eq!(
+            on["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+    }
+
+    /// The shape the wrap-up valve sends when it withdraws the tools.
     ///
     /// Clamping max_tokens alone is NOT enough: at a 2048 cap the arithmetic
     /// yields `16384.min(2048 - 1024)` = 1024, which clears the `>= 1024` test,
@@ -1464,18 +1629,18 @@ mod thinking_tests {
     fn the_wrapup_clamp_suppresses_thinking_as_well_as_the_budget() {
         // What the valve sends: effort zeroed, explicit cap set.
         assert_eq!(
-            anthropic_thinking(None, Some(2048), false, None),
+            anthropic_thinking(None, Some(2048), false, 64_000, None),
             (2048, None)
         );
         assert_eq!(
-            anthropic_thinking(None, Some(512), false, None),
+            anthropic_thinking(None, Some(512), false, 64_000, None),
             (512, None)
         );
 
         // What it would send if only the cap were clamped — thinking survives
         // and takes 1024 of the 2048.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Medium), Some(2048), false, None),
+            anthropic_thinking(Some(&Effort::Medium), Some(2048), false, 64_000, None),
             (2048, Some(1024))
         );
     }
@@ -1485,7 +1650,7 @@ mod thinking_tests {
         // cap 1500 → budget would be min(base, 476) = 476 < 1024 → no thinking,
         // and the cap is left as the user set it.
         assert_eq!(
-            anthropic_thinking(Some(&Effort::Low), Some(1500), false, None),
+            anthropic_thinking(Some(&Effort::Low), Some(1500), false, 64_000, None),
             (1500, None)
         );
     }
@@ -1761,7 +1926,7 @@ mod sse_tests {
         ];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -1818,7 +1983,7 @@ mod sse_tests {
         });
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 Some(vec![tool]),
                 sampling,
                 None,
@@ -1885,7 +2050,7 @@ mod sse_tests {
         };
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 sampling,
                 None,
@@ -1910,6 +2075,11 @@ mod sse_tests {
                     "text": "persona",
                     "cache_control": {"type": "ephemeral"},
                 }],
+                "messages": [{"role": "user", "content": [{
+                    "type": "text",
+                    "text": "hi",
+                    "cache_control": {"type": "ephemeral"},
+                }]}],
             })))
             .with_status(200)
             .with_header("content-type", "text/event-stream")
@@ -1935,9 +2105,12 @@ mod sse_tests {
         ];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
-                SamplingParams::default(),
+                SamplingParams {
+                    session_key: Some("k".into()),
+                    ..Default::default()
+                },
                 None,
                 None,
                 SchemaDirective::None,
@@ -1982,7 +2155,14 @@ mod sse_tests {
             ..Default::default()
         };
         let stream = provider
-            .chat_completion(&messages, None, sampling, None, None, SchemaDirective::None)
+            .chat_completion(
+                messages.clone(),
+                None,
+                sampling,
+                None,
+                None,
+                SchemaDirective::None,
+            )
             .await
             .unwrap();
         let _: Vec<Delta> = stream.collect().await;
@@ -2059,7 +2239,7 @@ mod sse_tests {
             serde_json::json!({"role": "system", "content": "[Working assumptions about you]\n- Reads ArXiv"}),
             serde_json::json!({"role": "user", "content": [{"type": "text", "text": "turn 2"}]}),
         ];
-        let (leading, non_system) = AnthropicProvider::split_system_and_fold_mid_system(&msgs);
+        let (leading, non_system) = AnthropicProvider::split_system_and_fold_mid_system(msgs);
         assert_eq!(leading, vec!["persona", "memory summary"]);
         assert_eq!(non_system.len(), 3);
         assert_eq!(non_system[0]["content"], "turn 1");
@@ -2070,38 +2250,149 @@ mod sse_tests {
         assert_eq!(blocks[1]["text"], "turn 2");
     }
 
-    #[test]
-    fn anthropic_cache_control_marks_stable_history_breakpoint() {
-        let mut short = vec![serde_json::json!({"role": "user", "content": "hi"})];
-        AnthropicProvider::apply_history_cache_breakpoint(&mut short);
-        assert_eq!(short[0]["content"], "hi", "single message gets no history breakpoint");
+    fn test_provider(url: String, adaptive: bool) -> AnthropicProvider {
+        AnthropicProvider::new(
+            "p",
+            ProviderConfig {
+                base_url: url,
+                model: "claude-test".into(),
+                anthropic_thinking: adaptive.then(|| "adaptive".to_string()),
+                ..Default::default()
+            },
+            Arc::new(TailscaleClient::new()),
+            CacheConfig::default(),
+        )
+    }
 
-        let mut multi = vec![
-            serde_json::json!({"role": "user", "content": "q1"}),
-            serde_json::json!({"role": "assistant", "content": "a1"}),
-            serde_json::json!({"role": "user", "content": "q2"}),
-        ];
-        AnthropicProvider::apply_history_cache_breakpoint(&mut multi);
-        assert_eq!(
-            multi[1]["content"][0]["cache_control"],
-            serde_json::json!({"type": "ephemeral"})
-        );
-        assert_eq!(multi[2]["content"], "q2");
+    fn thought_turn() -> Vec<Value> {
+        vec![
+            serde_json::json!({"role": "user", "content": "q"}),
+            serde_json::json!({
+                "role": "assistant", "content": "Looking.",
+                "reasoning_blocks": [{"type": "thinking", "thinking": "plan", "signature": "s"}],
+                "tool_calls": [{"id": "t1", "type": "function",
+                    "function": {"name": "f", "arguments": {}}}],
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "t1", "content": "r"}),
+        ]
+    }
 
-        // A trailing prefill (thought seed) does not move the breakpoint onto
-        // the current user turn.
-        let mut seeded = vec![
-            serde_json::json!({"role": "user", "content": "q1"}),
-            serde_json::json!({"role": "assistant", "content": "a1"}),
-            serde_json::json!({"role": "user", "content": "q2"}),
-            serde_json::json!({"role": "assistant", "content": "<think>seed"}),
-        ];
-        AnthropicProvider::apply_history_cache_breakpoint(&mut seeded);
+    const DONE: &str = "data: {\"type\":\"message_stop\"}\n\n";
+
+    #[tokio::test]
+    async fn a_streamed_thinking_block_comes_back_whole() {
+        let sse = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pl"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"an"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .map(|l| format!("data: {l}\n\n"))
+        .concat();
+        let inner = stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(sse))]);
+        let deltas: Vec<Delta> = parse_anthropic_sse(inner, Duration::from_secs(300))
+            .collect()
+            .await;
+        let blocks: Vec<&Vec<Value>> = deltas
+            .iter()
+            .filter_map(|d| d.reasoning_blocks.as_ref())
+            .collect();
+        assert_eq!(blocks.len(), 1);
         assert_eq!(
-            seeded[1]["content"][0]["cache_control"],
-            serde_json::json!({"type": "ephemeral"})
+            blocks[0],
+            &vec![serde_json::json!({"type": "thinking", "thinking": "plan", "signature": "sig"})]
         );
-        assert_eq!(seeded[2]["content"], "q2");
-        assert_eq!(seeded[3]["content"], "<think>seed");
+    }
+
+    /// Thinking rides along with tools now, and goes back where it was.
+    #[tokio::test]
+    async fn a_tool_step_carries_the_thinking_before_it() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/messages")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "thinking": {"type": "enabled", "budget_tokens": 4096},
+                "messages": [
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "plan", "signature": "s"},
+                        {"type": "text", "text": "Looking."},
+                        {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+                    ]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]},
+                ],
+            })))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(DONE)
+            .create_async()
+            .await;
+        let sampling = SamplingParams {
+            effort: Some(Effort::Low),
+            ..Default::default()
+        };
+        let _ = test_provider(server.url(), false)
+            .chat_completion(
+                thought_turn(),
+                None,
+                sampling,
+                None,
+                None,
+                SchemaDirective::None,
+            )
+            .await
+            .unwrap();
+        mock.assert_async().await;
+    }
+
+    /// A block whose past changed is refused once; the chat then asks for such
+    /// blocks to be dropped, on that request and every later one.
+    #[tokio::test]
+    async fn a_refused_thinking_block_is_dropped_from_then_on() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("POST", "/v1/messages")
+            .match_header("anthropic-beta", mockito::Matcher::Missing)
+            .with_status(400)
+            .with_body(
+                r#"{"error":{"message":"thinking block is bound to a different conversation"}}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let dropped = server
+            .mock("POST", "/v1/messages")
+            .match_header("anthropic-beta", BINDING_BETA)
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(DONE)
+            .expect(2)
+            .create_async()
+            .await;
+        let provider = test_provider(server.url(), true);
+        for _ in 0..2 {
+            let sampling = SamplingParams {
+                session_key: Some("k".into()),
+                ..Default::default()
+            };
+            let _ = provider
+                .chat_completion(
+                    thought_turn(),
+                    None,
+                    sampling,
+                    None,
+                    None,
+                    SchemaDirective::None,
+                )
+                .await
+                .unwrap();
+        }
+        refused.assert_async().await;
+        dropped.assert_async().await;
     }
 }

@@ -12,6 +12,7 @@ use std::pin::Pin;
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tokio::time::Instant;
 
+use crate::agent::calibration;
 use crate::agent::compaction::run_compaction;
 use crate::agent::context::builder::ContextBuilder;
 use crate::agent::context::stats::SessionStats;
@@ -529,6 +530,12 @@ fn annotate_assistant(mut msg: Value, timing: &TimingResult) -> Value {
                 Value::String(timing.reasoning_text.clone()),
             );
         }
+        if let Some(b) = &timing.reasoning_blocks {
+            obj.insert(
+                crate::provider::reasoning_echo::KEY.into(),
+                Value::Array(b.clone()),
+            );
+        }
         if let Some(p) = &timing.provider_id {
             obj.insert("_provider_id".into(), Value::String(p.clone()));
         }
@@ -537,6 +544,14 @@ fn annotate_assistant(mut msg: Value, timing: &TimingResult) -> Value {
         }
     }
     msg
+}
+
+/// `SamplingParams::session_key` for a chat: a hash, so a provider can tell a
+/// chat's requests belong together and learns nothing else.
+fn provider_session_key(session_id: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("chat:{session_id}").as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Whether `m` is this turn's own reply that stopped short: an assistant
@@ -570,7 +585,14 @@ fn push_assistant(messages: &mut Vec<Value>, msg: Value) {
     let (Some(prev_obj), Value::Object(next)) = (prev.as_object_mut(), msg) else {
         return;
     };
+    // The two parts were reasoned about separately, and the second's reasoning
+    // came after text that is now part of the same message: neither can be
+    // sent back in place.
+    prev_obj.remove(crate::provider::reasoning_echo::KEY);
     for (key, value) in next {
+        if key == crate::provider::reasoning_echo::KEY {
+            continue;
+        }
         if key == "content" {
             let tail = value.as_str().unwrap_or_default();
             if let Some(Value::String(text)) = prev_obj.get_mut("content") {
@@ -834,12 +856,6 @@ const MIN_CHECKPOINT_TRIM_SAVINGS: i32 = 500;
 /// `outputs/` changed during the last window (reserving the forced
 /// `request_more_steps` pause for stalled turns).
 const AUTO_PROGRESS_EXTENSIONS: u32 = 2;
-
-/// Soft per-step reasoning budget for routine intermediate tool-call steps
-/// when neither a delegate `reasoning_cap` nor an explicit `thinking_effort`
-/// is set. Leaves `max_tokens` untouched so large tool arguments are never
-/// truncated, while capping runaway thinking monologues on intermediate turns.
-const INTERMEDIATE_STEP_REASONING_CAP: i32 = 2_048;
 
 /// Carried in the result of a collection the loop performed because the model
 /// answered with specialist tickets outstanding. In the tool result rather than
@@ -1355,6 +1371,31 @@ fn tools_fingerprint(tools: &[Value]) -> u64 {
     }
     tools.len().hash(&mut h);
     h.finish()
+}
+
+/// Tokens the tool definitions add to a request, counted once per distinct
+/// list (`cache` is `(fingerprint, tokens)`).
+fn schema_tokens(tools: &[Value], cache: &mut Option<(u64, i32)>) -> i32 {
+    if tools.is_empty() {
+        return 0;
+    }
+    let key = tools_fingerprint(tools);
+    match *cache {
+        Some((k, n)) if k == key => n,
+        _ => {
+            let n = tokens::count_text_tokens(&serde_json::to_string(tools).unwrap_or_default());
+            *cache = Some((key, n));
+            n
+        }
+    }
+}
+
+fn has_image(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .any(|b| matches!(b["type"].as_str(), Some("image" | "image_url")))
 }
 
 /// A call's arguments as JSON, whether the provider sent them as an object
@@ -2044,6 +2085,9 @@ pub struct AgentLoop {
     pathway_fired_signals: Vec<adaptive_pathway::engine::FiredSignal>,
 }
 
+/// Returns a picture, so it is only for models that take them.
+const READ_IMAGE_TOOL: &str = "lean_read_image";
+
 /// One turn's tool gate: the catalog, the ungated tool list it filters, and the
 /// chat's [`tool_gate::GateState`] as it stands.
 struct TurnGate {
@@ -2053,7 +2097,23 @@ struct TurnGate {
     /// A group was loaded mid-turn; rebuild the offered list before the next
     /// model call.
     dirty: std::sync::atomic::AtomicBool,
+    /// Changing the list would cost too much now: see `tool_gate`'s third
+    /// rule. Follows the chat's size and what its replies report.
+    costly: std::sync::atomic::AtomicBool,
+    /// The list differs from the one the chat's last call was sent with.
+    changed: std::sync::atomic::AtomicBool,
     app_id: String,
+}
+
+/// What came of asking for a group.
+enum GroupLoad {
+    Unknown,
+    /// In the tool list already.
+    Listed,
+    /// Joins the list at the next step.
+    Joins(tool_gate::GateState),
+    /// To be called through `use_tool`; the list stays as it is.
+    Called(tool_gate::GateState),
 }
 
 impl TurnGate {
@@ -2069,25 +2129,54 @@ impl TurnGate {
         let mut tools = self.all_tools.clone();
         tool_gate::filter(&mut tools, &self.catalog, &loaded);
         tools.push(tool_gate::load_group_tool(&self.catalog));
+        tools.push(tool_gate::use_tool());
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         tools
     }
 
-    /// Load `group` if it is gateable and not yet loaded. Returns the state to
-    /// persist when something changed.
-    fn load(&self, group: &str) -> Option<tool_gate::GateState> {
+    /// Give the model `group`: in the tool list, or, when changing that is
+    /// costly, by definition only.
+    fn load(&self, group: &str) -> GroupLoad {
+        use std::sync::atomic::Ordering::SeqCst;
         if !tool_gate::gateable(&self.catalog)
             .iter()
             .any(|g| g.name == group)
         {
-            return None;
+            return GroupLoad::Unknown;
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !st.groups.insert(group.to_string()) {
-            return None;
+        if st.groups.contains(group) {
+            return GroupLoad::Listed;
         }
-        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        Some(st.clone())
+        if self.costly.load(SeqCst) {
+            st.called.insert(group.to_string());
+            return GroupLoad::Called(st.clone());
+        }
+        st.called.remove(group);
+        st.groups.insert(group.to_string());
+        self.dirty.store(true, SeqCst);
+        GroupLoad::Joins(st.clone())
+    }
+
+    /// The tools of one group.
+    fn tools_of<'a>(&'a self, group: &'a str) -> impl Iterator<Item = &'a ToolDefinition> {
+        self.all_tools.iter().filter(move |t| {
+            tool_gate::group_of(&self.catalog, &t.name).is_some_and(|g| g.name == group)
+        })
+    }
+
+    /// `messages` with calls to unlisted tools as the model wrote them, or
+    /// `None` when there are none.
+    fn as_written(&self, messages: &[Value]) -> Option<Vec<Value>> {
+        let groups = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .groups
+            .clone();
+        tool_gate::rewrap_calls(messages, |name| {
+            tool_gate::group_of(&self.catalog, name).is_none_or(|g| groups.contains(&g.name))
+        })
     }
 }
 
@@ -2392,15 +2481,34 @@ impl AgentLoop {
         let workspace_snapshot: Option<String> = match (cached_snapshot, cwd) {
             (Some(hit), _) => Some(hit),
             (None, Some(dir)) => {
-                // A directory walk: off the async thread, since a cold or
-                // network folder can take a while to list.
-                let owned = dir.to_string();
-                let rendered = tokio::task::spawn_blocking(move || {
-                    crate::agent::context::workspace_snapshot::block(&owned)
-                })
-                .await
-                .ok()
-                .flatten();
+                // After a restart, the listing this chat's prompt already
+                // starts with: a fresh one would differ, and the provider
+                // would read the whole chat again.
+                let stored = sessions::workspace_snapshot(&pool, session_id, dir)
+                    .await
+                    .unwrap_or_default();
+                let rendered = match stored {
+                    Some(block) => Some(block),
+                    None => {
+                        // A directory walk: off the async thread, since a cold
+                        // or network folder can take a while to list.
+                        let owned = dir.to_string();
+                        let block = tokio::task::spawn_blocking(move || {
+                            crate::agent::context::workspace_snapshot::block(&owned)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(b) = &block {
+                            if let Err(e) =
+                                sessions::set_workspace_snapshot(&pool, session_id, dir, b).await
+                            {
+                                tracing::debug!("could not keep the folder listing: {e}");
+                            }
+                        }
+                        block
+                    }
+                };
                 if let Some(r) = &rendered {
                     self.workspace_snapshots
                         .insert(session_id.to_string(), (dir.to_string(), r.clone()));
@@ -2479,21 +2587,28 @@ impl AgentLoop {
             .resolve_provider(session_id, effective_provider.as_deref())
             .await
             .ok();
-        let context_tokens_override = resolved_provider_id
-            .as_deref()
-            .and_then(|pid| self.router.context_length(pid));
+        if let Some(pid) = resolved_provider_id.as_deref() {
+            if !self.router.takes_images(pid) {
+                active_tools.retain(|t| t.name != READ_IMAGE_TOOL);
+            }
+        }
+        let context_tokens_override = match resolved_provider_id.as_deref() {
+            Some(pid) => {
+                let model = self.model_for(pid, effective_provider.as_deref(), model_override);
+                let ratio = self.router.calibration.ratio(&pool, pid, &model).await;
+                self.router
+                    .context_length(pid)
+                    .map(|n| calibration::to_ours(n, ratio))
+            }
+            None => None,
+        };
 
-        // Drop this session's *own* leftover turn-end work before starting a
-        // new turn: a compaction or title call for the previous message is
-        // superseded by the one about to run, and holding both would have two
-        // summarizers writing the same session's metadata.
-        //
-        // Scoped to this session on purpose. V1 cancelled by provider, which
-        // meant a new turn here aborted an unrelated session's compaction --
-        // work that session had already paid for and would silently lose.
-        // Freeing the endpoint from another session's background task is the
-        // queue's job, via `Priority::Background`.
-        self.cancel_background(session_id);
+        // Turn-end work from the previous message (compaction, a title, the
+        // learn pass) keeps running. It used to be aborted here, and a chat
+        // whose messages came quickly could put it off for ever. Each has its
+        // own lock against a second pass, and on a server that answers one
+        // request at a time it gives way to this turn (`wait_for_turns`,
+        // `preempt_signal`).
 
         // Adaptive Pathway turn-start hook: in-process recall so the model
         // sees learned behavioral beliefs *before* picking tools this turn.
@@ -2542,6 +2657,7 @@ impl AgentLoop {
                 &metadata,
                 user_message,
                 resolved_provider_id.as_deref().unwrap_or(""),
+                model_override,
                 &tool_scope,
                 &active_tools,
             )
@@ -2653,9 +2769,16 @@ impl AgentLoop {
         let recalled = preflight_recalled.as_deref();
 
         // Build initial context
+        // Who this turn is for, so the replies that model wrote go back with
+        // their reasoning.
+        let echo_model = resolved_provider_id
+            .as_deref()
+            .map(|pid| self.model_for(pid, effective_provider.as_deref(), model_override));
+        let echo_target = resolved_provider_id.as_deref().zip(echo_model.as_deref());
         let mut messages = match self
             .context
-            .build_messages(
+            .build_messages_for(
+                echo_target,
                 session_id,
                 user_message,
                 persona_override,
@@ -2812,18 +2935,10 @@ impl AgentLoop {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Remember a fire-and-forget task so a later turn on the same provider
-    /// can abort it. Also drops handles that have already finished, so the
-    /// vector cannot grow across a long session.
     /// Record turn-end background work (compaction, title derivation, the
-    /// pathway learn pass) against the **session** that spawned it.
-    ///
-    /// V1 keyed this by provider, which was right when one client owned the
-    /// daemon and wrong the moment two sessions shared an endpoint: starting a
-    /// turn on session A would abort session B's in-flight compaction, so B
-    /// silently lost work it had already paid for. Cross-session contention
-    /// for the endpoint is the queue's job (see `provider::queue`), not
-    /// something to resolve by cancelling someone else's turn-end work.
+    /// pathway learn pass) against the **session** that spawned it, so
+    /// deleting the chat stops it. Drops handles that have already finished,
+    /// so the vector cannot grow across a long session.
     fn track_background(&self, session_id: &str, handle: tokio::task::AbortHandle) {
         let mut entry = self
             .background_tasks
@@ -2831,32 +2946,6 @@ impl AgentLoop {
             .or_default();
         entry.retain(|h| !h.is_finished());
         entry.push(handle);
-    }
-
-    /// Abort any turn-end background work still running against this provider.
-    ///
-    /// Called at the top of a turn. Aborting drops the in-flight `reqwest`
-    /// future, which closes the connection and lets a single-slot server free
-    /// the slot immediately — rather than the user's message waiting out a
-    /// summarization it never asked for. See `Agent::background_tasks` for why
-    /// this loses nothing.
-    fn cancel_background(&self, session_id: &str) {
-        if let Some((_, handles)) = self.background_tasks.remove(session_id) {
-            let live = handles.iter().filter(|h| !h.is_finished()).count();
-            if live > 0 {
-                // `info`, not `debug`: an aborted learn pass leaves its range
-                // to the idle sweep, and when that went wrong the only sign
-                // was memory that silently stopped growing.
-                tracing::info!(
-                    session_id,
-                    live,
-                    "aborting this session's own turn-end background work"
-                );
-            }
-            for h in handles {
-                h.abort();
-            }
-        }
     }
 
     /// Fire off a compaction pass for this session and return immediately.
@@ -2942,13 +3031,7 @@ impl AgentLoop {
                 ),
             }
         });
-        // A forced pass is not tracked: it runs because the chat overflowed,
-        // and the user's next message would otherwise abort it - and with it
-        // the only thing that can make that message fit. Aborted on every
-        // retry, the chat could never recover.
-        if !force {
-            self.track_background(&tracked_session, handle.abort_handle());
-        }
+        self.track_background(&tracked_session, handle.abort_handle());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2971,6 +3054,7 @@ impl AgentLoop {
         metadata: &Value,
         user_message: &str,
         provider_now: &str,
+        model_override: Option<&str>,
         app_id: &str,
         tools: &[ToolDefinition],
     ) -> Option<TurnGate> {
@@ -2997,6 +3081,15 @@ impl AgentLoop {
             .and_then(|m| m.created_at)
             .and_then(|t| (chrono::Utc::now() - t).to_std().ok());
         let previous = tool_gate::GateState::read(metadata);
+        let last_prompt = crate::storage::usage::last_prompt_tokens(&self.pool, session_id)
+            .await
+            .unwrap_or_default();
+        let costly = !recent.is_empty()
+            && self.router.tool_change_is_costly(
+                provider_now,
+                &self.router.resolve_model(provider_now, model_override),
+                last_prompt,
+            );
         // Groups this turn's attachments load whatever the model says: the
         // files listed in the message, and (on a chat's first turn) the chat's
         // attached paths.
@@ -3012,7 +3105,13 @@ impl AgentLoop {
             provider_now,
             idle,
             cache_ttl: Duration::from_secs(decider.config.cache_ttl_secs),
+            keeps_cache: costly && !self.router.is_hosted(provider_now),
         });
+        // What the model was already calling joins the list at a cold moment.
+        let called = previous
+            .as_ref()
+            .map(|p| p.called.clone())
+            .unwrap_or_default();
 
         let next = match moment {
             tool_gate::Moment::Waiting => return None,
@@ -3036,12 +3135,14 @@ impl AgentLoop {
                         let mut groups =
                             tool_gate::decide_cold(&catalog, &answers, thresholds.tool_gating_cold);
                         groups.extend(forced.iter().cloned());
+                        groups.extend(called);
                         if groups.len() < tool_gate::gateable(&catalog).len() {
                             hub.note_acted(app_id, Feature::ToolGating);
                         }
                         tracing::debug!(session_id, ?reason, ?groups, "tool set decided");
                         tool_gate::GateState {
                             groups,
+                            called: Default::default(),
                             compacted: session.compacted_through_rowid,
                             provider: provider_now.to_string(),
                             epoch: previous.as_ref().map_or(0, |p| p.epoch + 1),
@@ -3055,10 +3156,14 @@ impl AgentLoop {
                     None => {
                         let mut kept = previous.clone()?;
                         kept.groups.extend(forced.iter().cloned());
+                        kept.groups.extend(called);
+                        kept.called.clear();
                         kept
                     }
                 }
             }
+            // The list stays as it is; the model loads what it finds missing.
+            tool_gate::Moment::Warm if costly => previous.clone()?,
             tool_gate::Moment::Warm => {
                 let current = previous.clone()?;
                 let unloaded: Vec<&crate::decider::ToolGroup> = tool_gate::gateable(&catalog)
@@ -3089,6 +3194,7 @@ impl AgentLoop {
                         );
                     }
                 }
+                next.called = &next.called - &next.groups;
                 if next.groups != current.groups {
                     hub.note_acted(app_id, Feature::ToolGating);
                     tracing::debug!(session_id, groups = ?next.groups, "tool group added");
@@ -3099,11 +3205,15 @@ impl AgentLoop {
         if previous.as_ref() != Some(&next) {
             persist_gate_state(&self.pool, session_id, &next).await;
         }
+        let changed =
+            moment == tool_gate::Moment::Warm && previous.is_some_and(|p| p.groups != next.groups);
         Some(TurnGate {
             catalog,
             all_tools: tools.to_vec(),
             state: std::sync::Mutex::new(next),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            costly: std::sync::atomic::AtomicBool::new(costly),
+            changed: std::sync::atomic::AtomicBool::new(changed),
             app_id: app_id.to_string(),
         })
     }
@@ -3137,6 +3247,20 @@ impl AgentLoop {
                 Some((session_id.to_string(), owner.clone(), default.clone()));
         }
         (owner, default)
+    }
+
+    /// A provider's window counted in our own tokens (`agent::calibration`).
+    async fn window_in_our_tokens(&self, pool: &SqlitePool, provider_id: &str, model: &str) -> i32 {
+        let window = self
+            .router
+            .context_length(provider_id)
+            .unwrap_or(self.context.config().max_context_tokens);
+        let ratio = self
+            .router
+            .calibration
+            .ratio(pool, provider_id, model)
+            .await;
+        calibration::to_ours(window, ratio)
     }
 
     /// Resolve a provider for this turn, scoped to the session's owning app.
@@ -3488,6 +3612,7 @@ impl AgentLoop {
         // step-nudge branches mutate their own view of it, but a `Vec<Value>`
         // clone is far cheaper than redoing the conversion.
         let mut tools_base: Vec<Value> = tools_to_openai_format(active_tools);
+        let session_key = provider_session_key(session_id);
         // Resolved once per turn rather than per attempt: an unknown name
         // yields `None` (no preset), never someone else's settings.
         let preset = metadata
@@ -3596,6 +3721,9 @@ impl AgentLoop {
         let mut failed_calls: HashMap<u64, u32> = HashMap::new();
         // (fingerprint of `tools_for_turn`, its schemas' token count).
         let mut schema_tokens_cache: Option<(u64, i32)> = None;
+        // Whether this turn has already compared the provider's token count
+        // with ours.
+        let mut calibrated = false;
         let mut pages_read: u32 = 0;
         // `outputs/` from step to step, and whether the step just granted
         // more steps at a checkpoint (the turn is trimmed on the next one).
@@ -3718,6 +3846,10 @@ impl AgentLoop {
             effective_provider.as_deref(),
             model_override,
         );
+
+        // Held for the whole turn, tools included, so background work on a
+        // one-at-a-time server waits for the turn rather than for a gap in it.
+        let turn_guard = self.router.begin_turn(&turn_provider_id);
 
         // Refused rather than downgraded. There is no cheaper host to fall back
         // to at this point — the picker already searched — and running anyway is
@@ -3869,6 +4001,8 @@ impl AgentLoop {
             if let Some(gate) = self.gate.as_ref() {
                 if gate.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     tools_base = tools_to_openai_format(&gate.offered());
+                    gate.changed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             let mut tools_for_turn: Vec<Value> = if provider_takes_tools {
@@ -3893,10 +4027,22 @@ impl AgentLoop {
             // mid-attempt the window may differ; that inconsistency predates
             // this code and is not worth diverging from the neighbouring
             // pattern to fix here.
-            let context_length = self
+            //
+            // Counted in our own tokens: `real_window` is the provider's
+            // figure, and `ratio` how many of its tokens one of ours comes
+            // to (`agent::calibration`).
+            let real_window = self
                 .router
                 .context_length(&provider_id)
                 .unwrap_or(self.context.config().max_context_tokens);
+            let ratio = self
+                .router
+                .calibration
+                .ratio(pool, &provider_id, &turn_provider_model)
+                .await;
+            let context_length = calibration::to_ours(real_window, ratio);
+            // What the user is told is in the provider's tokens.
+            let shown = |n: i32| calibration::to_theirs(n, ratio);
             let token_cfg = self.context.config();
             let wrapup_reserve = tokens::context_reserve_tokens(
                 context_length,
@@ -3904,6 +4050,11 @@ impl AgentLoop {
                 token_cfg.wrapup_reserve_cap,
             );
             let mut projected_input = tokens::projected_input_tokens(last_usage, &messages);
+            if last_usage.is_none() {
+                // Nothing reported yet to include the tool definitions.
+                projected_input = projected_input
+                    .saturating_add(schema_tokens(&tools_for_turn, &mut schema_tokens_cache));
+            }
             let mut wrapup_due = tokens::wrapup_due(projected_input, context_length, wrapup_reserve);
 
             // The step after a checkpoint the model answered: it has just
@@ -3960,7 +4111,9 @@ impl AgentLoop {
                             tool_name: Some("__checkpoint_trim__".into()),
                             tool_result: Some(format!(
                                 "Trimmed earlier steps of this turn at the checkpoint \
-                                 ({before} → {after} tokens)."
+                                 ({} → {} tokens).",
+                                shown(before),
+                                shown(after)
                             )),
                             session_id: Some(session_id.to_string()),
                             ..Default::default()
@@ -4013,8 +4166,10 @@ impl AgentLoop {
                             tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
                             tool_result: Some(format!(
                                 "Trimmed earlier steps of this turn to stay inside this \
-                                 model's context window ({before} → {after} of \
-                                 {context_length} tokens). Continuing."
+                                 model's context window ({} → {} of \
+                                 {real_window} tokens). Continuing.",
+                                shown(before),
+                                shown(after)
                             )),
                             session_id: Some(session_id.to_string()),
                             ..Default::default()
@@ -4117,10 +4272,11 @@ impl AgentLoop {
                         tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
                         tool_result: Some(match reason {
                             WrapUpReason::Context => format!(
-                                "Close to this model's context limit ({projected_input} of \
-                                 {context_length} tokens used) — finishing this turn now. \
+                                "Close to this model's context limit ({} of \
+                                 {real_window} tokens used) — finishing this turn now. \
                                  Send another message to continue; the conversation will \
-                                 be compacted first."
+                                 be compacted first.",
+                                shown(projected_input)
                             ),
                             // Names the setting, because the fix for a delegate
                             // that keeps running out of time is a bigger budget
@@ -4225,25 +4381,7 @@ impl AgentLoop {
                     // Tool schemas ride along on every request and are
                     // routinely 2-6k tokens, so a count of `messages` alone
                     // understates what the provider will bill.
-                    // Counted once per distinct tool list: the list only
-                    // changes when the gate grows or the budget tool joins,
-                    // and re-encoding every schema each step near the edge
-                    // was the single largest BPE cost of a long turn.
-                    let schema_tokens = if tools_for_turn.is_empty() {
-                        0
-                    } else {
-                        let key = tools_fingerprint(&tools_for_turn);
-                        match schema_tokens_cache {
-                            Some((k, n)) if k == key => n,
-                            _ => {
-                                let n = tokens::count_text_tokens(
-                                    &serde_json::to_string(&tools_for_turn).unwrap_or_default(),
-                                );
-                                schema_tokens_cache = Some((key, n));
-                                n
-                            }
-                        }
-                    };
+                    let schema_tokens = schema_tokens(&tools_for_turn, &mut schema_tokens_cache);
                     let budget = context_length
                         .saturating_sub(PREFLIGHT_OUTPUT_FLOOR)
                         .saturating_sub(schema_tokens);
@@ -4279,8 +4417,10 @@ impl AgentLoop {
                                 tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
                                 tool_result: Some(format!(
                                     "Trimmed earlier steps of this turn to stay inside \
-                                     this model's context window ({before} → {after} of \
-                                     {context_length} tokens). Continuing."
+                                     this model's context window ({} → {} of \
+                                     {real_window} tokens). Continuing.",
+                                    shown(before),
+                                    shown(after)
                                 )),
                                 session_id: Some(session_id.to_string()),
                                 ..Default::default()
@@ -4354,9 +4494,10 @@ impl AgentLoop {
                                 tool_name: Some(CONTEXT_BUDGET_TOOL.into()),
                                 tool_result: Some(format!(
                                     "This turn's tool output no longer fits this model's \
-                                     context window ({final_count} of {context_length} tokens), \
+                                     context window ({} of {real_window} tokens), \
                                      so it was set aside; the answer is written from the \
-                                     model's notes and reports."
+                                     model's notes and reports.",
+                                    shown(final_count)
                                 )),
                                 session_id: Some(session_id.to_string()),
                                 ..Default::default()
@@ -4388,8 +4529,9 @@ impl AgentLoop {
                             event_type: SSEEventType::ProviderError,
                             error_message: Some(format!(
                                 "This conversation no longer fits in {model_label}'s \
-                                 {context_length}-token context window ({final_count} tokens \
+                                 {real_window}-token context window ({needed} tokens \
                                  needed). Older messages are being compacted now, which can take a                                  minute; send your message again once that finishes.",
+                                needed = shown(final_count),
                                 model_label =
                                     provider_model_for(&self.router, &provider_id, model_override),
                             )),
@@ -4461,6 +4603,7 @@ impl AgentLoop {
                 // because this runs once per tool-loop iteration and `Effort` is
                 // no longer `Copy` (it can carry a model-specific level string).
                 sampling.effort = effort.clone();
+                sampling.session_key = Some(session_key.clone());
                 if let Some(cap) = reasoning_cap {
                     if reasoning_exhausted {
                         // Latched. Drop to the delegate's low level *and* pin an
@@ -4494,17 +4637,6 @@ impl AgentLoop {
                             .max(0);
                         sampling.reasoning_max_tokens = Some(remaining);
                     }
-                } else if !in_wrapup
-                    && step > 0
-                    && !tools_for_turn.is_empty()
-                    && sampling.effort.is_none()
-                    && sampling.reasoning_max_tokens.is_none()
-                {
-                    // Soft per-step output guard for intermediate tool-call
-                    // turns: caps runaway thinking without limiting `max_tokens`
-                    // for large tool arguments or overriding explicit user
-                    // `thinking_effort` settings.
-                    sampling.reasoning_max_tokens = Some(INTERMEDIATE_STEP_REASONING_CAP);
                 }
                 if in_wrapup {
                     // Counter-intuitive and load-bearing: withdrawing the tools
@@ -4541,8 +4673,8 @@ impl AgentLoop {
                         sampling.no_tool_calls = true;
                     }
                     sampling.max_tokens = Some(tokens::wrapup_max_tokens(
-                        context_length,
-                        projected_input,
+                        real_window,
+                        shown(projected_input),
                         WRAPUP_MAX_TOKENS_FLOOR,
                         if salvaged {
                             SALVAGE_MAX_TOKENS
@@ -4567,15 +4699,21 @@ impl AgentLoop {
                 // rebuild the array anyway (system-message merge/hoist, tool
                 // argument stringification), so the caller's copy was pure
                 // duplicate work; they take `&[Value]` now and materialize once.
+                // Calls made through `use_tool` go back as the model wrote
+                // them; everywhere else they are the real tool's.
+                let as_written = self.gate.as_ref().and_then(|g| g.as_written(&messages));
                 let seeded: Option<Vec<Value>> = match &thought_seed_msg {
                     Some(seed) if step == 0 => {
-                        let mut o = messages.clone();
+                        let mut o = as_written.clone().unwrap_or_else(|| messages.clone());
                         o.push(seed.clone());
                         Some(o)
                     }
                     _ => None,
                 };
-                let outgoing: &[Value] = seeded.as_deref().unwrap_or(&messages);
+                let outgoing: &[Value] = seeded
+                    .as_deref()
+                    .or(as_written.as_deref())
+                    .unwrap_or(&messages);
                 // A `chat_completion` `Err` and a mid-stream failure from
                 // `process_stream` are the same kind of failure — a transient
                 // error that the retry/failover block below must handle with a
@@ -4642,12 +4780,32 @@ impl AgentLoop {
                         // turn from the model's notes and ask once more,
                         // rather than end it with nothing.
                         if let ProviderError::ContextExceeded { context_window, .. } = &e {
-                            let window = context_window.unwrap_or(context_length).max(1);
                             if let Some(real) = context_window {
                                 if Some(*real) != self.router.context_length(&provider_id) {
                                     self.router.set_context_length(&provider_id, *real);
                                 }
                             }
+                            // The refused prompt was at least a window long,
+                            // whatever our count of it said.
+                            let real = context_window.unwrap_or(real_window).max(1);
+                            if !has_image(&messages) {
+                                let ours = tokens::count_messages_tokens(&messages)
+                                    + schema_tokens(&tools_for_turn, &mut schema_tokens_cache);
+                                if ours < real {
+                                    self.router.calibration.observe(
+                                        &provider_id,
+                                        &provider_model,
+                                        real as i64,
+                                        ours as i64,
+                                    );
+                                }
+                            }
+                            let ratio = self
+                                .router
+                                .calibration
+                                .ratio(pool, &provider_id, &provider_model)
+                                .await;
+                            let window = calibration::to_ours(real, ratio).max(1);
                             let plan_pos =
                                 task_plan.as_ref().and_then(crate::plan::Plan::position);
                             if !salvaged {
@@ -4721,7 +4879,13 @@ impl AgentLoop {
                                         self.router.set_context_length(&provider_id, *real);
                                     }
                                 }
-                                let window = context_window.unwrap_or(context_length).max(1);
+                                let real = context_window.unwrap_or(real_window);
+                                let ratio = self
+                                    .router
+                                    .calibration
+                                    .ratio(pool, &provider_id, &provider_model)
+                                    .await;
+                                let window = calibration::to_ours(real, ratio).max(1);
                                 self.spawn_compaction(
                                     pool,
                                     session_id,
@@ -4825,7 +4989,8 @@ impl AgentLoop {
                 }
             };
 
-            let (content_buf, mut turn_tool_calls, finish_reason, turn_usage, timing) = turn_result;
+            let (content_buf, mut turn_tool_calls, finish_reason, mut turn_usage, timing) =
+                turn_result;
             // What arrived of a call the output limit cut off, out of the call
             // before it is saved anywhere (`cut_off`).
             let cut_off_partials =
@@ -4909,11 +5074,30 @@ impl AgentLoop {
             }
 
             // Record usage
-            if let Some(ref usage_val) = turn_usage {
-                let input_tokens = usage_val
-                    .get("input_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+            if let Some(usage_val) = turn_usage.as_mut() {
+                let count = |usage: &Value, key: &str| usage.get(key).and_then(Value::as_i64);
+                let input_tokens = count(usage_val, "input_tokens").unwrap_or(0);
+                // Our own count of the same prompt, once per turn: it is a
+                // full encode, and one sample is enough to follow a model.
+                let estimated = if calibrated || input_tokens <= 0 || has_image(&messages) {
+                    None
+                } else {
+                    calibrated = true;
+                    let ours = tokens::count_messages_tokens(&messages)
+                        + schema_tokens(&tools_for_turn, &mut schema_tokens_cache);
+                    self.router.calibration.observe(
+                        &provider_id,
+                        &provider_model,
+                        input_tokens,
+                        ours as i64,
+                    );
+                    Some(ours as i64)
+                };
+                let ratio = self
+                    .router
+                    .calibration
+                    .ratio(pool, &provider_id, &provider_model)
+                    .await;
                 // Mark taken here, before the assistant message is pushed
                 // below, so it cleanly separates "what the provider counted"
                 // from "what we appended after" — that split is what makes the
@@ -4921,37 +5105,60 @@ impl AgentLoop {
                 // re-encode of the transcript.
                 last_usage = Some((
                     messages.len(),
-                    i32::try_from(input_tokens).unwrap_or(i32::MAX),
+                    calibration::to_ours(i32::try_from(input_tokens).unwrap_or(i32::MAX), ratio),
                 ));
-                let output_tokens = usage_val
-                    .get("output_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let cache_count = |key: &str| {
-                    usage_val
-                        .get(key)
-                        .and_then(|v| v.as_i64())
-                        .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+                let mut call = crate::storage::usage::UsageRow {
+                    provider_id: provider_id.clone(),
+                    model: provider_model.clone(),
+                    prompt_tokens: input_tokens,
+                    completion_tokens: count(usage_val, "output_tokens").unwrap_or(0),
+                    cache_read_tokens: count(usage_val, "cache_read_tokens"),
+                    cache_creation_tokens: count(usage_val, "cache_creation_tokens"),
+                    estimated_prompt_tokens: estimated,
+                    ..Default::default()
                 };
-                let cache = crate::agent::context::stats::CacheTokens {
-                    read: cache_count("cache_read_tokens"),
-                    creation: cache_count("cache_creation_tokens"),
-                };
-
-                let _ = self
-                    .stats
-                    .record_usage(
-                        session_id,
-                        // Saturating casts, not `as i32`: a provider reporting a
-                        // token count over i32::MAX would otherwise wrap negative
-                        // and record garbage in the cost estimate.
-                        i32::try_from(input_tokens).unwrap_or(i32::MAX),
-                        i32::try_from(output_tokens).unwrap_or(i32::MAX),
-                        cache,
-                        &provider_id,
-                        &provider_model,
-                    )
-                    .await;
+                let prefill_ms = count(usage_val, crate::provider::base::PREFILL_KEY);
+                self.router.cache_costs.observe(
+                    &provider_id,
+                    &provider_model,
+                    &crate::provider::cache_cost::Call {
+                        prompt_tokens: input_tokens,
+                        cached_tokens: call.cache_read_tokens,
+                        prefill_ms,
+                        ttft_ms: timing.ttft_ms,
+                        tools_changed: self.gate.as_ref().is_some_and(|g| {
+                            g.changed.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        }),
+                    },
+                );
+                if let Some(gate) = self.gate.as_ref() {
+                    gate.costly.store(
+                        self.router.tool_change_is_costly(
+                            &provider_id,
+                            &provider_model,
+                            input_tokens,
+                        ),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+                let reported =
+                    count(usage_val, crate::provider::base::COST_KEY).map(|n| n as f64 / 1e8);
+                let (cost, source) = crate::agent::context::stats::call_cost(
+                    reported,
+                    self.router.pricing(&provider_id),
+                    &call,
+                );
+                if let Some(obj) = usage_val.as_object_mut() {
+                    obj.remove(crate::provider::base::COST_KEY);
+                    obj.remove(crate::provider::base::PREFILL_KEY);
+                    if let Some(cost) = cost {
+                        obj.insert("cost_usd".into(), json!(cost));
+                        obj.insert("cost_source".into(), json!(source));
+                    }
+                }
+                call.cost_usd = cost;
+                call.cost_source = source.map(String::from);
+                self.stats.record_usage(session_id, &call).await;
             }
 
             // Emit timing
@@ -5580,10 +5787,7 @@ impl AgentLoop {
                 let model = title_provider_model
                     .clone()
                     .unwrap_or_else(|| self.router.resolve_model(&pid, model_override));
-                let context_length = self
-                    .router
-                    .context_length(&pid)
-                    .unwrap_or(self.context.config().max_context_tokens);
+                let context_length = self.window_in_our_tokens(pool, &pid, &model).await;
                 self.finalize_structured(
                     session_id,
                     &mut messages,
@@ -5604,6 +5808,9 @@ impl AgentLoop {
             }
         }
 
+        // The turn's own calls are over: background work may use the server.
+        drop(turn_guard);
+
         // Post-turn compaction check — ONCE per turn, fire-and-forget. This
         // used to be awaited inline on EVERY tool-loop iteration: O(steps ×
         // history) DB reads plus a full summarizer stall between tool steps,
@@ -5620,10 +5827,8 @@ impl AgentLoop {
         // that will never be read past its report.
         let delegate = is_delegate(metadata);
         if let Some(pid) = last_provider_id.filter(|_| !delegate) {
-            let context_length = self
-                .router
-                .context_length(&pid)
-                .unwrap_or(self.context.config().max_context_tokens);
+            let model = last_provider_model.clone().unwrap_or_default();
+            let context_length = self.window_in_our_tokens(pool, &pid, &model).await;
             self.spawn_compaction(
                 pool,
                 session_id,
@@ -5827,11 +6032,10 @@ impl AgentLoop {
             let (answer, looked_up) = turn_answer_and_lookups(&messages);
             (event, shown, answer, looked_up)
         });
-        // Not registered with `track_background`, so the next turn never
-        // aborts it. The abort exists to free a single-slot provider, and
-        // ingest holds none: it only chunks and embeds locally. An aborted
-        // ingest lost the turn's pages outright. Extraction, which does use a
-        // model, runs in the memorabilia host's sweep instead.
+        // Not registered with `track_background`: ingest only chunks and
+        // embeds locally, and an aborted one lost the turn's pages outright.
+        // Extraction, which does use a model, runs in the memorabilia host's
+        // sweep instead.
         tokio::spawn(async move {
             let Some(engine) = mem_engine else {
                 return;
@@ -6264,6 +6468,7 @@ impl AgentLoop {
         // `count_text_tokens` runs a real BPE encode, and doing that on every
         // fragment of a long think would cost more than the think.
         let mut reasoning_buf = String::new();
+        let mut reasoning_blocks: Vec<Value> = Vec::new();
 
         while let Some(mut delta) = stream.next().await {
             // A mid-stream provider failure (connection drop, idle timeout,
@@ -6325,6 +6530,10 @@ impl AgentLoop {
                 }
             }
 
+            if let Some(blocks) = delta.reasoning_blocks.take() {
+                reasoning_blocks.extend(blocks);
+            }
+
             if let Some(reasoning) = delta.reasoning.take() {
                 if !reasoning.is_empty() {
                     // Reasoning counts toward the same ceiling as content —
@@ -6359,7 +6568,11 @@ impl AgentLoop {
 
             if let Some(ref tcs) = delta.tool_calls {
                 for tc in tcs {
-                    tool_calls.push(tc.clone());
+                    let mut tc = tc.clone();
+                    if self.gate.is_some() {
+                        tool_gate::unwrap_call(&mut tc.function);
+                    }
+                    tool_calls.push(tc);
                 }
             }
 
@@ -6406,6 +6619,7 @@ impl AgentLoop {
             .map(|v| v as i32)
             .unwrap_or_else(|| tokens::count_text_tokens(&reasoning_buf));
         timing.reasoning_text = reasoning_buf;
+        timing.reasoning_blocks = (!reasoning_blocks.is_empty()).then_some(reasoning_blocks);
         timing.finalize_rate(output_deltas);
 
         Ok((content_buf, tool_calls, finish_reason, usage, timing))
@@ -6777,6 +6991,23 @@ impl AgentLoop {
             return err;
         }
 
+        if self.gate.is_some() && tool_name == tool_gate::USE_TOOL {
+            let err = format!(
+                "{} needs `tool` (the tool's name) and `arguments` (an object).",
+                tool_gate::USE_TOOL
+            );
+            let _ = event_tx.send(SSEEvent {
+                event_type: SSEEventType::ToolFinish,
+                tool_name: Some(tool_name),
+                tool_result: Some(err.clone()),
+                tool_call_id: Some(tool_call_id.clone()),
+                session_id: Some(session_id.to_string()),
+                is_error: Some(true),
+                ..Default::default()
+            });
+            return err;
+        }
+
         // The tool gate. Its safety valve is answered here, and a call to a
         // tool the gate withheld (named from an older prompt, or guessed) still
         // runs — the gate shapes what is offered, it is not a permission — but
@@ -6788,33 +7019,25 @@ impl AgentLoop {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let result = match gate.load(&group) {
-                    Some(state) => {
-                        persist_gate_state(&self.pool, session_id, &state).await;
-                        if let Some(hub) = self.decider.as_ref() {
-                            hub.note_acted(&gate.app_id, crate::decider::Feature::ToolGating);
-                        }
-                        let names: Vec<&str> = gate
-                            .all_tools
-                            .iter()
-                            .filter(|t| {
-                                tool_gate::group_of(&gate.catalog, &t.name)
-                                    .is_some_and(|g| g.name == group)
-                            })
-                            .map(|t| t.name.as_str())
-                            .collect();
+                let loaded = gate.load(&group);
+                if let GroupLoad::Joins(state) | GroupLoad::Called(state) = &loaded {
+                    persist_gate_state(&self.pool, session_id, state).await;
+                    if let Some(hub) = self.decider.as_ref() {
+                        hub.note_acted(&gate.app_id, crate::decider::Feature::ToolGating);
+                    }
+                }
+                let result = match loaded {
+                    GroupLoad::Joins(_) => {
+                        let names: Vec<&str> =
+                            gate.tools_of(&group).map(|t| t.name.as_str()).collect();
                         format!(
                             "Loaded the `{group}` tools: {}. They are available from your next step.",
                             names.join(", ")
                         )
                     }
-                    None if tool_gate::gateable(&gate.catalog)
-                        .iter()
-                        .any(|g| g.name == group) =>
-                    {
-                        format!("The `{group}` tools are already loaded.")
-                    }
-                    None => format!("There is no tool group named `{group}`."),
+                    GroupLoad::Called(_) => tool_gate::definitions(&group, gate.tools_of(&group)),
+                    GroupLoad::Listed => format!("The `{group}` tools are already loaded."),
+                    GroupLoad::Unknown => format!("There is no tool group named `{group}`."),
                 };
                 let _ = event_tx.send(SSEEvent {
                     event_type: SSEEventType::ToolFinish,
@@ -6827,8 +7050,16 @@ impl AgentLoop {
                 return result;
             }
             if let Some(group) = tool_gate::group_of(&gate.catalog, &tool_name) {
-                if let Some(state) = gate.load(&group.name) {
-                    persist_gate_state(&self.pool, session_id, &state).await;
+                let known = {
+                    let st = gate.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.called.contains(&group.name) || st.groups.contains(&group.name)
+                };
+                if !known {
+                    if let GroupLoad::Joins(state) | GroupLoad::Called(state) =
+                        gate.load(&group.name)
+                    {
+                        persist_gate_state(&self.pool, session_id, &state).await;
+                    }
                 }
             }
         }
@@ -8357,6 +8588,7 @@ mod containment_order_tests {
                 &json!({}),
                 "summarize this pdf",
                 "p1",
+                None,
                 "kitty",
                 &gate_tools(),
             )
@@ -8369,7 +8601,8 @@ mod containment_order_tests {
                 "lean_file_read",
                 "lean_pdf_read_text",
                 tool_gate::LOAD_GROUP_TOOL,
-                "record"
+                "record",
+                tool_gate::USE_TOOL,
             ]
         );
         let meta = serde_json::from_str::<Value>(
@@ -8391,7 +8624,16 @@ mod containment_order_tests {
         let (agent_loop, session) = gated_loop(|_, _| 0.0, false).await;
         let msg = "Files provided by the user:\n- C:\\Users\\a\\Report.PDF\n\nWhat does it conclude?";
         let gate = agent_loop
-            .compute_tool_gate("s1", &session, &json!({}), msg, "p1", "kitty", &gate_tools())
+            .compute_tool_gate(
+                "s1",
+                &session,
+                &json!({}),
+                msg,
+                "p1",
+                None,
+                "kitty",
+                &gate_tools(),
+            )
             .await
             .unwrap();
         let groups = gate.state.lock().unwrap().groups.clone();
@@ -8410,6 +8652,7 @@ mod containment_order_tests {
                 &json!({}),
                 "hi",
                 "p1",
+                None,
                 "kitty",
                 &gate_tools(),
             )
@@ -8438,6 +8681,7 @@ mod containment_order_tests {
                 &json!({}),
                 "hi",
                 "p1",
+                None,
                 "kitty",
                 &gate_tools(),
             )
@@ -8475,6 +8719,105 @@ mod containment_order_tests {
             .unwrap()
             .groups
             .contains("web"));
+    }
+
+    /// On a server that re-reads slowly, a chat under way keeps its tool list:
+    /// the group's definitions come back as text, its tools run through
+    /// `use_tool`, and it joins the list once the chat is compacted.
+    #[tokio::test]
+    async fn a_slow_server_gets_the_definitions_instead_of_a_new_list() {
+        use crate::config::ProviderConfig;
+        use crate::storage::usage;
+        let (mut agent_loop, session) = gated_loop(|_, _| 0.0, false).await;
+        let config = ProviderConfig {
+            hosted: Some(false),
+            ..Default::default()
+        };
+        agent_loop.router.register_openai("p1", config);
+        let pool = agent_loop.pool.clone();
+        for role in ["user", "assistant"] {
+            sqlx::query("INSERT INTO messages (session_id, role, content) VALUES ('s1', ?, 'x')")
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let row = usage::UsageRow {
+            provider_id: "p1".into(),
+            prompt_tokens: 60_000,
+            ..Default::default()
+        };
+        usage::insert(&pool, "s1", &row).await.unwrap();
+        let state = tool_gate::GateState {
+            provider: "p1".into(),
+            ..Default::default()
+        };
+        let meta = |s: &tool_gate::GateState| json!({ tool_gate::META_KEY: s.to_value() });
+        let gate = agent_loop
+            .compute_tool_gate(
+                "s1",
+                &session,
+                &meta(&state),
+                "hi",
+                "p1",
+                None,
+                "kitty",
+                &gate_tools(),
+            )
+            .await
+            .unwrap();
+        let listed =
+            |g: &TurnGate| -> Vec<String> { g.offered().into_iter().map(|t| t.name).collect() };
+        let before = listed(&gate);
+        agent_loop.gate = Some(Arc::new(gate));
+        let (tx, _rx) = mpsc::unbounded_channel::<SSEEvent>();
+        let sink = dashmap::DashMap::new();
+        let out = agent_loop
+            .execute_one_tool_call(
+                "s1",
+                "c1".into(),
+                tool_gate::LOAD_GROUP_TOOL.into(),
+                json!({"group": "web"}),
+                &[],
+                Arc::new(Semaphore::new(1)),
+                &tx,
+                &sink,
+            )
+            .await;
+        assert!(out.contains(r#""tool":"lean_web_search""#), "{out}");
+        assert!(out.contains(tool_gate::USE_TOOL), "{out}");
+        let gate = agent_loop.gate.clone().unwrap();
+        assert!(!gate.dirty.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(listed(&gate), before);
+        let called = [json!({"role": "assistant", "tool_calls": [
+            {"id": "1", "function": {"name": "lean_web_search", "arguments": {}}}
+        ]})];
+        let sent = gate.as_written(&called).unwrap();
+        assert_eq!(
+            sent[0]["tool_calls"][0]["function"]["name"],
+            tool_gate::USE_TOOL
+        );
+
+        // Compacted since: the prompt is new anyway, so the group is listed.
+        let state = gate.state.lock().unwrap().clone();
+        assert!(state.called.contains("web") && !state.groups.contains("web"));
+        let mut session = session;
+        session.compacted_through_rowid = 5;
+        let gate = agent_loop
+            .compute_tool_gate(
+                "s1",
+                &session,
+                &meta(&state),
+                "hi",
+                "p1",
+                None,
+                "kitty",
+                &gate_tools(),
+            )
+            .await
+            .unwrap();
+        assert!(listed(&gate).contains(&"lean_web_search".to_string()));
+        assert!(gate.state.lock().unwrap().called.is_empty());
     }
 
     /// Regression: the write-class containment hard-deny used to run AFTER
@@ -8659,6 +9002,7 @@ mod containment_order_tests {
         let (tx, _rx) = mpsc::unbounded_channel::<SSEEvent>();
         let stream: Pin<Box<dyn Stream<Item = Delta> + Send>> =
             Box::pin(futures::stream::iter(vec![Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: None,
                 reasoning: None,
@@ -8684,6 +9028,7 @@ mod containment_order_tests {
         let stream: Pin<Box<dyn Stream<Item = Delta> + Send>> =
             Box::pin(futures::stream::iter(vec![
                 Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: Some("partial reply".into()),
                     reasoning: None,
@@ -8693,6 +9038,7 @@ mod containment_order_tests {
                     error_type: None,
                 },
                 Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -8713,6 +9059,7 @@ mod containment_order_tests {
         let (tx, _rx) = mpsc::unbounded_channel::<SSEEvent>();
         let stream: Pin<Box<dyn Stream<Item = Delta> + Send>> =
             Box::pin(futures::stream::iter(vec![Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: Some("hello".into()),
                 reasoning: None,

@@ -296,6 +296,7 @@ mod tests {
             model: None,
             memory_block: None,
             memory_trace: None,
+            reasoning_blocks: None,
         }
     }
 

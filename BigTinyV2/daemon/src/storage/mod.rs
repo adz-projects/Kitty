@@ -14,6 +14,7 @@ pub mod schedules;
 pub mod sessions;
 pub mod specialists;
 pub mod timings;
+pub mod usage;
 
 use sqlx::migrate::Migrate;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -557,6 +558,74 @@ mod tests {
             .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn a_folder_listing_outlives_a_restart_for_a_day_and_goes_to_a_branch() {
+        use sessions::{copy_workspace_snapshot, set_workspace_snapshot, workspace_snapshot};
+        let pool = get_test_pool().await;
+        for id in ["a", "b"] {
+            sessions::create_session(&pool, id, "").await.unwrap();
+        }
+        set_workspace_snapshot(&pool, "a", "/w", "listing")
+            .await
+            .unwrap();
+        copy_workspace_snapshot(&pool, "a", "b").await.unwrap();
+        for id in ["a", "b"] {
+            let got = workspace_snapshot(&pool, id, "/w").await.unwrap();
+            assert_eq!(got.as_deref(), Some("listing"));
+        }
+        assert_eq!(
+            workspace_snapshot(&pool, "a", "/other").await.unwrap(),
+            None
+        );
+        sqlx::query("UPDATE sessions SET workspace_snapshot_at = datetime('now', '-2 days')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(workspace_snapshot(&pool, "a", "/w").await.unwrap(), None);
+    }
+
+    /// The usage list moves out of each session's metadata, in order, and
+    /// leaves the rest of the metadata (and rows without any) alone.
+    #[tokio::test]
+    async fn recorded_usage_moves_from_the_metadata_into_its_table() {
+        let full = sqlx::migrate!("./migrations");
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = full
+            .iter()
+            .filter(|m| m.version < 44)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        before.run(&pool).await.unwrap();
+        let old = r#"{"cwd":"/w","usage":[{"prompt_tokens":10,"completion_tokens":2,"provider":"p","model":"m"},{"prompt_tokens":20,"completion_tokens":3,"provider":"p","model":"m","cache_read_tokens":0}]}"#;
+        for (id, meta) in [
+            ("a", Some(old)),
+            ("b", Some("not json")),
+            ("c", None),
+            ("d", Some("{}")),
+        ] {
+            sessions::create_session(&pool, id, "").await.unwrap();
+            sqlx::query("UPDATE sessions SET metadata = ? WHERE id = ?")
+                .bind(meta)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        full.run(&pool).await.unwrap();
+
+        let calls = super::usage::history(&pool, "a").await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["prompt_tokens"], 10);
+        assert!(calls[0].get("cache_read_tokens").is_none());
+        assert_eq!(calls[1]["cache_read_tokens"], 0);
+        let meta = |id: &'static str| sessions::get_session_metadata(&pool, id);
+        assert_eq!(meta("a").await.unwrap().unwrap(), r#"{"cwd":"/w"}"#);
+        assert_eq!(meta("b").await.unwrap().unwrap(), "not json");
+        assert_eq!(super::usage::totals(&pool, "b").await.unwrap().calls, 0);
     }
 
     /// Nothing in the daemon ever deleted a row before the retention sweep,
@@ -1321,6 +1390,7 @@ mod tests {
                 model: None,
                 memory_block: None,
                 memory_trace: None,
+                reasoning_blocks: None,
             },
             messages::MessageRow {
                 rowid: 0,
@@ -1338,6 +1408,7 @@ mod tests {
                 model: None,
                 memory_block: None,
                 memory_trace: None,
+                reasoning_blocks: None,
             },
         ];
         messages::save_messages(&pool, "msg-session-1", &msgs)

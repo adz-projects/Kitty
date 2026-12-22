@@ -622,6 +622,18 @@ pub fn apply_tool_mask(
     out
 }
 
+/// Take the reasoning a reply would send back (`reasoning_echo`) off it, once
+/// the tool output it reasoned about has been masked.
+fn drop_reasoning(msg: &mut Value) -> bool {
+    let dropped = msg
+        .as_object_mut()
+        .is_some_and(|o| o.remove(crate::provider::reasoning_echo::KEY).is_some());
+    if dropped {
+        crate::agent::tokens::clear_token_hint(msg);
+    }
+    dropped
+}
+
 /// [`apply_tool_mask`] on messages the caller owns: only the masked ones are
 /// touched, where the copying version cloned every message of the tail.
 pub fn tool_mask_in_place(messages: &mut [Value], reserve_floor_rowid: i64, cfg: &TokenManagementConfig) {
@@ -634,7 +646,14 @@ pub fn tool_mask_in_place(messages: &mut [Value], reserve_floor_rowid: i64, cfg:
         let msg = &messages[i];
         let role = msg.get("role").and_then(|v| v.as_str());
         let rowid = msg.get("rowid").and_then(|v| v.as_i64());
-        if role != Some("tool") || !rowid.is_some_and(|r| r < reserve_floor_rowid) {
+        if !rowid.is_some_and(|r| r < reserve_floor_rowid) {
+            continue;
+        }
+        if role == Some("assistant") {
+            drop_reasoning(&mut messages[i]);
+            continue;
+        }
+        if role != Some("tool") {
             continue;
         }
         let Some(masked_content) = msg

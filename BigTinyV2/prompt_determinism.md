@@ -53,18 +53,47 @@ change to the prompt has to respect.
   llama-server slot, `fnv1a64(session_id) % parallel_slots`, for providers
   that set `ProviderConfig::parallel_slots`. FNV rather than `DefaultHasher`
   because the latter is not stable across Rust releases.
-- **Anthropic `cache_control`** (`CacheConfig::anthropic_cache_control`): one
-  ephemeral breakpoint on the joined system block caches tools + system.
+- **`cache_control` marks** (`CacheConfig::anthropic_cache_control`, on by
+  default). Claude caches nothing without them, and OpenRouter passes them on
+  to Claude and Qwen. Two: the end of the system block, which covers the
+  tools, and the end of the prompt, which the next step and the next turn
+  both extend. A one-off call (a title, a summary) sends none.
+- **One upstream per chat.** OpenRouter gets a `session_id` and OpenAI a
+  `prompt_cache_key`, both derived from the session id, so a chat returns to
+  the server that holds its cache.
+- **The first message stays where it was sent.** It used to move into the
+  head from turn 2, which re-read everything behind it. Only compaction moves
+  it now, into `[Original request]`, when the exchange it opened is folded.
+- **Reasoning goes back only to the model that wrote it, in place**
+  (`provider/reasoning_echo.rs`, `messages.reasoning_blocks`): Claude's signed
+  blocks, OpenRouter's `reasoning_details`, DeepSeek's `reasoning_content`. A
+  self-hosted server gets none unless `echo_reasoning` is set, since common
+  templates drop old reasoning and the prompt would change in its middle.
+- **The folder listing is kept with the session** (`workspace_snapshot`, for a
+  day), so the first message after an engine restart starts with the same
+  bytes, and a branch starts with its parent's.
 - **Per-chat tool groups** (`agent/tool_gate.rs`, when an app configures a
   decision model with tool gating on): a chat's tool set is decided once and
   only ever **grows**; it is re-decided, and may shrink, only at a moment when
   the cache is already cold:
   - compaction has advanced `compacted_through_rowid` (the head was rewritten
     anyway);
-  - the chat has been idle longer than the provider's `cache_ttl_secs`;
+  - the chat has been idle longer than `cache_ttl_secs`, unless it is on a
+    server the user runs that re-reads slowly: that cache has no time limit;
   - the chat is a new branch or moved to another card.
 
-  Adding a group costs exactly one miss. If the decision model is unreachable,
+  Adding a group costs exactly one miss, so **where a miss is costly none is
+  added** (`provider/cache_cost.rs`, more than about 5 seconds or 2 cents).
+  The cost is measured per model from what replies report: how fast new prompt
+  tokens are read (llama-server's `timings.prompt_ms`, else the time to the
+  first token) and how much stayed cached the last time the list changed.
+  Until then a self-hosted server is assumed to read 500 tokens a second and
+  a hosted one 10,000. In that case `load_tool_group` returns the group's
+  definitions as its result, at the end of the prompt, and the model calls
+  them through `use_tool`, which is always listed while gating is on. The
+  engine turns the call into the real one as soon as it is parsed, and back
+  only in the request, so the history matches what the server has cached. The
+  group joins the list at the next cold moment. If the decision model is unreachable,
   a chat with no recorded set gets every tool and records nothing, so the first
   real decision never shrinks a warm prefix.
 
@@ -111,12 +140,12 @@ Still open: a delegate with an answer schema ends with a request that adds
 `response_format` and drops the tools (`finalize_structured`), one full
 miss per such delegate; the user changing the thinking level between turns
 is a miss on servers that render the effort first; and a tool group loaded
-mid-chat costs a miss of the whole prompt, not just the tail.
+mid-chat where a miss is cheap still costs one of the whole prompt.
 
 ## Measuring it
 
-Every model call's usage is appended to the session's `metadata.usage[]`
-(last 100) with `prompt_tokens`, `completion_tokens` and, when the provider
+Every model call's usage is a row of `llm_usage`, and a session's
+`metadata.usage[]` lists its last 100 with `prompt_tokens`, `completion_tokens` and, when the provider
 reported them:
 
 | field | Anthropic | OpenAI-compatible | llama-server |

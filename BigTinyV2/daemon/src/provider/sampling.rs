@@ -50,6 +50,7 @@ pub fn defaults_for(provider_type: &str, _model: &str) -> SamplingParams {
             // at all, so there is nothing to default here.
             effort: None,
             no_tool_calls: false,
+            session_key: None,
             // Same reasoning as `effort`: a provider has no reasoning-budget
             // setting to default, only the agent loop knows the run's cap.
             reasoning_max_tokens: None,
@@ -81,6 +82,7 @@ pub fn merge(configured: &SamplingParams, defaults: &SamplingParams) -> Sampling
         effort: configured.effort.clone().or_else(|| defaults.effort.clone()),
         // Set per request by the agent loop, never configured.
         no_tool_calls: false,
+        session_key: None,
     }
 }
 

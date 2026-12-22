@@ -247,6 +247,11 @@ impl SummarizerChain {
                 n as usize,
             )
         });
+        if preemptible {
+            self.router
+                .wait_for_turns(provider_id, SUMMARIZER_OVERALL_TIMEOUT)
+                .await;
+        }
         let mut preempt = self.router.preempt_signal(provider_id);
         preempt.mark_unchanged();
         let schema_spec = crate::provider::schema::ResponseSpec::schema(schema.clone());
@@ -926,6 +931,7 @@ mod tests {
         let runaway = "x".repeat(MAX_SUMMARIZER_TEXT_CHARS + 1);
         let stream: std::pin::Pin<Box<dyn futures::Stream<Item = Delta> + Send>> =
             Box::pin(futures::stream::iter(vec![Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: Some(runaway),
                 reasoning: None,
@@ -946,6 +952,7 @@ mod tests {
         use crate::provider::base::Delta;
         fn delta(content: Option<&str>, error_type: Option<&str>) -> Delta {
             Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: content.map(|s| s.to_string()),
                 reasoning: None,

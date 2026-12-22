@@ -67,7 +67,7 @@ Never a silently wrong-shaped call.
 | `GET /api/chat/{id}/stream` | rejoin a turn in progress |
 | `POST /api/chat/{id}/fork` | the fork belongs to the forking app |
 | `POST /api/chat/{id}/cancel`, `/compact`, `/approve` | `/compact` with nothing folded answers `{compacted: false, reason, skip}`; `skip` is `disabled`, `lock_held`, `nothing_to_fold`, `below_threshold`, `summarizer_failed` or `storage_failed` (2.5.0) |
-| `GET /api/chat/{id}/stats`, `/timings`, `/pending` | |
+| `GET /api/chat/{id}/stats`, `/timings`, `/pending` | `/stats` has `usage` (see "Usage and cost") and `provider_history`, the last 100 calls |
 
 **Approving a paused call.** `POST /api/chat/{id}/approve` takes
 `{action_id, decision, args_pattern?, message?}`. `decision` is `allow`,
@@ -627,9 +627,31 @@ no answer. **Escalation only**: an app holds a flagged command for a person and
 decides anything else exactly as it would have.
 
 **Tool gating** keeps a chat's tool set in its metadata (`tool_gate`) and adds
-a loop-only tool, `load_tool_group`, while gating is on. Usage entries in
-`metadata.usage[]` carry `cache_read_tokens` / `cache_creation_tokens` when the
-provider reports them.
+two loop-only tools, `load_tool_group` and `use_tool`, while gating is on. On a
+provider where a changed tool list would be slow or dear to read again, a group
+loads as text and its tools are called through `use_tool`; events and history
+always name the real tool.
+
+## Usage and cost
+
+`metadata.usage[]` on `GET /api/chat/{id}` and `provider_history` on `/stats`
+list a session's last 100 model calls: `prompt_tokens`, `completion_tokens`,
+`provider`, `model`, and when known `cache_read_tokens`,
+`cache_creation_tokens`, `cost_usd` and `cost_source`. A missing key means "not
+reported", not zero. They are stored in `llm_usage`, not in the metadata.
+
+`GET /api/chat/{id}/stats` → `usage` adds up every call: `calls`, the token
+counts, `cache_reported_prompt_tokens` (the prompt tokens `cache_read_tokens`
+is a share of), `cost_usd`, `estimated_calls` and `unpriced_calls`.
+
+A call costs what the provider says it did (`cost_source: "provider"`,
+OpenRouter's `usage.cost`), else its tokens at the provider config's `pricing`
+`{prompt, completion, cache_read?, cache_write?}`, in dollars a token
+(`"catalog"`), else nothing is claimed.
+
+Two more optional provider config keys: `echo_reasoning` (send plain reasoning
+text back, or never) and `vision: false` (the model takes no images, so it is
+not offered `lean_read_image`).
 
 ## Embeddings
 

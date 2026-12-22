@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod approval_policy;
+pub mod calibration;
 pub mod checkpoint;
 pub mod compaction;
 pub mod context;
@@ -105,23 +106,13 @@ pub struct Agent {
     /// block sits in the stable head that `build_messages` keeps
     /// byte-identical so llama-server/OpenAI prefix caches keep hitting, and
     /// re-rendering it every turn would invalidate that prefix the moment any
-    /// file in the folder changed.
+    /// file in the folder changed. Kept on the session row too
+    /// (`sessions::workspace_snapshot`), for the first turn after a restart.
     workspace_snapshots: Arc<DashMap<String, (String, String)>>,
     /// Handles for the fire-and-forget turn-end tasks (compaction, title
-    /// derivation, the pathway learn pass), keyed by the **session** that
-    /// spawned them -- see `AgentLoop::track_background` for why not by
-    /// provider.
-    ///
-    /// All three go to the *same* provider the chat does, and each may hold it
-    /// for `SUMMARIZER_OVERALL_TIMEOUT` (five minutes). Against a single-slot
-    /// endpoint that is a five-minute wall in front of the user's next
-    /// message — the concurrency gate makes it a queue instead of a crash, but
-    /// a queue is still a wall. A new turn aborts them and takes the slot.
-    ///
-    /// Safe because every one of them is best-effort and re-runs: compaction
-    /// fires again next turn (its CAS lock is released on drop), title
-    /// derivation re-checks whether the session is still unnamed, and the
-    /// learn pass comes round again on the next multiple of `learn_every_n`.
+    /// derivation, the pathway learn pass), keyed by the session that spawned
+    /// them, so deleting a chat stops them. A new turn does not: see
+    /// `ProviderRouter::wait_for_turns` for how they keep out of its way.
     background_tasks: Arc<DashMap<String, Vec<tokio::task::AbortHandle>>>,
     /// Per-app events published outside a turn's own stream -- approvals
     /// waiting, scheduled runs finishing. See `server::app_events`.

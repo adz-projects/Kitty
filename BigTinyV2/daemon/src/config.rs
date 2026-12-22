@@ -288,6 +288,32 @@ pub struct ProviderConfig {
     /// as `custom_openai` off the one-at-a-time default.
     #[serde(default)]
     pub hosted: Option<bool>,
+    /// Send the model its own earlier reasoning back as plain text. Absent:
+    /// decided from the service and model (`provider::reasoning_echo`), which
+    /// is off for a self-hosted server.
+    #[serde(default)]
+    pub echo_reasoning: Option<bool>,
+    /// The model's list price, for a service that does not report what a call
+    /// cost. The app sends it from a catalog; absent for a self-hosted model.
+    #[serde(default)]
+    pub pricing: Option<Pricing>,
+    /// `false` for a model known not to take images, which is then not offered
+    /// the tool that reads them. Absent: not known.
+    #[serde(default)]
+    pub vision: Option<bool>,
+}
+
+/// A model's list price in dollars per token.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pricing {
+    pub prompt: f64,
+    pub completion: f64,
+    /// Prompt tokens read from, or written to, the provider's cache. Absent:
+    /// charged as ordinary prompt tokens.
+    #[serde(default)]
+    pub cache_read: Option<f64>,
+    #[serde(default)]
+    pub cache_write: Option<f64>,
 }
 
 impl ProviderConfig {
@@ -807,7 +833,10 @@ fn default_server_port() -> u16 {
 pub struct CacheConfig {
     #[serde(default = "default_sort_tools")]
     pub sort_tools: bool,
-    #[serde(default)]
+    /// Mark what Claude should cache. It caches nothing without the marks,
+    /// and a cached prompt is read at a tenth of the price or less, so this
+    /// is on unless a config file says otherwise.
+    #[serde(default = "default_anthropic_cache_control")]
     pub anthropic_cache_control: bool,
 }
 
@@ -815,11 +844,15 @@ fn default_sort_tools() -> bool {
     true
 }
 
+fn default_anthropic_cache_control() -> bool {
+    true
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             sort_tools: default_sort_tools(),
-            anthropic_cache_control: false,
+            anthropic_cache_control: default_anthropic_cache_control(),
         }
     }
 }

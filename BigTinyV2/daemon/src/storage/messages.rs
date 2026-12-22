@@ -79,6 +79,11 @@ pub struct MessageRow {
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_trace: Option<String>,
+    /// JSON array: what `reasoning` is sent back to the model as
+    /// (`provider::reasoning_echo`). Never sent to a client.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing)]
+    pub reasoning_blocks: Option<String>,
 }
 
 /// SQLITE_BUSY (code 5) surfaces as `database is locked` / `database table
@@ -163,8 +168,8 @@ async fn save_messages_once(
         if msg.role != "system" {
             sqlx::query(
                 r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
-                                        reasoning, provider_id, model, memory_block, memory_trace)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
+                                        reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
             )
             .bind(&msg.id)
             // Bind the *function parameter*, not `msg.session_id`: the dedupe
@@ -184,6 +189,7 @@ async fn save_messages_once(
             .bind(&msg.model)
             .bind(&msg.memory_block)
             .bind(&msg.memory_trace)
+            .bind(&msg.reasoning_blocks)
             .execute(&mut *tx)
             .await?;
             inserted_this_batch.insert(msg.id.clone());
@@ -199,7 +205,7 @@ pub async fn get_messages_by_session(
 ) -> Result<Vec<MessageRow>, StorageError> {
     let rows = sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  reasoning, provider_id, model, memory_block, memory_trace
+                  reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks
            FROM messages WHERE session_id = ? ORDER BY rowid ASC"#
     )
     .bind(session_id)
@@ -263,7 +269,7 @@ pub async fn get_messages_after_rowid(
 ) -> Result<Vec<MessageRow>, StorageError> {
     let rows = sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  memory_block, memory_trace
+                  provider_id, model, memory_block, memory_trace, reasoning_blocks
            FROM messages WHERE session_id = ? AND rowid > ? ORDER BY rowid ASC"#
     )
     .bind(session_id)
@@ -387,6 +393,7 @@ mod tests {
             model: None,
             memory_block: None,
             memory_trace: None,
+            reasoning_blocks: None,
         }
     }
 

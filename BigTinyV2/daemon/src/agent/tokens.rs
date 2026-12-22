@@ -141,6 +141,11 @@ fn count_message_tokens_uncached(msg: &Value) -> i32 {
         total += count_text_tokens(&tool_call_id.to_string());
     }
 
+    // Reasoning sent back to the model that wrote it.
+    if let Some(blocks) = msg.get(crate::provider::reasoning_echo::KEY) {
+        total += crate::provider::reasoning_echo::estimated_tokens(blocks);
+    }
+
     // Small fixed overhead per message for role/framing tokens
     total + 4
 }

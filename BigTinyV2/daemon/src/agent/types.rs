@@ -33,6 +33,9 @@ pub struct TimingResult {
     /// The reasoning text itself, stored with the assistant message it
     /// preceded so a reloaded conversation (and an export) can show it.
     pub reasoning_text: String,
+    /// What that reasoning is sent back to the model as
+    /// (`provider::reasoning_echo`); `None` when the provider takes none.
+    pub reasoning_blocks: Option<Vec<serde_json::Value>>,
     /// The provider and model that actually answered this call -- after any
     /// failover, so not necessarily the session's pin.
     pub provider_id: Option<String>,

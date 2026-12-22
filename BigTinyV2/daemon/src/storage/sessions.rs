@@ -509,7 +509,7 @@ pub async fn update_session_config(
 }
 
 /// Atomically read-modify-write `sessions.metadata` inside one transaction.
-/// `SessionStats::record_usage` (fires after nearly every LLM call) and
+/// The turn loop's own writes (the task plan, the tool gate) and
 /// `PATCH /api/chat/{id}/config` (mode/provider/cwd changes) both do a
 /// read-then-write on this same column as two separate, unsynchronized pool
 /// calls — nothing stopped them (or two concurrent calls to either) from
@@ -575,6 +575,68 @@ pub async fn get_session_metadata(
             .fetch_optional(pool)
             .await?;
     Ok(metadata.map(|t| t.0))
+}
+
+/// How long a kept folder listing stands in for a new one. Past this no
+/// provider still has the prompt that began with it.
+const SNAPSHOT_MAX_AGE: &str = "-1 day";
+
+/// The listing of `cwd` this session's prompt starts with, if it was taken
+/// within the last day.
+pub async fn workspace_snapshot(
+    pool: &SqlitePool,
+    session_id: &str,
+    cwd: &str,
+) -> Result<Option<String>, StorageError> {
+    let block: Option<Option<String>> = sqlx::query_scalar(
+        r#"SELECT workspace_snapshot FROM sessions
+           WHERE id = ? AND workspace_snapshot_cwd = ?
+             AND workspace_snapshot_at > datetime('now', ?)"#,
+    )
+    .bind(session_id)
+    .bind(cwd)
+    .bind(SNAPSHOT_MAX_AGE)
+    .fetch_optional(pool)
+    .await?;
+    Ok(block.flatten())
+}
+
+pub async fn set_workspace_snapshot(
+    pool: &SqlitePool,
+    session_id: &str,
+    cwd: &str,
+    block: &str,
+) -> Result<(), StorageError> {
+    sqlx::query(
+        r#"UPDATE sessions SET workspace_snapshot = ?, workspace_snapshot_cwd = ?,
+               workspace_snapshot_at = datetime('now') WHERE id = ?"#,
+    )
+    .bind(block)
+    .bind(cwd)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Give a branch its parent's listing, so its prompt starts as the parent's
+/// does and the provider's cache still matches.
+pub async fn copy_workspace_snapshot(
+    pool: &SqlitePool,
+    from: &str,
+    to: &str,
+) -> Result<(), StorageError> {
+    sqlx::query(
+        r#"UPDATE sessions SET (workspace_snapshot, workspace_snapshot_cwd, workspace_snapshot_at)
+             = (SELECT workspace_snapshot, workspace_snapshot_cwd, workspace_snapshot_at
+                FROM sessions WHERE id = ?1)
+           WHERE id = ?2"#,
+    )
+    .bind(from)
+    .bind(to)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Atomically claim the compaction lock for a session via compare-and-swap:

@@ -1,8 +1,10 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::config::Pricing;
 use crate::storage::messages;
 use crate::storage::sessions;
+use crate::storage::usage;
 
 /// Session statistics: token counts, usage history, compaction state.
 pub struct SessionStats {
@@ -33,18 +35,12 @@ impl SessionStats {
         let tokens_received = agg.assistant_tokens;
         let current_context = agg.all_tokens;
 
-        let meta: serde_json::Value = session
-            .metadata
-            .as_ref()
-            .and_then(|m| serde_json::from_str(m).ok())
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-        let cost_tokens = tokens_sent + tokens_received;
-        let estimated_cost = if cost_tokens > 0 {
-            round_6(cost_tokens as f64 * 0.000003)
-        } else {
-            0.0
-        };
+        let history = usage::history(&self.pool, session_id)
+            .await
+            .map_err(|e| format!("Failed to fetch usage: {}", e))?;
+        let used = usage::totals(&self.pool, session_id)
+            .await
+            .map_err(|e| format!("Failed to fetch usage: {}", e))?;
 
         let memory_slots: Option<Value> = session
             .memory_slots
@@ -57,68 +53,53 @@ impl SessionStats {
             "tokens_sent": tokens_sent,
             "tokens_received": tokens_received,
             "current_context_tokens": current_context,
-            "estimated_cost_usd": estimated_cost,
-            "provider_history": meta.get("usage").unwrap_or(&json!([])),
+            "estimated_cost_usd": round_6(used.cost_usd),
+            "usage": {
+                "calls": used.calls,
+                "prompt_tokens": used.prompt_tokens,
+                "completion_tokens": used.completion_tokens,
+                "cache_read_tokens": used.cache_read_tokens,
+                "cache_reported_prompt_tokens": used.cache_reported_prompt_tokens,
+                "cost_usd": round_6(used.cost_usd),
+                "estimated_calls": used.estimated_calls,
+                "unpriced_calls": used.unpriced_calls,
+            },
+            "provider_history": history,
             "compacted_through_rowid": session.compacted_through_rowid,
             "memory_slots": memory_slots,
         }))
     }
 
-    /// Record LLM usage for a session.
-    pub async fn record_usage(
-        &self,
-        session_id: &str,
-        prompt_tokens: i32,
-        completion_tokens: i32,
-        cache: CacheTokens,
-        provider: &str,
-        model: &str,
-    ) -> Result<(), String> {
-        sessions::update_metadata_with(&self.pool, session_id, move |mut meta| {
-            let mut usage: Vec<serde_json::Value> = meta
-                .get("usage")
-                .and_then(|u| u.as_array())
-                .cloned()
-                .unwrap_or_default();
-
-            let mut entry = json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "provider": provider,
-                "model": model,
-            });
-            // Only when the provider reported them: an absent key means "not
-            // reported", which is not the same as a cache miss (0).
-            if let Some(obj) = entry.as_object_mut() {
-                if let Some(n) = cache.read {
-                    obj.insert("cache_read_tokens".into(), json!(n));
-                }
-                if let Some(n) = cache.creation {
-                    obj.insert("cache_creation_tokens".into(), json!(n));
-                }
-            }
-            usage.push(entry);
-
-            if usage.len() > 100 {
-                usage = usage[usage.len() - 100..].to_vec();
-            }
-
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("usage".to_string(), json!(usage));
-            }
-            meta
-        })
-        .await
-        .map_err(|e| format!("Failed to update session config: {}", e))
+    /// Record one model call.
+    pub async fn record_usage(&self, session_id: &str, call: &usage::UsageRow) {
+        if let Err(e) = usage::insert(&self.pool, session_id, call).await {
+            tracing::warn!(session_id, "could not record a call's usage: {e}");
+        }
     }
 }
 
-/// Prompt-cache counts for one model call, as the provider reported them.
-/// See `prompt_determinism.md` for what each provider means by them.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CacheTokens {
-    pub read: Option<i32>,
-    pub creation: Option<i32>,
+/// What a call cost and who says so: the service's own figure when it gave
+/// one, else its tokens at the model's list price, else unknown.
+pub fn call_cost(
+    reported: Option<f64>,
+    pricing: Option<Pricing>,
+    call: &usage::UsageRow,
+) -> (Option<f64>, Option<&'static str>) {
+    if reported.is_some() {
+        return (reported, Some("provider"));
+    }
+    let Some(p) = pricing else {
+        return (None, None);
+    };
+    let read = call.cache_read_tokens.unwrap_or(0).max(0);
+    let written = call.cache_creation_tokens.unwrap_or(0).max(0);
+    // Cached tokens are part of the prompt total, for every provider.
+    let fresh = (call.prompt_tokens - read - written).max(0);
+    let cost = fresh as f64 * p.prompt
+        + read as f64 * p.cache_read.unwrap_or(p.prompt)
+        + written as f64 * p.cache_write.unwrap_or(p.prompt)
+        + call.completion_tokens.max(0) as f64 * p.completion;
+    (Some(cost), Some("catalog"))
 }
 
 fn round_6(v: f64) -> f64 {
@@ -133,5 +114,64 @@ mod tests {
     fn test_round_6() {
         assert!((round_6(0.1234567) - 0.123457).abs() < f64::EPSILON);
         assert_eq!(round_6(0.0), 0.0);
+    }
+
+    fn call(prompt: i64, read: Option<i64>, written: Option<i64>) -> usage::UsageRow {
+        usage::UsageRow {
+            provider_id: "p".into(),
+            model: "m".into(),
+            prompt_tokens: prompt,
+            completion_tokens: 100,
+            cache_read_tokens: read,
+            cache_creation_tokens: written,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_providers_own_cost_wins_then_the_list_price_with_its_cache_discount() {
+        let price = Some(Pricing {
+            prompt: 1e-6,
+            completion: 5e-6,
+            cache_read: Some(1e-7),
+            cache_write: Some(1.25e-6),
+        });
+        let c = call(10_000, Some(8_000), Some(1_000));
+        assert_eq!(
+            call_cost(Some(0.5), price, &c),
+            (Some(0.5), Some("provider"))
+        );
+        let (cost, source) = call_cost(None, price, &c);
+        // 1,000 fresh, 8,000 read, 1,000 written, 100 out.
+        assert_eq!(round_6(cost.unwrap()), 0.00355);
+        assert_eq!(source, Some("catalog"));
+        assert_eq!(call_cost(None, None, &c), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_chats_calls_add_up_and_list_as_before() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sessions::create_session(&pool, "s", "").await.unwrap();
+        let stats = SessionStats::new(pool);
+        let mut first = call(10_000, None, None);
+        first.cost_usd = Some(0.01);
+        first.cost_source = Some("provider".into());
+        stats.record_usage("s", &first).await;
+        stats
+            .record_usage("s", &call(12_000, Some(9_000), None))
+            .await;
+
+        let got = stats.get_stats("s").await.unwrap();
+        assert_eq!(got["usage"]["calls"], 2);
+        assert_eq!(got["usage"]["cache_read_tokens"], 9_000);
+        // Only the call that reported its cache counts towards the share.
+        assert_eq!(got["usage"]["cache_reported_prompt_tokens"], 12_000);
+        assert_eq!(got["usage"]["unpriced_calls"], 1);
+        assert_eq!(got["estimated_cost_usd"], 0.01);
+        let history = got["provider_history"].as_array().unwrap();
+        assert_eq!(history[0]["prompt_tokens"], 10_000);
+        assert!(history[0].get("cache_read_tokens").is_none());
+        assert_eq!(history[1]["cache_read_tokens"], 9_000);
     }
 }

@@ -7,6 +7,7 @@ use crate::agent::compaction::{
 };
 use crate::agent::tokens::count_messages_tokens;
 use crate::config::TokenManagementConfig;
+use crate::provider::reasoning_echo;
 
 use crate::storage::messages;
 use crate::storage::sessions;
@@ -76,6 +77,41 @@ impl ContextBuilder {
     #[allow(clippy::too_many_arguments)]
     pub async fn build_messages(
         &self,
+        session_id: &str,
+        new_message: &str,
+        persona_override: Option<&str>,
+        images: Option<&[serde_json::Value]>,
+        max_context_tokens_override: Option<i32>,
+        chat_dir: Option<&str>,
+        cwd: Option<&str>,
+        workspace_snapshot: Option<&str>,
+        ap_hints: Option<&str>,
+        retrieved: Option<&str>,
+        thought_seed: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.build_messages_for(
+            None,
+            session_id,
+            new_message,
+            persona_override,
+            images,
+            max_context_tokens_override,
+            chat_dir,
+            cwd,
+            workspace_snapshot,
+            ap_hints,
+            retrieved,
+            thought_seed,
+        )
+        .await
+    }
+
+    /// [`Self::build_messages`] for a known `(provider id, model)`: the
+    /// replies that model wrote carry their reasoning (`reasoning_echo`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_messages_for(
+        &self,
+        target: Option<(&str, &str)>,
         session_id: &str,
         new_message: &str,
         persona_override: Option<&str>,
@@ -190,8 +226,15 @@ impl ContextBuilder {
 
         let mut last_seen_sections: std::collections::HashMap<MemorySectionKind, String> =
             std::collections::HashMap::new();
-        let _anchor_first_user = first_user_row.is_some();
-        if let Some(row) = &first_user_row {
+        // Until compaction folds it, the first message stays an ordinary user
+        // message at the start of the live tail (Layer 5.5), where the turn
+        // that sent it had it. Moving it into the head on the second turn made
+        // the two prompts differ right after the head, so every chat re-read
+        // its whole first turn, tool output included.
+        let folded_first = first_user_row
+            .as_ref()
+            .filter(|row| row.rowid <= compacted_through);
+        if let Some(row) = folded_first {
             // If Turn 0 had a recalled memory block persisted on `first_user_row`,
             // keep it anchored right before `[Original request]` inside the
             // stable head so Turn 1+ retain it without re-injecting it in the tail.
@@ -210,17 +253,12 @@ impl ContextBuilder {
                 row.content.as_deref().unwrap_or(""),
                 row.content_format.as_deref(),
             );
-            // Once the message itself has been folded into memory, the anchor
+            // The message itself has been folded into memory, so the anchor
             // is a reminder, not the only copy: keep its head and tail. Kept
             // whole, a chat that opened with a very large paste carried it in
             // every prompt forever, out of compaction's reach, and on a small
-            // window could never fit again. Unchanged until that fold, so the
-            // cached prefix moves only when compaction moves it anyway.
-            let text = if row.rowid <= compacted_through {
-                elide_middle(&text, ANCHOR_MAX_CHARS)
-            } else {
-                text
-            };
+            // window could never fit again.
+            let text = elide_middle(&text, ANCHOR_MAX_CHARS);
             messages.push(json!({
                 "role": "system",
                 "content": format!("[Original request]\n{text}")
@@ -244,12 +282,30 @@ impl ContextBuilder {
         // Remove system messages
         live_rows.retain(|r| r.role != "system");
 
-        // Remove anchored first user message
-        if let Some(fur) = &first_user_row {
-            live_rows.retain(|r| r.rowid != fur.rowid);
+        // The first user message is kept out of the budgeting below (it is
+        // never masked or trimmed; the rest of the chat is about it) and
+        // emitted ahead of the rest of the tail. Anything stored before it (a
+        // message posted into the chat outside a turn) stays before it.
+        let mut opening_rows: Vec<crate::storage::messages::MessageRow> = Vec::new();
+        if let Some(fur) = first_user_row
+            .as_ref()
+            .filter(|r| r.rowid > compacted_through)
+        {
+            let rest = live_rows
+                .iter()
+                .position(|r| r.rowid > fur.rowid)
+                .unwrap_or(live_rows.len());
+            opening_rows = live_rows.drain(..rest).collect();
         }
 
-        let live_messages: Vec<Value> = live_rows.iter().map(row_to_message).collect();
+        let live_messages: Vec<Value> = live_rows
+            .iter()
+            .map(|row| {
+                let mut msg = row_to_message(row);
+                attach_reasoning(&mut msg, row, target);
+                msg
+            })
+            .collect();
 
         // Budgeted by the live-tail cap, which is exactly the question this
         // floor answers: how much trailing history is allowed to stay
@@ -341,6 +397,27 @@ impl ContextBuilder {
             reserve_floor,
             live_tail_budget,
         );
+
+        // Layer 5.5: the opening of the chat, exactly as the first turn sent
+        // it. Part of `head` from here on, so the emergency valve below cannot
+        // drop the request everything else is about. Its images are sent again
+        // too (the first turn's prompt had them) until the mask passes it;
+        // from then on they are a placeholder, like the anchor's.
+        for row in &opening_rows {
+            if let Some(mb) = row.memory_block.as_deref().filter(|b| !b.trim().is_empty()) {
+                messages.push(json!({ "role": "system", "content": mb }));
+                record_memory_sections(mb, &mut last_seen_sections);
+            }
+            let mut msg = row_to_message(row);
+            if mask_floor > row.rowid && msg.get("content").is_some_and(Value::is_array) {
+                msg["content"] = json!(stored_content_as_text(
+                    row.content.as_deref().unwrap_or(""),
+                    row.content_format.as_deref(),
+                ));
+                crate::agent::tokens::clear_token_hint(&mut msg);
+            }
+            messages.push(msg);
+        }
 
         // Re-emit each stored memory block (Adaptive Pathway + Memorabilia
         // recall) as a `system` message right before the user message it was
@@ -571,6 +648,11 @@ impl ContextBuilder {
 
             let token_count = count_messages_tokens(std::slice::from_ref(msg));
             ids.push((idx, id.clone(), token_count));
+            // The row's count leaves the echoed reasoning out: whether it is
+            // sent depends on the model a later turn uses (`attach_reasoning`
+            // adds it back).
+            let blocks = msg.get(reasoning_echo::KEY);
+            let row_tokens = token_count - blocks.map_or(0, reasoning_echo::estimated_tokens);
             // Per-turn bookkeeping the loop attaches to an assistant message
             // (see `agent::loop_::annotate_assistant`). `_`-prefixed, so it
             // never reaches a provider.
@@ -589,7 +671,7 @@ impl ContextBuilder {
                 content,
                 tool_calls,
                 tool_call_id,
-                token_count: Some(token_count),
+                token_count: Some(row_tokens),
                 content_format,
                 created_at: None,
                 reasoning: private("_reasoning"),
@@ -597,6 +679,7 @@ impl ContextBuilder {
                 model: private("_model"),
                 memory_block: private("_memory_block"),
                 memory_trace: private("_memory_trace"),
+                reasoning_blocks: blocks.and_then(|b| serde_json::to_string(b).ok()),
             });
         }
 
@@ -800,6 +883,8 @@ fn merge_adjacent_assistant_text(messages: Vec<Value>) -> Vec<Value> {
                 );
                 if let Some(obj) = prev.as_object_mut() {
                     obj.insert("content".into(), Value::String(joined));
+                    // Two replies' reasoning cannot share one message.
+                    obj.remove(reasoning_echo::KEY);
                     // The stored count was for the first message alone.
                     obj.remove(crate::agent::tokens::TOKEN_HINT_KEY);
                 }
@@ -809,6 +894,44 @@ fn merge_adjacent_assistant_text(messages: Vec<Value>) -> Vec<Value> {
         out.push(m);
     }
     out
+}
+
+/// Give a reply loaded from its row the reasoning it was stored with, when
+/// `target` is the provider and model that wrote it.
+fn attach_reasoning(
+    msg: &mut Value,
+    row: &crate::storage::messages::MessageRow,
+    target: Option<(&str, &str)>,
+) {
+    let Some((provider, model)) = target else {
+        return;
+    };
+    if row.role != "assistant"
+        || row.provider_id.as_deref() != Some(provider)
+        || row.model.as_deref() != Some(model)
+    {
+        return;
+    }
+    let Some(blocks) = row
+        .reasoning_blocks
+        .as_deref()
+        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+        .filter(Value::is_array)
+    else {
+        return;
+    };
+    if let Some(t) = msg
+        .get(crate::agent::tokens::TOKEN_HINT_KEY)
+        .and_then(Value::as_i64)
+    {
+        crate::agent::tokens::stamp_token_hint(
+            msg,
+            t as i32 + reasoning_echo::estimated_tokens(&blocks),
+        );
+    }
+    msg["_provider_id"] = json!(provider);
+    msg["_model"] = json!(model);
+    msg[reasoning_echo::KEY] = blocks;
 }
 
 fn row_to_message(row: &crate::storage::messages::MessageRow) -> Value {
@@ -1384,6 +1507,48 @@ mod tests {
         assert_eq!(turn3[turn3.len() - 2]["content"], "r2", "no block right before the new message");
     }
 
+    /// A stored reply carries its reasoning only for the model that wrote it,
+    /// and the prompt of the next turn still starts with this turn's.
+    #[tokio::test]
+    async fn stored_reasoning_goes_back_to_its_own_model_and_keeps_the_prefix() {
+        let pool = test_pool().await;
+        sessions::create_session(&pool, "sess-r", "Test")
+            .await
+            .unwrap();
+        let builder = ContextBuilder::new(pool.clone(), TokenManagementConfig::default(), 2);
+        let build = |target: Option<(&'static str, &'static str)>, msg: &'static str| {
+            let b = &builder;
+            async move {
+                b.build_messages_for(
+                    target, "sess-r", msg, None, None, None, None, None, None, None, None, None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let wire = |m: &[Value]| crate::provider::wire::prepare_for_wire(m, "p", "m").into_owned();
+        let mut turn = build(Some(("p", "m")), "q1").await;
+        turn.push(json!({
+            "role": "assistant", "content": "a1", "_reasoning": "plan",
+            "_provider_id": "p", "_model": "m",
+            "_reasoning_blocks": [{"type": "thinking", "thinking": "plan plan plan", "signature": "s"}],
+        }));
+        let sent = wire(&turn);
+        builder.save_messages("sess-r", &mut turn).await.unwrap();
+
+        let next = build(Some(("p", "m")), "q2").await;
+        assert_eq!(
+            serde_json::to_string(&wire(&next)[..sent.len()]).unwrap(),
+            serde_json::to_string(&sent).unwrap(),
+        );
+        assert!(sent.last().unwrap()["reasoning_blocks"].is_array());
+        // Counts agree with a recount (debug builds assert it).
+        assert!(count_messages_tokens(&next) > 0);
+
+        let other = build(Some(("p", "other")), "q2").await;
+        assert!(other.iter().all(|m| m.get(reasoning_echo::KEY).is_none()));
+    }
+
     /// Adaptive-Pathway hints are injected into the tail region (immediately
     /// before the new user message) so the stable head stays byte-identical
     /// for prefix caching. Asserting: (1) `None` and an empty/whitespace
@@ -1528,6 +1693,7 @@ mod tests {
             model: None,
             memory_block: None,
             memory_trace: None,
+            reasoning_blocks: None,
         };
         let msg = row_to_message(&row);
         assert_eq!(msg.get("role").and_then(|r| r.as_str()), Some("user"));
@@ -1557,6 +1723,30 @@ mod tests {
         })];
         builder.save_messages("sess-1", &mut seed).await.unwrap();
 
+        // Not folded yet: sent again as it was, images included.
+        let messages = builder
+            .build_messages(
+                "sess-1", "next", None, None, None, None, None, None, None, None, None,
+            )
+            .await
+            .unwrap();
+        let first = messages.iter().find(|m| m["role"] == "user").unwrap();
+        assert!(
+            first["content"].is_array(),
+            "the first turn's message, unchanged"
+        );
+        assert!(!messages.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("[Original request]"))));
+
+        // Folded by compaction: anchored in the head, without the payload.
+        sqlx::query(
+            "UPDATE sessions SET compacted_through_rowid = \
+             (SELECT MAX(rowid) FROM messages) WHERE id = 'sess-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let messages = builder
             .build_messages(
                 "sess-1", "next", None, None, None, None, None, None, None, None, None,
@@ -1728,12 +1918,13 @@ mod tests {
             )
             .await
             .unwrap();
+        let sent0 = wire(&turn0);
         builder.save_messages("sess-t1", &mut turn0).await.unwrap();
         let mut reply0 = vec![json!({"role": "assistant", "content": "answer 0"})];
         builder.save_messages("sess-t1", &mut reply0).await.unwrap();
 
-        // Turn 1 repeats `[memory] T0`: Turn 0's block is anchored before [Original request],
-        // so it must appear once (not duplicated before `second question`).
+        // Turn 1 repeats `[memory] T0`: Turn 0's block stays before the first
+        // message, so it must appear once (not duplicated before `second question`).
         let turn1 = wire(
             &builder
                 .build_messages(
@@ -1753,6 +1944,11 @@ mod tests {
                 .unwrap(),
         );
         let count = turn1.iter().filter(|m| m["content"] == "[memory] T0").count();
+        assert_eq!(
+            serde_json::to_string(&turn1[..sent0.len()]).unwrap(),
+            serde_json::to_string(&sent0).unwrap(),
+            "the very first prompt must be a byte-exact prefix of the second turn's"
+        );
         assert_eq!(count, 1, "Turn 0 memory block stays anchored once without re-injection");
         assert_eq!(turn1[turn1.len() - 2]["content"], "answer 0");
     }

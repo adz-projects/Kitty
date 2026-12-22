@@ -14,6 +14,15 @@
 //!    anyway), it has been idle past the cache lifetime, or it moved to
 //!    another provider.
 //!
+//! 3. **On a server that re-reads slowly, do not grow at all**
+//!    (`provider::cache_cost`: measured, not configured). There a group loads
+//!    by returning its tools' definitions as the loader's result, at the end
+//!    of the prompt, and they are called through `use_tool`, which is always
+//!    listed. The engine turns such a call into the real one before anything
+//!    looks at it, and back again only in what the model is sent. The group
+//!    joins the list at the next cold moment. An idle chat is not a cold one
+//!    on a server the user runs, whose cache has no time limit.
+//!
 //! When the decision model can't answer, nothing changes: a chat with a set
 //! keeps it, and a chat without one gets every tool and records nothing — so
 //! the first real decision for a chat already under way waits for a cold
@@ -36,11 +45,18 @@ pub const META_KEY: &str = "tool_gate";
 /// The loop-only tool a model calls to load a group it was not offered.
 pub const LOAD_GROUP_TOOL: &str = "load_tool_group";
 
+/// Calls a tool of a group that was loaded without changing the tool list.
+pub const USE_TOOL: &str = "use_tool";
+
 /// What the gate decided for a chat, kept in its metadata.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GateState {
     /// Loaded groups, sorted.
     pub groups: BTreeSet<String>,
+    /// Groups the model may call through [`USE_TOOL`], which are not in the
+    /// tool list. They join `groups` at the next cold moment.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub called: BTreeSet<String>,
     /// `compacted_through_rowid` when the set was last decided from scratch.
     pub compacted: i64,
     /// The provider the set was decided on.
@@ -92,10 +108,12 @@ pub struct Situation<'a> {
     /// Time since the chat's last stored message, if known.
     pub idle: Option<Duration>,
     pub cache_ttl: Duration,
+    /// The provider's cache does not expire, and losing it is costly.
+    pub keeps_cache: bool,
 }
 
 pub fn moment(s: &Situation<'_>) -> Moment {
-    let idle_past_ttl = s.idle.is_some_and(|i| i >= s.cache_ttl);
+    let idle_past_ttl = !s.keeps_cache && s.idle.is_some_and(|i| i >= s.cache_ttl);
     match s.state {
         None if !s.has_history => Moment::Cold(ColdReason::NewChat),
         None if idle_past_ttl => Moment::Cold(ColdReason::Idle),
@@ -211,7 +229,7 @@ pub fn load_group_tool(catalog: &[ToolGroup]) -> ToolDefinition {
             "Use for: loading a group of tools you were not given, when this request needs \
              them. Groups: {}.\n\
              Not for: a group already loaded (a no-op), or a tool you already have.\n\
-             How: pass the `group` by name; its tools are then offered to you.",
+             How: pass the `group` by name; the reply says how to call its tools.",
             groups.join("; ")
         ),
         input_schema: json!({
@@ -221,6 +239,103 @@ pub fn load_group_tool(catalog: &[ToolGroup]) -> ToolDefinition {
         }),
         server_id: String::new(),
     }
+}
+
+/// The always-listed way to call a tool that is not in the list. It never
+/// changes, so it never costs a cache miss.
+pub fn use_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: USE_TOOL.to_string(),
+        description: format!(
+            "Use for: calling a tool whose definition {LOAD_GROUP_TOOL} returned to you.\n\
+             Not for: a tool in your own list (call it directly), or one you have no \
+             definition of (load its group first).\n\
+             How: pass the `tool` by name and its `arguments` as that definition describes."
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["tool", "arguments"],
+        }),
+        server_id: String::new(),
+    }
+}
+
+/// The loader's reply when a group's tools are to be called through
+/// [`USE_TOOL`]: their definitions, one JSON object a line.
+pub fn definitions<'a>(group: &str, tools: impl IntoIterator<Item = &'a ToolDefinition>) -> String {
+    let lines: Vec<String> = tools
+        .into_iter()
+        .map(|t| {
+            json!({"tool": t.name, "description": t.description, "arguments": t.input_schema})
+                .to_string()
+        })
+        .collect();
+    format!(
+        "Loaded the `{group}` tools, defined below. Call each through `{USE_TOOL}`: \
+         {{\"tool\": name, \"arguments\": {{...}}}}.\n{}",
+        lines.join("\n")
+    )
+}
+
+/// A [`USE_TOOL`] call as the call it stands for. Everything past the reply's
+/// own parsing sees only the real tool: approvals, folder checks, history and
+/// the user's screen. A call that names no tool is left for the model to be
+/// told about.
+pub fn unwrap_call(function: &mut Value) {
+    if function["name"].as_str().map(str::trim) != Some(USE_TOOL) {
+        return;
+    }
+    let Some(tool) = function["arguments"]["tool"].as_str().map(str::trim) else {
+        return;
+    };
+    if tool.is_empty() || tool == USE_TOOL {
+        return;
+    }
+    let tool = tool.to_string();
+    let arguments = match function["arguments"]["arguments"].take() {
+        // An object sent as JSON text, as small models do.
+        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        Value::Null => json!({}),
+        other => other,
+    };
+    function["name"] = Value::String(tool);
+    function["arguments"] = arguments;
+}
+
+/// The history as the model wrote it: calls to tools for which `listed` is
+/// false go back into [`USE_TOOL`] calls, so the prompt matches what the
+/// server has cached and never shows a call the list does not allow. `None`
+/// when there are none.
+pub fn rewrap_calls(messages: &[Value], listed: impl Fn(&str) -> bool) -> Option<Vec<Value>> {
+    let hidden = |call: &Value| {
+        call["function"]["name"]
+            .as_str()
+            .is_some_and(|name| !listed(name))
+    };
+    let affected = |m: &Value| {
+        m["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(hidden))
+    };
+    if !messages.iter().any(affected) {
+        return None;
+    }
+    let mut out = messages.to_vec();
+    for message in out.iter_mut().filter(|m| affected(m)) {
+        for call in message["tool_calls"].as_array_mut().into_iter().flatten() {
+            if hidden(call) {
+                let function = &mut call["function"];
+                let arguments = json!({"tool": function["name"].take(), "arguments": function["arguments"].take()});
+                function["name"] = USE_TOOL.into();
+                function["arguments"] = arguments;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The state text for a cold decision mid-chat: the last few exchanges, each
@@ -293,6 +408,7 @@ mod tests {
             provider_now: "p1",
             idle: Some(Duration::from_secs(10)),
             cache_ttl: Duration::from_secs(300),
+            keeps_cache: false,
         }
     }
 
@@ -337,7 +453,7 @@ mod tests {
             groups: set(&["office"]),
             compacted: 10,
             provider: "p1".into(),
-            epoch: 0,
+            ..GateState::default()
         };
         let mut s = situation(Some(&st), true);
         s.compacted_now = 42;
@@ -345,6 +461,8 @@ mod tests {
         let mut s = situation(Some(&st), true);
         s.idle = Some(Duration::from_secs(301));
         assert_eq!(moment(&s), Moment::Cold(ColdReason::Idle));
+        s.keeps_cache = true;
+        assert_eq!(moment(&s), Moment::Warm);
         let mut s = situation(Some(&st), true);
         s.provider_now = "p2";
         assert_eq!(moment(&s), Moment::Cold(ColdReason::ProviderChanged));
@@ -397,12 +515,66 @@ mod tests {
     }
 
     #[test]
+    fn a_use_tool_call_becomes_the_real_one_and_back() {
+        let wrapped = json!({
+            "name": USE_TOOL,
+            "arguments": {"tool": "lean_web_search", "arguments": {"query": "tea"}},
+        });
+        let mut call = wrapped.clone();
+        unwrap_call(&mut call);
+        assert_eq!(
+            call,
+            json!({"name": "lean_web_search", "arguments": {"query": "tea"}})
+        );
+
+        let history = [
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "1", "function": call},
+                {"id": "2", "function": {"name": "lean_file_read", "arguments": {}}},
+            ]}),
+        ];
+        let sent = rewrap_calls(&history, |name| name != "lean_web_search").unwrap();
+        // Byte for byte what the model wrote, so the cached prompt matches.
+        assert_eq!(
+            sent[1]["tool_calls"][0]["function"].to_string(),
+            wrapped.to_string()
+        );
+        assert_eq!(sent[1]["tool_calls"][1], history[1]["tool_calls"][1]);
+        assert!(rewrap_calls(&history, |_| true).is_none());
+    }
+
+    #[test]
+    fn a_use_tool_call_is_read_leniently_and_a_nameless_one_left_alone() {
+        let mut call = json!({
+            "name": USE_TOOL,
+            "arguments": {"tool": " record ", "arguments": "{\"a\": 1}"},
+        });
+        unwrap_call(&mut call);
+        assert_eq!(call, json!({"name": "record", "arguments": {"a": 1}}));
+        let mut call = json!({"name": USE_TOOL, "arguments": {"tool": "record"}});
+        unwrap_call(&mut call);
+        assert_eq!(call, json!({"name": "record", "arguments": {}}));
+        for args in [
+            json!({}),
+            json!({"__error": "cut off"}),
+            json!({"tool": USE_TOOL}),
+        ] {
+            let mut call = json!({"name": USE_TOOL, "arguments": args});
+            let before = call.clone();
+            unwrap_call(&mut call);
+            assert_eq!(call, before);
+        }
+    }
+
+    #[test]
     fn state_round_trips_through_metadata() {
         let st = GateState {
             groups: set(&["web"]),
             compacted: 3,
             provider: "p".into(),
             epoch: 2,
+            called: set(&["viz"]),
         };
         let meta = json!({ META_KEY: st.to_value() });
         assert_eq!(GateState::read(&meta), Some(st));

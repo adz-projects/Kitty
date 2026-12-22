@@ -266,7 +266,7 @@ impl ProviderQueue {
         // `wake_next` increments the counters before signalling, so by the
         // time this resolves the slot is already ours. Held in a guard because
         // this future can be cancelled at the `.await` -- a turn aborted, a
-        // recall timeout, `cancel_background` -- and if that lands after
+        // recall timeout, a deleted chat -- and if that lands after
         // `wake_next` signalled but before we resumed, the slot was counted as
         // ours with no permit ever built to return it. On a one-slot endpoint
         // that wedged the provider for every app until the daemon restarted.

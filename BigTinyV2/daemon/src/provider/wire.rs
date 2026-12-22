@@ -74,6 +74,32 @@ pub fn sanitize_for_wire(messages: &[Value]) -> Cow<'_, [Value]> {
     )
 }
 
+/// [`sanitize_for_wire`] for one request: also hands an assistant message's
+/// reasoning back (`reasoning_echo`), but only to the provider and model that
+/// wrote it.
+pub fn prepare_for_wire<'a>(
+    messages: &'a [Value],
+    provider_id: &str,
+    model: &str,
+) -> Cow<'a, [Value]> {
+    use super::reasoning_echo::{KEY, WIRE_KEY};
+    let mine = |m: &Value| {
+        m.get(KEY).is_some_and(Value::is_array)
+            && m["_provider_id"].as_str() == Some(provider_id)
+            && m["_model"].as_str() == Some(model)
+    };
+    let mut out = sanitize_for_wire(messages);
+    if messages.iter().any(mine) {
+        let owned = out.to_mut();
+        for (src, dst) in messages.iter().zip(owned.iter_mut()) {
+            if mine(src) {
+                dst[WIRE_KEY] = src[KEY].clone();
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +196,21 @@ mod tests {
         assert!(matches!(out, Cow::Owned(_)));
         assert_eq!(out[0], msgs[0], "a clean message survives unchanged");
         assert_eq!(out[1], json!({"role": "assistant", "content": "hi"}));
+    }
+
+    #[test]
+    fn reasoning_goes_only_to_the_model_that_wrote_it() {
+        let m = vec![json!({
+            "role": "assistant", "content": "x", "_provider_id": "p", "_model": "m",
+            "_reasoning_blocks": [{"type": "thinking"}],
+        })];
+        let sent = prepare_for_wire(&m, "p", "m");
+        assert!(sent[0]["reasoning_blocks"].is_array());
+        assert!(sent[0].get("_reasoning_blocks").is_none());
+        for (p, model) in [("q", "m"), ("p", "n")] {
+            assert!(prepare_for_wire(&m, p, model)[0]
+                .get("reasoning_blocks")
+                .is_none());
+        }
     }
 }

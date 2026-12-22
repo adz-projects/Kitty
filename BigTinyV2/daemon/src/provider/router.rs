@@ -42,6 +42,10 @@ struct ProviderEntry {
     /// overriding the daemon-wide `token_management.max_context_tokens` for
     /// sessions on this provider — see `ProviderConfig::context_length`.
     context_length: Option<i32>,
+    /// See `ProviderConfig::pricing`.
+    pricing: Option<crate::config::Pricing>,
+    /// See `ProviderConfig::vision`.
+    vision: Option<bool>,
     /// Tiebreaker *within* one app's visible set — lower wins.
     ///
     /// In V1 this was the whole selection mechanism, and it was daemon-global:
@@ -150,6 +154,15 @@ impl Stream for PermitStream {
     }
 }
 
+/// A turn in progress on a provider: see [`ProviderRouter::begin_turn`].
+pub struct TurnGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 pub struct ProviderRouter {
     providers: DashMap<String, ProviderEntry>,
     /// Per-provider admission queues, `provider id -> queue`.
@@ -178,6 +191,13 @@ pub struct ProviderRouter {
     /// to a one-slot server: preemptible background calls in flight there
     /// watch it and give the slot up (see [`Self::preempt_signal`]).
     preempt: DashMap<String, tokio::sync::watch::Sender<u64>>,
+    /// How many turns are running on each provider (see [`Self::begin_turn`]).
+    turns: DashMap<String, Arc<tokio::sync::watch::Sender<usize>>>,
+    /// Each model's token counts against ours. Here because a turn's loop is
+    /// built per turn, and what a reply taught has to outlive it.
+    pub calibration: crate::agent::calibration::Calibration,
+    /// What a changed tool list costs on each model. Here for the same reason.
+    pub cache_costs: super::cache_cost::CacheCosts,
 }
 
 impl ProviderRouter {
@@ -194,10 +214,43 @@ impl ProviderRouter {
             .subscribe()
     }
 
+    /// Whether this provider answers one request at a time.
+    fn one_at_a_time(&self, provider_id: &str) -> bool {
+        self.providers
+            .get(provider_id)
+            .is_some_and(|e| e.concurrency == 1)
+    }
+
+    /// Mark a turn as running on `provider_id` until the guard is dropped.
+    pub fn begin_turn(&self, provider_id: &str) -> TurnGuard {
+        let turns = self
+            .turns
+            .entry(provider_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::watch::channel(0).0))
+            .clone();
+        turns.send_modify(|n| *n += 1);
+        TurnGuard(turns)
+    }
+
+    /// Wait until no turn is running on `provider_id`, if it answers one
+    /// request at a time. A turn is many calls with tools running between
+    /// them, and background work let in there takes the server from the user
+    /// and pushes the chat's prompt out of its cache. Anywhere else, and after
+    /// `limit`, it returns at once.
+    pub async fn wait_for_turns(&self, provider_id: &str, limit: std::time::Duration) {
+        if !self.one_at_a_time(provider_id) {
+            return;
+        }
+        let Some(mut running) = self.turns.get(provider_id).map(|t| t.subscribe()) else {
+            return;
+        };
+        let _ = tokio::time::timeout(limit, running.wait_for(|n| *n == 0)).await;
+    }
+
     /// Tell preemptible background calls on `provider_id` to yield, when the
     /// provider serves one request at a time.
     fn signal_interactive(&self, provider_id: &str) {
-        if self.parallel_slots(provider_id) != Some(1) {
+        if !self.one_at_a_time(provider_id) {
             return;
         }
         if let Some(tx) = self.preempt.get(provider_id) {
@@ -210,6 +263,9 @@ impl ProviderRouter {
             providers: DashMap::new(),
             queues: DashMap::new(),
             preempt: DashMap::new(),
+            turns: DashMap::new(),
+            calibration: Default::default(),
+            cache_costs: Default::default(),
             tailscale: Arc::new(TailscaleClient::new()),
             cache,
         }
@@ -236,6 +292,7 @@ impl ProviderRouter {
             // provider-config default — there's nothing to resolve here.
             effort: None,
             no_tool_calls: false,
+            session_key: None,
         };
         let resolved_sampling = sampling::resolve(
             &config.provider_type,
@@ -283,6 +340,8 @@ impl ProviderRouter {
         let capability_rank = config.capability_rank;
         let delegate_effort = config.delegate_effort.clone();
         let hosted = is_hosted(&config);
+        let pricing = config.pricing;
+        let vision = config.vision;
         let p: Arc<dyn Provider> = Arc::new(OpenAICompatibleProvider::new(
             provider_id,
             config,
@@ -302,6 +361,8 @@ impl ProviderRouter {
                 concurrency,
                 sampling: resolved_sampling,
                 context_length,
+                pricing,
+                vision,
                 fallback_priority,
                 app_id,
                 slots_source,
@@ -344,6 +405,8 @@ impl ProviderRouter {
         let capability_rank = config.capability_rank;
         let delegate_effort = config.delegate_effort.clone();
         let hosted = is_hosted(&config);
+        let pricing = config.pricing;
+        let vision = config.vision;
         let anthropic_adaptive = config.anthropic_thinking.as_deref() == Some("adaptive");
         let p: Arc<dyn Provider> = Arc::new(AnthropicProvider::new(
             provider_id,
@@ -365,6 +428,8 @@ impl ProviderRouter {
                 concurrency,
                 sampling: resolved_sampling,
                 context_length,
+                pricing,
+                vision,
                 fallback_priority,
                 app_id,
                 slots_source,
@@ -502,6 +567,11 @@ impl ProviderRouter {
                 .filter(|s| !s.is_empty())
                 .map(String::from),
             hosted: config_json.get("hosted").and_then(|v| v.as_bool()),
+            echo_reasoning: config_json.get("echo_reasoning").and_then(|v| v.as_bool()),
+            vision: config_json.get("vision").and_then(|v| v.as_bool()),
+            pricing: config_json
+                .get("pricing")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
         };
 
         // Carry the row's owner into the registry. Registering as `None`
@@ -842,6 +912,40 @@ impl ProviderRouter {
             .and_then(|e| e.context_length)
     }
 
+    /// Whether to offer this provider's model tools that return pictures.
+    pub fn takes_images(&self, provider_id: &str) -> bool {
+        self.providers
+            .get(provider_id)
+            .is_none_or(|e| e.vision != Some(false))
+    }
+
+    /// This provider's list price, when the app knows it.
+    pub fn pricing(&self, provider_id: &str) -> Option<crate::config::Pricing> {
+        self.providers.get(provider_id).and_then(|e| e.pricing)
+    }
+
+    /// Whether changing the tool list of a chat with a prompt this long would
+    /// cost enough time or money to avoid (`provider::cache_cost`).
+    pub fn tool_change_is_costly(&self, provider_id: &str, model: &str, prompt: i64) -> bool {
+        let Some((hosted, pricing)) = self
+            .providers
+            .get(provider_id)
+            .map(|e| (e.hosted, e.pricing))
+        else {
+            return false;
+        };
+        let saving = pricing
+            .and_then(|p| Some(p.prompt - p.cache_read?))
+            .unwrap_or(0.0);
+        self.cache_costs
+            .costly(provider_id, model, hosted, prompt, saving)
+    }
+
+    /// Whether this provider is a service rather than a server the user runs.
+    pub fn is_hosted(&self, provider_id: &str) -> bool {
+        self.providers.get(provider_id).is_some_and(|e| e.hosted)
+    }
+
     /// Correct this provider's cached context length from ground truth.
     ///
     /// The only caller is the context-overflow path in the tool loop: when a
@@ -1069,9 +1173,12 @@ impl ProviderRouter {
 
         // Strip daemon-internal bookkeeping before anything leaves the
         // process. One place, both dialects -- see `provider::wire`.
-        let outgoing = super::wire::sanitize_for_wire(messages);
+        let model = provider.resolve_model(model.as_deref());
+        // The provider gets its own copy and converts it in place: this is
+        // the only copy of the history a request makes.
+        let outgoing = super::wire::prepare_for_wire(messages, provider_id, &model).into_owned();
         let inner = provider
-            .chat_completion(&outgoing, tools, sampling, model, id_slot, directive)
+            .chat_completion(outgoing, tools, sampling, Some(model), id_slot, directive)
             .await?;
         Ok(Box::pin(PermitStream {
             inner,
@@ -1143,6 +1250,44 @@ impl Default for ProviderRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Background work waits out a turn on a server that answers one request
+    /// at a time, and nowhere else.
+    #[tokio::test]
+    async fn background_work_waits_for_a_turn_on_a_one_at_a_time_server_only() {
+        use std::time::Duration;
+        let router = Arc::new(ProviderRouter::default());
+        for (id, slots) in [("one", 1), ("four", 4)] {
+            router.register_openai(
+                id,
+                ProviderConfig {
+                    parallel_slots: Some(slots),
+                    ..Default::default()
+                },
+            );
+        }
+        let waits = |id: &'static str| {
+            let router = router.clone();
+            async move {
+                let wait = router.wait_for_turns(id, Duration::from_secs(60));
+                tokio::time::timeout(Duration::from_millis(30), wait)
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(!waits("one").await, "no turn is running");
+        let (a, b, _c) = (
+            router.begin_turn("one"),
+            router.begin_turn("one"),
+            router.begin_turn("four"),
+        );
+        assert!(waits("one").await);
+        assert!(!waits("four").await);
+        drop(a);
+        assert!(waits("one").await, "the other turn still runs");
+        drop(b);
+        assert!(!waits("one").await);
+    }
 
     /// L2: only a one-slot provider's background calls are told to yield.
     #[test]

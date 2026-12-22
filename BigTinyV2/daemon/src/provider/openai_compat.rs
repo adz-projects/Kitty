@@ -3,6 +3,7 @@ use futures::Stream;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use super::base::{
     classify_provider_error, classify_transport_error, parse_retry_after, read_bounded_error_body,
     Delta, Effort, HealthStatus, ModelInfo, Provider, SamplingParams,
 };
+use super::reasoning_echo;
 use super::schema::SchemaDirective;
 use super::tag_split::TagSplitter;
 use crate::config::ProviderConfig;
@@ -34,6 +36,18 @@ fn openrouter_reasoning(e: &Effort, max_tokens: Option<i32>) -> Value {
         (Some(level), _) => serde_json::json!({ "effort": level }),
         (None, _) => serde_json::json!({ "enabled": true }),
     }
+}
+
+/// Models on OpenRouter whose service caches only what a request marks.
+fn caches_by_marks(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("anthropic/") || m.starts_with("~anthropic/") || m.starts_with("qwen/")
+}
+
+/// Whether a refusal is about the reasoning sent back.
+fn mentions_reasoning(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    b.contains("reasoning") || b.contains("thinking") || b.contains("signature")
 }
 
 /// Write the reasoning-effort control for one OpenAI-compatible dialect into a
@@ -105,6 +119,8 @@ pub struct OpenAICompatibleProvider {
     /// Cached direct-address reachability, `origin -> (reachable, checked at)`
     /// — see `direct_is_reachable`.
     direct_probe: Arc<dashmap::DashMap<String, (bool, Instant)>>,
+    /// Set once the service has refused reasoning sent back to it.
+    reasoning_refused: AtomicBool,
     /// SSE idle-read timeout — if no bytes arrive for this long, the stream
     /// is terminated with a transient error (see `parse_openai_sse`). Per
     /// provider, from the config blob's `idle_timeout_secs`, default 120s.
@@ -268,6 +284,7 @@ impl OpenAICompatibleProvider {
             config,
             tailscale,
             direct_probe: Arc::new(dashmap::DashMap::new()),
+            reasoning_refused: AtomicBool::new(false),
             idle_timeout,
         }
     }
@@ -294,9 +311,9 @@ impl OpenAICompatibleProvider {
     /// caching for backends keyed on a stable prompt head. Mirrors what
     /// `AnthropicProvider::chat_completion` does for its single `system`
     /// string field.
-    fn merge_system_messages(messages: &[Value]) -> Vec<Value> {
-        let mut out = Vec::new();
-        let mut iter = messages.iter();
+    fn merge_system_messages(messages: Vec<Value>) -> Vec<Value> {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut iter = messages.into_iter();
 
         let mut system_parts: Vec<String> = Vec::new();
         // Consume the contiguous leading system run only; stop at the first
@@ -309,7 +326,7 @@ impl OpenAICompatibleProvider {
                     }
                 }
                 Some(msg) => {
-                    out.push(msg.clone());
+                    out.push(msg);
                     break;
                 }
                 None => break,
@@ -325,7 +342,7 @@ impl OpenAICompatibleProvider {
                 }),
             );
         }
-        out.extend(iter.cloned());
+        out.extend(iter);
         out
     }
 
@@ -342,7 +359,7 @@ impl OpenAICompatibleProvider {
     /// every turn that injected one. Folded in place, a block stays where it
     /// was on the turn it was added (the builder re-emits it there), and the
     /// prefix is stable.
-    fn hoist_all_system_messages(messages: &[Value]) -> Vec<Value> {
+    fn hoist_all_system_messages(messages: Vec<Value>) -> Vec<Value> {
         let mut out = Self::merge_system_messages(messages);
         let lead = usize::from(out.first().is_some_and(|m| m["role"] == "system"));
         // Pending system text waiting for the next user message.
@@ -459,6 +476,43 @@ impl OpenAICompatibleProvider {
                 msg
             })
             .collect()
+    }
+
+    /// Whether plain reasoning text is sent back to this service.
+    fn echoes_plain_reasoning(&self, model: &str) -> bool {
+        let hosted = self
+            .config
+            .hosted
+            .unwrap_or_else(|| crate::network::is_hosted_endpoint(&self.config.base_url));
+        reasoning_echo::wants_plain(
+            &self.config.provider_type,
+            model,
+            hosted,
+            self.config.echo_reasoning,
+        )
+    }
+
+    /// Send, waiting only so long for the response to start (see
+    /// RESPONSE_HEADERS_TIMEOUT); the SSE body behind it is never capped.
+    async fn send_bounded(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ProviderError> {
+        tokio::time::timeout(
+            RESPONSE_HEADERS_TIMEOUT,
+            self.send_preferring_direct(url, body),
+        )
+        .await
+        .map_err(|_| ProviderError::Timeout {
+            user_message: format!(
+                "Provider sent no response headers within {}s",
+                RESPONSE_HEADERS_TIMEOUT.as_secs()
+            ),
+            raw_message: "timed out waiting for response headers".into(),
+            http_status: 0,
+        })?
+        .map_err(|e| classify_transport_error(&e, format!("failed to reach provider: {e}")))
     }
 
     /// Is the direct (LAN) address usable right now?
@@ -583,7 +637,7 @@ impl Provider for OpenAICompatibleProvider {
 
     async fn chat_completion(
         &self,
-        messages: &[Value],
+        messages: Vec<Value>,
         tools: Option<Vec<Value>>,
         sampling: SamplingParams,
         model: Option<String>,
@@ -612,15 +666,42 @@ impl Provider for OpenAICompatibleProvider {
         // History can carry tool-call arguments as objects (built this way
         // throughout the daemon) but OpenAI-compatible backends require them
         // as JSON strings — normalize before serializing the body.
-        let messages = Self::stringify_tool_call_arguments(messages);
+        let mut messages = Self::stringify_tool_call_arguments(messages);
+        let openrouter = self.config.provider_type == "openrouter";
+        let echo = self.echoes_plain_reasoning(&model);
+        let echoed = reasoning_echo::apply_openai(
+            &mut messages,
+            openrouter && self.config.echo_reasoning != Some(false),
+            !self.reasoning_refused.load(Ordering::Relaxed),
+        );
+        // Claude and Qwen behind OpenRouter cache only what is marked: the
+        // system prompt (with the tools before it) and the end of the prompt,
+        // which the next step and the next turn both extend. The other
+        // services there cache by themselves and ignore the marks.
+        if openrouter && sampling.session_key.is_some() && caches_by_marks(&model) {
+            if let Some(first) = messages.first_mut().filter(|m| m["role"] == "system") {
+                reasoning_echo::mark_cache(first);
+            }
+            reasoning_echo::mark_prompt_end(&mut messages);
+        }
 
         let mut body = serde_json::json!({
             "model": model,
-            "messages": messages,
+            "messages": null,
             "stream": true,
             "stream_options": {"include_usage": true},
         });
+        // Moved in: `json!` would copy it.
+        body["messages"] = Value::Array(messages);
 
+        // Keep a chat on the machine that has its prompt cached.
+        if let Some(key) = &sampling.session_key {
+            if openrouter {
+                body["session_id"] = key.clone().into();
+            } else if self.config.base_url.contains("//api.openai.com") {
+                body["prompt_cache_key"] = key.clone().into();
+            }
+        }
         if let Some(t) = tools {
             let offered = !t.is_empty();
             body["tools"] = t.into();
@@ -737,32 +818,32 @@ impl Provider for OpenAICompatibleProvider {
             "chat_completion request"
         );
 
-        // Bound time-to-response-headers (see RESPONSE_HEADERS_TIMEOUT);
-        // `send().await` resolves as soon as headers arrive, so this never
-        // caps the SSE body streaming behind them.
-        let resp = tokio::time::timeout(
-            RESPONSE_HEADERS_TIMEOUT,
-            self.send_preferring_direct(&url, &body),
-        )
-        .await
-        .map_err(|_| ProviderError::Timeout {
-            user_message: format!(
-                "Provider sent no response headers within {}s",
-                RESPONSE_HEADERS_TIMEOUT.as_secs()
-            ),
-            raw_message: "timed out waiting for response headers".into(),
-            http_status: 0,
-        })?
-        .map_err(|e| classify_transport_error(&e, format!("failed to reach provider: {e}")))?;
-
-        let status_code = resp.status().as_u16();
-        if !resp.status().is_success() {
+        let mut resp = self.send_bounded(&url, &body).await?;
+        let mut may_strip = echoed;
+        while !resp.status().is_success() {
+            let status_code = resp.status().as_u16();
             // `Retry-After` (429/503) must be read before the body is
             // consumed — the retry loop honors it as a backoff floor.
             let retry_after = parse_retry_after(resp.headers());
             // Bounded in both time and size — a stalled error body used to
             // hang the turn forever (see `read_bounded_error_body`).
             let body_text = read_bounded_error_body(resp).await;
+            // A service that will not take reasoning back is asked again
+            // without it, and not offered it again until the engine restarts.
+            // OpenRouter fronts many models, so there it is this request only.
+            if may_strip && matches!(status_code, 400 | 422) && mentions_reasoning(&body_text) {
+                may_strip = false;
+                tracing::warn!(
+                    provider_id = %self.provider_id,
+                    "the service refused the earlier reasoning sent back; asking again without it"
+                );
+                if !openrouter {
+                    self.reasoning_refused.store(true, Ordering::Relaxed);
+                }
+                reasoning_echo::strip_openai(&mut body["messages"]);
+                resp = self.send_bounded(&url, &body).await?;
+                continue;
+            }
             return Err(classify_provider_error(
                 status_code,
                 &body_text,
@@ -772,7 +853,9 @@ impl Provider for OpenAICompatibleProvider {
 
         // Use bytes_stream from the stream feature
         let stream = resp.bytes_stream();
-        let deltas = parse_openai_sse(stream, self.idle_timeout);
+        let mut deltas = parse_openai_sse(stream, self.idle_timeout);
+        deltas.keep_plain_reasoning = echo;
+        deltas.keep_reasoning_details = openrouter && self.config.echo_reasoning != Some(false);
         Ok(Box::pin(deltas))
     }
 
@@ -920,6 +1003,10 @@ struct OpenAISSEStream {
     thinking: TagSplitter,
     /// When this stream's response started (see `MAX_STREAM_DURATION`, #10).
     stream_started: Instant,
+    /// What this reply's reasoning will be sent back as (`reasoning_echo`).
+    reasoning_blocks: Vec<Value>,
+    keep_plain_reasoning: bool,
+    keep_reasoning_details: bool,
 }
 
 fn parse_openai_sse(
@@ -939,6 +1026,9 @@ fn parse_openai_sse(
         last_finish_reason: None,
         thinking: TagSplitter::thinking(),
         stream_started: Instant::now(),
+        reasoning_blocks: Vec::new(),
+        keep_plain_reasoning: false,
+        keep_reasoning_details: false,
     }
 }
 
@@ -988,6 +1078,23 @@ impl OpenAISSEStream {
     /// ends *without* the `[DONE]` marker (some backends just close the
     /// connection) still surfaces its complete tool calls instead of silently
     /// dropping them.
+    /// Hand over the gathered reasoning, once, at the end of the reply.
+    fn flush_reasoning_blocks(&mut self) {
+        if self.reasoning_blocks.is_empty() {
+            return;
+        }
+        self.pending.push_back(Delta {
+            reasoning_blocks: Some(std::mem::take(&mut self.reasoning_blocks)),
+            role: "assistant".into(),
+            content: None,
+            reasoning: None,
+            tool_calls: None,
+            finish_reason: None,
+            usage: None,
+            error_type: None,
+        });
+    }
+
     fn flush_tool_call_buf(&mut self) {
         if self.tool_call_buf.is_empty() {
             return;
@@ -1087,6 +1194,7 @@ impl OpenAISSEStream {
         // the well-formed calls still flow as normal tool_calls below.
         if !bad.is_empty() {
             self.pending.push_back(Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: None,
                 reasoning: None,
@@ -1100,6 +1208,7 @@ impl OpenAISSEStream {
             });
         }
         self.pending.push_back(Delta {
+            reasoning_blocks: None,
             role: "assistant".into(),
             content: None,
             reasoning: None,
@@ -1123,6 +1232,7 @@ impl OpenAISSEStream {
         };
 
         if data == "[DONE]" {
+            self.flush_reasoning_blocks();
             self.flush_tool_call_buf();
             return true;
         }
@@ -1147,6 +1257,7 @@ impl OpenAISSEStream {
         // connection so `process_stream` routes it through retry/failover.
         if json.get("error").is_some() {
             self.pending.push_back(Delta {
+                reasoning_blocks: None,
                 role: "assistant".into(),
                 content: None,
                 reasoning: None,
@@ -1199,8 +1310,23 @@ impl OpenAISSEStream {
                 // is the only way to see whether slot pinning is paying off.
                 usage_map.insert("cache_read_tokens".into(), i as i32);
             }
+            if let Some(ms) = json["timings"]["prompt_ms"].as_f64().filter(|ms| *ms > 0.0) {
+                usage_map.insert(crate::provider::base::PREFILL_KEY.into(), ms.round() as i32);
+            }
+            // OpenRouter reports what it charged. With the user's own upstream
+            // key that is only its fee, and the rest is named beside it.
+            if let Some(cost) = usage["cost"].as_f64().filter(|c| *c >= 0.0) {
+                let upstream = usage["cost_details"]["upstream_inference_cost"]
+                    .as_f64()
+                    .filter(|c| *c > 0.0 && usage["is_byok"].as_bool() == Some(true))
+                    .unwrap_or(0.0);
+                // Saturating, like every float-to-int cast.
+                let e8 = ((cost + upstream) * 1e8).round() as i32;
+                usage_map.insert(crate::provider::base::COST_KEY.into(), e8);
+            }
             if !usage_map.is_empty() {
                 self.pending.push_back(Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -1221,6 +1347,37 @@ impl OpenAISSEStream {
                     .as_str()
                     .or(delta["reasoning"].as_str())
                     .map(|s| s.to_string());
+
+                match delta["reasoning_details"].as_array() {
+                    Some(parts) if self.keep_reasoning_details => {
+                        if !parts.is_empty() {
+                            // The same text, in the form that keeps its
+                            // signature; plain text gathered before the first
+                            // of these would be a second copy.
+                            self.reasoning_blocks.retain(|b| b.get("field").is_none());
+                            reasoning_echo::push_details(&mut self.reasoning_blocks, parts);
+                        }
+                    }
+                    _ if self.keep_plain_reasoning => {
+                        for field in ["reasoning_content", "reasoning"] {
+                            if let Some(t) = delta[field].as_str().filter(|t| !t.is_empty()) {
+                                let details = self
+                                    .reasoning_blocks
+                                    .last()
+                                    .is_some_and(|b| b.get("field").is_none());
+                                if !details {
+                                    reasoning_echo::push_plain(
+                                        &mut self.reasoning_blocks,
+                                        field,
+                                        t,
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
 
                 if let Some(c) = content.take() {
                     let (text, think) = self.split_thinking_tags(&c);
@@ -1294,6 +1451,7 @@ impl OpenAISSEStream {
                                 // transient error so the turn routes through
                                 // retry/failover.
                                 self.pending.push_back(Delta {
+                                    reasoning_blocks: None,
                                     role: "assistant".into(),
                                     content: None,
                                     reasoning: None,
@@ -1326,6 +1484,7 @@ impl OpenAISSEStream {
                 }
 
                 self.pending.push_back(Delta {
+                    reasoning_blocks: None,
                     role,
                     content,
                     reasoning,
@@ -1360,6 +1519,7 @@ impl Stream for OpenAISSEStream {
             // the drain), then the turn gets the usual transient error.
             if self.stream_started.elapsed() >= MAX_STREAM_DURATION {
                 self.pending.push_back(Delta {
+                    reasoning_blocks: None,
                     role: "assistant".into(),
                     content: None,
                     reasoning: None,
@@ -1381,6 +1541,7 @@ impl Stream for OpenAISSEStream {
                     // stream — terminate with the transient-error delta.
                     if self.buf.len() > MAX_SSE_LINE_BYTES {
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content: None,
                             reasoning: None,
@@ -1415,6 +1576,7 @@ impl Stream for OpenAISSEStream {
                 }
                 Poll::Ready(Some(Ok(Err(_)))) => {
                     self.pending.push_back(Delta {
+                        reasoning_blocks: None,
                         role: "assistant".into(),
                         content: None,
                         reasoning: None,
@@ -1432,6 +1594,7 @@ impl Stream for OpenAISSEStream {
                 // hanging the turn.
                 Poll::Ready(Some(Err(_elapsed))) => {
                     self.pending.push_back(Delta {
+                        reasoning_blocks: None,
                         role: "assistant".into(),
                         content: None,
                         reasoning: None,
@@ -1466,6 +1629,7 @@ impl Stream for OpenAISSEStream {
                             (Some(think_tail), None)
                         };
                         self.pending.push_back(Delta {
+                            reasoning_blocks: None,
                             role: "assistant".into(),
                             content,
                             reasoning,
@@ -1475,6 +1639,7 @@ impl Stream for OpenAISSEStream {
                             error_type: None,
                         });
                     }
+                    self.flush_reasoning_blocks();
                     // Flush any accumulated tool calls: some backends close
                     // the stream without an explicit `[DONE]` marker, and
                     // complete tool-call fragments would otherwise be lost.
@@ -2078,6 +2243,29 @@ mod sse_tests {
         assert_eq!(usage.get("cache_read_tokens"), Some(&64));
     }
 
+    /// OpenRouter's own figure, with the upstream's added when it bills the
+    /// user directly.
+    #[tokio::test]
+    async fn a_reported_cost_is_kept() {
+        for (extra, want) in [
+            (r#""cost":0.0125"#, 1_250_000),
+            (
+                r#""cost":0.001,"is_byok":true,"cost_details":{"upstream_inference_cost":0.02}"#,
+                2_100_000,
+            ),
+        ] {
+            let chunk = format!(
+                "data: {{\"choices\":[{{\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":100,{extra}}}}}\n\n"
+            );
+            let inner = stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(chunk))]);
+            let deltas: Vec<Delta> = parse_openai_sse(inner, Duration::from_secs(300))
+                .collect()
+                .await;
+            let usage = deltas.iter().find_map(|d| d.usage.as_ref()).unwrap();
+            assert_eq!(usage[crate::provider::base::COST_KEY], want);
+        }
+    }
+
     #[tokio::test]
     async fn llama_server_cache_n_is_the_fallback_for_cached_tokens() {
         let chunk = "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20},\"timings\":{\"cache_n\":90,\"prompt_n\":10}}\n\ndata: [DONE]\n\n";
@@ -2142,7 +2330,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2191,7 +2379,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2240,7 +2428,7 @@ mod sse_tests {
         };
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 Some(vec![tool]),
                 sampling,
                 None,
@@ -2296,7 +2484,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2337,7 +2525,7 @@ mod sse_tests {
         );
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2378,7 +2566,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2460,7 +2648,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2544,7 +2732,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2589,7 +2777,7 @@ mod sse_tests {
         let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2811,7 +2999,7 @@ mod sse_tests {
             serde_json::json!({"role": "system", "content": "memory"}),
             serde_json::json!({"role": "assistant", "content": "hello"}),
         ];
-        let merged = OpenAICompatibleProvider::merge_system_messages(&messages);
+        let merged = OpenAICompatibleProvider::merge_system_messages(messages.clone());
         assert_eq!(merged.len(), 4);
         // Leading run merged into a single front system block...
         assert_eq!(merged[0]["role"], "system");
@@ -2830,7 +3018,7 @@ mod sse_tests {
             serde_json::json!({"role": "user", "content": "hi"}),
             serde_json::json!({"role": "assistant", "content": "hello"}),
         ];
-        let merged = OpenAICompatibleProvider::merge_system_messages(&messages);
+        let merged = OpenAICompatibleProvider::merge_system_messages(messages.clone());
         assert_eq!(merged, messages);
     }
 
@@ -2847,7 +3035,7 @@ mod sse_tests {
             serde_json::json!({"role": "system", "content": "memory"}),
             serde_json::json!({"role": "user", "content": "and now?"}),
         ];
-        let out = OpenAICompatibleProvider::hoist_all_system_messages(&messages);
+        let out = OpenAICompatibleProvider::hoist_all_system_messages(messages.clone());
         assert_eq!(out.len(), 4);
         assert_eq!(out[0]["content"], "persona\n\ntool hints");
         assert_eq!(out[1]["content"], "hi", "earlier history is untouched");
@@ -2863,7 +3051,7 @@ mod sse_tests {
             serde_json::json!({"role": "assistant", "content": "hello"}),
             serde_json::json!({"role": "system", "content": "note"}),
         ];
-        let out = OpenAICompatibleProvider::hoist_all_system_messages(&messages);
+        let out = OpenAICompatibleProvider::hoist_all_system_messages(messages.clone());
         assert_eq!(out.len(), 3);
         assert_eq!(out[1]["content"][1]["text"], "note");
         assert!(out[1..].iter().all(|m| m["role"] != "system"));
@@ -2981,7 +3169,7 @@ mod sse_tests {
         ];
         let stream = provider
             .chat_completion(
-                &messages,
+                messages.clone(),
                 None,
                 SamplingParams::default(),
                 None,
@@ -2993,5 +3181,135 @@ mod sse_tests {
         let _: Vec<Delta> = stream.collect().await;
 
         mock.assert_async().await;
+    }
+
+    fn provider_at(url: String, provider_type: &str, model: &str) -> OpenAICompatibleProvider {
+        OpenAICompatibleProvider::new(
+            "p",
+            crate::config::ProviderConfig {
+                base_url: url,
+                provider_type: provider_type.into(),
+                model: model.into(),
+                hosted: Some(true),
+                ..Default::default()
+            },
+            Arc::new(TailscaleClient::new()),
+        )
+    }
+
+    /// Claude behind OpenRouter: marked for caching, pinned to one route by
+    /// the chat's key, and handed its signed reasoning back.
+    #[tokio::test]
+    async fn an_openrouter_chat_is_marked_pinned_and_keeps_its_reasoning() {
+        let mut server = mockito::Server::new_async().await;
+        let mark = serde_json::json!({"type": "ephemeral"});
+        let details =
+            serde_json::json!([{"type": "reasoning.text", "text": "plan", "signature": "s"}]);
+        let mock = server
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "session_id": "k",
+                "messages": [
+                    {"role": "system", "content": [{"type": "text", "text": "persona", "cache_control": mark}]},
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "content": "a", "reasoning_details": details},
+                    {"role": "user", "content": [{"type": "text", "text": "q2", "cache_control": mark}]},
+                ],
+            })))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"ne\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"ne\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"xt\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"xt\"}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            ))
+            .create_async()
+            .await;
+        let p = provider_at(server.url(), "openrouter", "anthropic/claude-x");
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": "persona"}),
+            serde_json::json!({"role": "user", "content": "q"}),
+            serde_json::json!({"role": "assistant", "content": "a", "reasoning_blocks": details}),
+            serde_json::json!({"role": "user", "content": "q2"}),
+        ];
+        let sampling = SamplingParams {
+            session_key: Some("k".into()),
+            ..Default::default()
+        };
+        let out: Vec<Delta> = p
+            .chat_completion(
+                messages.clone(),
+                None,
+                sampling,
+                None,
+                None,
+                SchemaDirective::None,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        mock.assert_async().await;
+        let blocks: Vec<_> = out
+            .iter()
+            .filter_map(|d| d.reasoning_blocks.clone())
+            .collect();
+        assert_eq!(
+            blocks,
+            [vec![
+                serde_json::json!({"type": "reasoning.text", "index": 0, "text": "next"})
+            ]]
+        );
+    }
+
+    /// DeepSeek gets its reasoning text back; a service that refuses it is
+    /// asked again without, and not offered it a second time.
+    #[tokio::test]
+    async fn refused_reasoning_is_left_out_from_then_on() {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "messages": [{"role": "assistant", "reasoning_content": "plan"}],
+            })))
+            .with_status(400)
+            .with_body("{\"error\":{\"message\":\"unknown field reasoning_content\"}}")
+            .expect(1)
+            .create_async()
+            .await;
+        let plain = server
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "model": "deepseek-x",
+                "messages": [{"role": "assistant", "content": "a"}],
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            })))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: [DONE]\n\n")
+            .expect(2)
+            .create_async()
+            .await;
+        let p = provider_at(server.url(), "custom_openai", "deepseek-x");
+        let messages = vec![serde_json::json!({
+            "role": "assistant", "content": "a",
+            "reasoning_blocks": [{"type": "plain_reasoning", "field": "reasoning_content", "text": "plan"}],
+        })];
+        for _ in 0..2 {
+            let _ = p
+                .chat_completion(
+                    messages.clone(),
+                    None,
+                    SamplingParams::default(),
+                    None,
+                    None,
+                    SchemaDirective::None,
+                )
+                .await
+                .unwrap();
+        }
+        refused.assert_async().await;
+        plain.assert_async().await;
     }
 }

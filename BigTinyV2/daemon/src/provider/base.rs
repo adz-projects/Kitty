@@ -10,14 +10,29 @@ use crate::error::ProviderError;
 use crate::provider::schema::SchemaDirective;
 pub use crate::models::provider::{HealthStatus, ModelInfo};
 
+/// The call's cost as the service itself reported it, in 1e-8 dollars: a
+/// `Delta`'s usage holds whole numbers, and this reaches $21 a call.
+pub const COST_KEY: &str = "cost_e8";
+/// How long the server says it spent reading the uncached part of the prompt,
+/// in milliseconds (llama-server's `timings.prompt_ms`).
+pub const PREFILL_KEY: &str = "prefill_ms";
+
 /// Delta chunk emitted by a provider during streaming chat completion.
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delta {
     pub role: String,
     pub content: Option<String>,
     pub reasoning: Option<String>,
+    /// What this reply's reasoning must be sent back as (`reasoning_echo`),
+    /// once, when the reply is complete. `None` where the provider does not
+    /// take reasoning back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_blocks: Option<Vec<Value>>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub finish_reason: Option<String>,
+    /// Token counts by name, plus [`COST_KEY`] and [`PREFILL_KEY`] when the
+    /// service reports them.
     pub usage: Option<HashMap<String, i32>>,
     pub error_type: Option<String>,
 }
@@ -106,6 +121,12 @@ pub struct SamplingParams {
     /// may still call one; the wrap-up drops such calls
     /// (`wrapup_persist_shape`).
     pub no_tool_calls: bool,
+    /// An opaque id for the conversation this request belongs to, the same on
+    /// every request of a chat. Lets a service that spreads requests over many
+    /// machines send this one where the chat's prompt is already cached, and
+    /// marks the request as one more will follow (worth a cache write). `None`
+    /// on one-off calls such as titles.
+    pub session_key: Option<String>,
 }
 
 /// A requested reasoning-effort level, provider-agnostic. Mapped to each
@@ -191,7 +212,7 @@ pub trait Provider: Send + Sync {
     /// `provider::schema`.
     async fn chat_completion(
         &self,
-        messages: &[Value],
+        messages: Vec<Value>,
         tools: Option<Vec<Value>>,
         sampling: SamplingParams,
         model: Option<String>,

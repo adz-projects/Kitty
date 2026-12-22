@@ -1072,6 +1072,7 @@ async fn append_message(
         model: None,
         memory_block: None,
         memory_trace: None,
+        reasoning_blocks: None,
     };
     messages::save_messages(pool, chat, &[row]).await
 }

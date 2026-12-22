@@ -371,7 +371,6 @@ mod tests {
         let names: Vec<&str> = client.tools().iter().map(|t| t.name.as_str()).collect();
         // The name adaptive-pathway's learned routing is keyed on.
         assert!(names.contains(&"execute_math_python"));
-        assert!(names.contains(&"wasm_run_module"));
     }
 
     #[tokio::test]

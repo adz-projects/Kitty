@@ -183,9 +183,28 @@ pub async fn get_session(
     Path(id): Path<String>,
 ) -> Response {
     match sessions::get_session_for_app(&state.db, &id, &identity.app_id).await {
-        Ok(Some(row)) => Json(json!(row)).into_response(),
+        Ok(Some(mut row)) => {
+            row.metadata = Some(with_usage(&state.db, &id, row.metadata.take()).await);
+            Json(json!(row)).into_response()
+        }
         Ok(None) => err_response(StatusCode::NOT_FOUND, format!("no such session: {id}")),
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// A session's metadata with its latest calls under `usage`, where clients
+/// have always read them, though they are kept in a table of their own.
+async fn with_usage(pool: &sqlx::SqlitePool, id: &str, metadata: Option<String>) -> String {
+    let raw = metadata.unwrap_or_else(|| "{}".into());
+    let calls = crate::storage::usage::history(pool, id)
+        .await
+        .unwrap_or_default();
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(mut meta)) if !calls.is_empty() => {
+            meta.insert("usage".into(), Value::Array(calls));
+            Value::Object(meta).to_string()
+        }
+        _ => raw,
     }
 }
 
@@ -455,7 +474,7 @@ const UNION_KEYS: [&str; 2] = ["attached_paths", "working_dirs"];
 /// Most entries either grant list may hold before the oldest are forgotten.
 ///
 /// A union with no ceiling is not just untidy. This blob is parsed on every
-/// turn, rewritten by `record_usage` after nearly every model call, walked
+/// turn, walked
 /// linearly by `path_within_any` on every tool call, and — since specialists —
 /// copied wholesale into every delegate session. A month-old chat where the user
 /// has dropped four hundred files would carry all four hundred into each of
@@ -486,8 +505,8 @@ pub async fn update_config(
     };
 
     // Atomic read-modify-write, not a separate get + update — this races
-    // against `SessionStats::record_usage` (fires after nearly every LLM
-    // call) on the same `metadata` column otherwise.
+    // against the turn loop's own writes to the same `metadata` column
+    // otherwise.
     let result = sessions::update_metadata_with(&state.db, &id, move |mut merged| {
         if let Some(obj) = merged.as_object_mut() {
             for (k, v) in &patch_obj {
@@ -727,6 +746,9 @@ pub async fn fork_session(
             tracing::warn!("failed to copy metadata into forked session {new_id}: {e}");
         }
     }
+    if let Err(e) = sessions::copy_workspace_snapshot(&state.db, &id, &new_id).await {
+        tracing::debug!("could not copy the folder listing into {new_id}: {e}");
+    }
 
     let mut tx = match state.db.begin().await {
         Ok(tx) => tx,
@@ -742,8 +764,8 @@ pub async fn fork_session(
         let new_msg_id = uuid::Uuid::new_v4().to_string();
         let res = sqlx::query(
             r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
-                                    reasoning, provider_id, model, memory_block, memory_trace)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                                    reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&new_msg_id)
         .bind(&new_id)
@@ -760,6 +782,7 @@ pub async fn fork_session(
         // the source's and a regenerated reply sees the same memory.
         .bind(&row.memory_block)
         .bind(&row.memory_trace)
+        .bind(&row.reasoning_blocks)
         .execute(&mut *tx)
         .await;
         match res {
