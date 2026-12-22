@@ -3034,14 +3034,6 @@ impl AgentLoop {
         self.track_background(&tracked_session, handle.abort_handle());
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Which app owns `session_id`, and what that app's default provider is.
-    ///
-    /// Both are `None` for a session with no resolvable owner, which should not
-    /// happen -- ownership is stamped at creation -- but must degrade to V1's
-    /// global behaviour rather than killing the turn, since a background or
-    /// scheduled run reaching here with an unexpected session is not worth
-    /// failing a user's work over.
     /// Decide this turn's tool set (see `agent::tool_gate`), persisting any
     /// change to the chat's metadata. `None` means "offer every tool": no
     /// decision model, tool gating off, no catalog, or a chat still waiting
@@ -3218,6 +3210,13 @@ impl AgentLoop {
         })
     }
 
+    /// Which app owns `session_id`, and what that app's default provider is.
+    ///
+    /// Both are `None` for a session with no resolvable owner, which should not
+    /// happen -- ownership is stamped at creation -- but must degrade to V1's
+    /// global behaviour rather than killing the turn, since a background or
+    /// scheduled run reaching here with an unexpected session is not worth
+    /// failing a user's work over.
     async fn app_scope(&self, session_id: &str) -> (Option<String>, Option<String>) {
         if let Some((sid, owner, default)) = self
             .scope_cache
@@ -3745,6 +3744,9 @@ impl AgentLoop {
         let mut salvaged = false;
         // Latch for the one step-limit extension outstanding specialists earn.
         let mut specialist_extension_granted = false;
+        // A report was handed over after the last reply, so no reply has used
+        // it yet.
+        let mut report_unread = false;
         // Count of automatic checkpoint extensions granted for forward progress.
         let mut auto_progress_extensions: u32 = 0;
         // True after a step-budget checkpoint bounced other tool calls back so
@@ -3884,8 +3886,9 @@ impl AgentLoop {
                 break;
             }
 
-            // Out of steps with specialists still outstanding: one extension,
-            // enough to collect their reports and answer with them. Ending here
+            // Out of steps with specialists still outstanding, or with a report
+            // that arrived during the last step: one extension, enough to
+            // collect the reports and answer with them. Ending here
             // would throw away work already paid for and break the rule that a
             // turn's answer uses every report it asked for. Once only, and
             // clamped like `request_more_steps`, so it cannot become a way
@@ -3893,7 +3896,7 @@ impl AgentLoop {
             if step >= max_steps
                 && !specialist_extension_granted
                 && max_steps < MAX_STEPS_CEILING
-                && self.has_outstanding_specialists(session_id)
+                && (report_unread || self.has_outstanding_specialists(session_id))
             {
                 specialist_extension_granted = true;
                 max_steps = (max_steps + SPECIALIST_EXTENSION_STEPS).min(MAX_STEPS_CEILING);
@@ -5749,7 +5752,8 @@ impl AgentLoop {
             // Hand over any specialist that finished while this step's tools
             // ran, so the model sees it on its very next thought instead of at
             // the end of the turn. Silent and free when nothing is ready.
-            self.drain_ready_specialists(session_id, &mut messages, event_tx)
+            report_unread = self
+                .drain_ready_specialists(session_id, &mut messages, event_tx)
                 .await;
             step += 1;
         }
@@ -6710,17 +6714,18 @@ impl AgentLoop {
     /// nothing is ready: with tickets outstanding but none finished this
     /// returns having touched neither `messages` nor the event stream, which is
     /// what keeps it from appending an empty pair on every step of a long turn.
+    /// Returns whether it handed anything over.
     async fn drain_ready_specialists(
         &self,
         session_id: &str,
         messages: &mut Vec<Value>,
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
-    ) {
+    ) -> bool {
         let Some(orchestrator) = self.mcp.orchestrator() else {
-            return;
+            return false;
         };
         if orchestrator.uncollected(session_id).is_empty() {
-            return;
+            return false;
         }
         let started = Instant::now();
         let Ok(collected) = orchestrator
@@ -6734,10 +6739,10 @@ impl AgentLoop {
             // `ids: None` cannot error today; were that to change, a failed
             // poll is not worth a message — the blocking collection at the end
             // of the turn is the backstop that must not be skipped.
-            return;
+            return false;
         };
         if collected.reports.is_empty() {
-            return;
+            return false;
         }
 
         let args = json!({"wait": "none", "auto": true});
@@ -6760,6 +6765,7 @@ impl AgentLoop {
         if let Err(e) = self.context.save_messages(session_id, messages).await {
             tracing::warn!("failed to save messages for session {session_id}: {e}");
         }
+        true
     }
 
     /// The synthetic `await_specialists` call both collections are recorded as.

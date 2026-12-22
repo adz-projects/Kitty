@@ -96,6 +96,19 @@ async fn seed_session(pool: &SqlitePool, id: &str, metadata: serde_json::Value) 
 /// One SSE completion that calls `tool` once, then one that stops. Two mocks
 /// rather than one, each expecting a single hit, so the turn gets a tool call
 /// on its first step and a final answer on its second instead of looping.
+/// A server of the test's own. `Server::new_async` lends one from a pool, and
+/// one still stalling when its test ends would time out whichever test borrows
+/// it next.
+async fn stalling_server() -> mockito::Server {
+    mockito::Server::new_with_opts_async(Default::default()).await
+}
+
+/// The body of a reply that never comes, as far as any budget here can tell.
+fn stall() -> std::io::Result<()> {
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    Ok(())
+}
+
 async fn mock_tool_then_stop(server: &mut mockito::ServerGuard, tool: &str) {
     let call = format!(
         "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"{tool}\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n\
@@ -582,15 +595,12 @@ async fn a_delegate_that_runs_too_long_is_stopped() {
     let pool = test_pool().await;
 
     // A provider that accepts the request and then never says anything more.
-    let mut server = mockito::Server::new_async().await;
+    let mut server = stalling_server().await;
     let _stalled = server
         .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(|_w| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        })
+        .with_chunked_body(|_w| stall())
         .create_async()
         .await;
 
@@ -836,7 +846,7 @@ async fn cancelling_a_parent_cancels_its_delegates() {
 // --- Background specialists: tickets and the end-of-turn collection ---------
 
 /// One streamed completion that says `text` and stops.
-async fn mock_answer(server: &mut mockito::ServerGuard, text: &str) {
+async fn mock_answer(server: &mut mockito::Server, text: &str) {
     server
         .mock("POST", "/v1/chat/completions")
         .with_status(200)
@@ -1130,17 +1140,14 @@ async fn tool_frames_carry_the_call_id_that_pairs_them() {
 #[tokio::test]
 async fn a_report_written_just_before_the_deadline_is_not_thrown_away() {
     let pool = test_pool().await;
-    let mut server = mockito::Server::new_async().await;
+    let mut server = stalling_server().await;
     let answer = json!({"findings": "three sources agree"}).to_string();
     mock_answer(&mut server, &answer.replace('"', "\\\"")).await;
     let _stalled = server
         .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(|_w| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        })
+        .with_chunked_body(|_w| stall())
         .create_async()
         .await;
 
@@ -1179,16 +1186,13 @@ async fn a_report_written_just_before_the_deadline_is_not_thrown_away() {
 #[tokio::test]
 async fn prose_left_by_a_timed_out_delegate_is_reported_as_how_far_it_got() {
     let pool = test_pool().await;
-    let mut server = mockito::Server::new_async().await;
+    let mut server = stalling_server().await;
     mock_answer(&mut server, "I read two of the five sources").await;
     let _stalled = server
         .mock("POST", "/v1/chat/completions")
         .with_status(200)
         .with_header("content-type", "text/event-stream")
-        .with_chunked_body(|_w| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        })
+        .with_chunked_body(|_w| stall())
         .create_async()
         .await;
 
@@ -1219,11 +1223,11 @@ async fn prose_left_by_a_timed_out_delegate_is_reported_as_how_far_it_got() {
     }
 }
 
-/// Run one delegate against `server` with a one-second budget, so the timeout
+/// Run one delegate against `server` with a three-second budget, so the timeout
 /// path is reached quickly and deterministically.
 async fn run_until_timeout(
     pool: &SqlitePool,
-    server: &mockito::ServerGuard,
+    server: &mockito::Server,
     response_schema: Option<serde_json::Value>,
 ) -> Result<Result<bigtiny2::agent::orchestrator::DelegateOutcome, String>, SpawnRefusal> {
     let agent = build_agent(pool, Some(&server.url()));
@@ -1235,7 +1239,7 @@ async fn run_until_timeout(
             ..Default::default()
         },
     );
-    let orchestrator = Arc::new(Orchestrator::new(pool.clone(), 3, 0.25, vec![], 1));
+    let orchestrator = Arc::new(Orchestrator::new(pool.clone(), 3, 0.25, vec![], 3));
     orchestrator.attach(&agent);
     orchestrator.attach_router(router);
 
