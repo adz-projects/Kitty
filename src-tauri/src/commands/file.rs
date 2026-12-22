@@ -1056,10 +1056,18 @@ fn within_root(base: &std::path::Path, candidate: &std::path::Path) -> bool {
         }
     };
     // Canonicalize where possible so a symlinked or 8.3-shortened path is
-    // judged by where it actually lands, matching the plugin-side check.
-    let base_s = norm(&std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()));
-    let cand_s =
-        norm(&std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf()));
+    // judged by where it actually lands, matching the plugin-side check. A
+    // file that does not exist yet is judged by its folder.
+    let real = |p: &std::path::Path| {
+        std::fs::canonicalize(p)
+            .or_else(|e| match (p.parent(), p.file_name()) {
+                (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
+                _ => Err(e),
+            })
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let base_s = norm(&real(base));
+    let cand_s = norm(&real(candidate));
     cand_s == base_s || cand_s.starts_with(&format!("{base_s}/"))
 }
 
