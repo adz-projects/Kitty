@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { MessageItem, messageHasThinkingBox } from './MessageItem';
 import { ThinkingIndicator, type ProgressStage } from './ThinkingIndicator';
@@ -8,6 +15,7 @@ import { isAndroid } from '@/lib/platform';
 import { KittyIcon } from '@/components/icons/KittyIcon';
 import { ipc, onConfigChanged } from '@/lib/ipc';
 import { planViews } from '@/lib/plan';
+import { firstShown, OLDER_STEP, wantsOlder } from './messageWindow';
 
 /** Settings → General → "Show task plans", kept current. */
 function useShowTaskPlans(): boolean {
@@ -82,10 +90,21 @@ export function MessageList({
   const finding = useFindStore((s) => s.open);
   const showPlans = useShowTaskPlans();
   const plans = useMemo(() => (showPlans ? planViews(messages) : null), [showPlans, messages]);
-  return messages.length > VIRTUALIZE_THRESHOLD && !finding ? (
+  // Android builds a chat from its end, and older messages as they are
+  // scrolled to, at any length.
+  const android = isAndroid();
+  return messages.length > VIRTUALIZE_THRESHOLD && !finding && !android ? (
     <VirtualList messages={messages} stage={stage} carry={carry} plans={plans} />
   ) : (
-    <PlainList messages={messages} empty={empty} stage={stage} carry={carry} plans={plans} />
+    <PlainList
+      messages={messages}
+      empty={empty}
+      stage={stage}
+      carry={carry}
+      plans={plans}
+      fromEnd={android}
+      finding={finding}
+    />
   );
 }
 
@@ -121,14 +140,30 @@ function PlainList({
   stage,
   carry,
   plans,
+  fromEnd,
+  finding,
 }: {
   messages: Message[];
   empty: string;
   stage: ProgressStage | null;
   carry: ScrollCarry;
   plans: ReturnType<typeof planViews> | null;
+  /** Render the newest messages first and older ones as the user nears them.
+      Reading a message's markdown is most of the cost of opening a chat, and
+      a phone spent seconds on messages nobody had scrolled to. */
+  fromEnd: boolean;
+  finding: boolean;
 }) {
   const { scrollRef } = carry;
+  // The oldest message on the page, by id: messages are only ever added at the
+  // end, or the whole chat is replaced, which starts over from its end.
+  const [oldestId, setOldestId] = useState<string | null>(null);
+  // Finding needs the whole chat on the page, and what it found stays there.
+  const start = fromEnd && !finding ? firstShown(messages, oldestId) : 0;
+  // Pinned once per chat, so a streaming reply doesn't push messages out at
+  // the top while they are being read.
+  const startId = messages[start]?.id ?? null;
+  if (fromEnd && startId !== oldestId) setOldestId(startId);
   // Only auto-scroll on new content if the user was already at (or near)
   // the bottom — otherwise a streaming reply keeps yanking them back down
   // every time they scroll up to reread something.
@@ -140,16 +175,49 @@ function PlainList({
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    const wentUp = el.scrollTop < lastScrollTopRef.current - 1;
     dismissKeyboardOnUpwardScroll(el, lastScrollTopRef, touchActiveRef.current);
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = dist <= BOTTOM_EPSILON;
-    setShowScrollBottom(messages.length > 0 && dist > SCROLL_BTN_THRESHOLD);
+    // Leaving the bottom takes a scroll up. The distance alone also grows when
+    // a message that has just come into view turns out taller than guessed.
+    if (dist <= BOTTOM_EPSILON) stickToBottomRef.current = true;
+    else if (wentUp) stickToBottomRef.current = false;
+    setShowScrollBottom(
+      messages.length > 0 && !stickToBottomRef.current && dist > SCROLL_BTN_THRESHOLD
+    );
+    showOlder(el);
   };
+  // Bring in the next few older messages when the top of the page is near.
+  // Where the reader was is remembered as the distance from the bottom, the
+  // one end that adding messages at the top doesn't move.
+  const beforeOlder = useRef<{ start: number; fromBottom: number } | null>(null);
+  const showOlder = (el: HTMLDivElement) => {
+    if (beforeOlder.current || !wantsOlder(start, el.scrollTop, el.clientHeight)) return;
+    beforeOlder.current = { start, fromBottom: el.scrollHeight - el.scrollTop };
+    setOldestId(messages[Math.max(0, start - OLDER_STEP)].id);
+  };
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const before = beforeOlder.current;
+    beforeOlder.current = null;
+    if (!el || !before || before.start === start) return;
+    // The browser keeps the reader's place by itself except at the very top.
+    // Setting the position regardless would stop a flick in its tracks.
+    const want = el.scrollHeight - before.fromBottom;
+    if (!stickToBottomRef.current && el.scrollTop <= 1 && want > 1) el.scrollTop = want;
+  }, [start, startId, scrollRef]);
   useEffect(() => {
     const el = scrollRef.current;
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages]);
+  }, [messages, start]);
+  // Short messages may not fill the screen, which then has nothing to scroll:
+  // go on until there is a page to spare above.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && start > 0 && el.clientHeight > 0) showOlder(el);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startId]);
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -157,7 +225,16 @@ function PlainList({
       if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    // A message coming into view gets its real height in place of the guess
+    // (`content-visibility`): follow the bottom down.
+    const settle = () => {
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    };
+    el.addEventListener('contentvisibilityautostatechange', settle, true);
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('contentvisibilityautostatechange', settle, true);
+    };
   }, [scrollRef]);
   const scrollToBottom = () => {
     const el = scrollRef.current;
@@ -171,7 +248,7 @@ function PlainList({
   return (
     <div className="message-list-wrap">
       <div
-        className={`message-list${messages.length === 0 ? ' empty' : ''}`}
+        className={`message-list${messages.length === 0 ? ' empty' : ''}${finding ? ' finding' : ''}`}
         ref={scrollRef}
         onScroll={handleScroll}
         onTouchStart={() => {
@@ -195,15 +272,18 @@ function PlainList({
             </p>
           </div>
         )}
-        {messages.map((m, i) => (
-          <MessageItem
-            key={m.id}
-            message={m}
-            index={i}
-            progressStage={stageInLastTurn && i === messages.length - 1 ? stage : null}
-            plan={plans?.get(m.id) ?? null}
-          />
-        ))}
+        {messages.slice(start).map((m, at) => {
+          const i = start + at;
+          return (
+            <MessageItem
+              key={m.id}
+              message={m}
+              index={i}
+              progressStage={stageInLastTurn && i === messages.length - 1 ? stage : null}
+              plan={plans?.get(m.id) ?? null}
+            />
+          );
+        })}
         {stage && !stageInLastTurn && <ThinkingIndicator stage={stage} />}
       </div>
       {showScrollBottom && (

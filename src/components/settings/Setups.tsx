@@ -31,7 +31,9 @@ export function Setups({ highlight }: { highlight: string | null }) {
   const [makeDefault, setMakeDefault] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
-  const [settingDefault, setSettingDefault] = useState(false);
+  // The model being checked as the new default, and why the last one failed.
+  const [settingDefault, setSettingDefault] = useState<string | null>(null);
+  const [defaultError, setDefaultError] = useState<{ id: string; text: string } | null>(null);
   const [needsDefault, setNeedsDefault] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -54,8 +56,7 @@ export function Setups({ highlight }: { highlight: string | null }) {
   }, []);
 
   const hasModels = checkedModels(accounts).length > 0;
-  const active = cards.find((c) => c.active) ?? null;
-  const usable = cards.filter((c) => !c.disabled_reason);
+  const noDefault = !cards.some((c) => c.active) && cards.some((c) => !c.disabled_reason);
 
   const save = async () => {
     if (!editing) return;
@@ -77,16 +78,15 @@ export function Setups({ highlight }: { highlight: string | null }) {
   };
 
   const onDefault = async (id: string) => {
-    if (!id) return;
-    setSettingDefault(true);
-    setError('');
+    setSettingDefault(id);
+    setDefaultError(null);
     try {
       await ipc.setDefaultProvider(id);
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setDefaultError({ id, text: String(e) });
     } finally {
-      setSettingDefault(false);
+      setSettingDefault(null);
     }
   };
 
@@ -179,7 +179,8 @@ export function Setups({ highlight }: { highlight: string | null }) {
       </div>
       <p className="muted">
         The models shown in your chat menu: customize a model&apos;s name, thinking level, context
-        size, or system prompt, or duplicate one for a separate persona. Drag ⠿ to reorder.
+        size, or system prompt, or duplicate one for a separate persona. Drag ⠿ to reorder. The
+        starred model starts new chats; chats already open keep their own.
       </p>
       {error && <div className="chat-error">{error}</div>}
       {notice && (
@@ -194,37 +195,13 @@ export function Setups({ highlight }: { highlight: string | null }) {
           {notice}
         </Banner>
       )}
-      {needsDefault && (
+      {(needsDefault || noDefault) && (
         <Banner tone="warn">
-          Your default ran on this device, which Kitty no longer supports. Choose another default
-          model below.
+          {needsDefault
+            ? 'Your default ran on this device, which Kitty no longer supports. '
+            : 'There is no default model. '}
+          Press the star on a model below to start new chats with it.
         </Banner>
-      )}
-
-      {usable.length > 0 && (
-        <label className="field default-model-field">
-          <span>Default model for new chats</span>
-          <select
-            value={active?.id ?? ''}
-            disabled={settingDefault}
-            onChange={(e) => void onDefault(e.target.value)}
-            title={active ? setupTitle(active) : undefined}
-          >
-            {!active && (
-              <option value="" disabled>
-                Choose a model
-              </option>
-            )}
-            {usable.map((c) => (
-              <option key={c.id} value={c.id} title={setupTitle(c)}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-          <small className="muted">
-            {settingDefault ? 'Checking the model…' : 'Chats already open keep their own model.'}
-          </small>
-        </label>
       )}
 
       <div className="provider-list">
@@ -294,7 +271,11 @@ export function Setups({ highlight }: { highlight: string | null }) {
               <div className="provider-row-info">
                 <div className="provider-name">
                   <span className="provider-name-text">{c.name}</span>
-                  {c.active && <span className="status-badge">Default</span>}
+                  {settingDefault === c.id ? (
+                    <span className="status-badge">Checking…</span>
+                  ) : (
+                    c.active && <span className="status-badge">Default</span>
+                  )}
                 </div>
                 <div className="muted provider-url-line" title={price ?? undefined}>
                   {setupTitle(c)}
@@ -313,6 +294,7 @@ export function Setups({ highlight }: { highlight: string | null }) {
                     .filter(Boolean)
                     .join(' · ') || effortSummaryText(c.effort, now)}
                 </div>
+                {defaultError?.id === c.id && <div className="chat-error">{defaultError.text}</div>}
                 {c.disabled_reason === 'model_unavailable' && (
                   <div className="chat-error">
                     Its model is no longer checked under Providers. Edit this model to choose
@@ -324,42 +306,23 @@ export function Setups({ highlight }: { highlight: string | null }) {
                 )}
               </div>
               <div className="row provider-row-actions">
-                {!c.active && !c.disabled_reason && (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    disabled={settingDefault}
-                    onClick={() => void onDefault(c.id)}
-                    title={`Make ${c.name} the default for new chats`}
-                    aria-label={`Set ${c.name} as default`}
-                  >
-                    <StarIcon filled={false} />
-                  </button>
-                )}
-                {cards.length > 1 && (
-                  <>
-                    <button
-                      type="button"
-                      className="icon-button setup-move-btn"
-                      disabled={i === 0}
-                      onClick={() => void reorder(moved(cards, i, -1))}
-                      title={`Move ${c.name} up`}
-                      aria-label={`Move ${c.name} up`}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button setup-move-btn"
-                      disabled={i === cards.length - 1}
-                      onClick={() => void reorder(moved(cards, i, 1))}
-                      title={`Move ${c.name} down`}
-                      aria-label={`Move ${c.name} down`}
-                    >
-                      ↓
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  className={`icon-button${c.active ? ' is-default' : ''}`}
+                  disabled={settingDefault !== null || Boolean(c.disabled_reason)}
+                  onClick={() => {
+                    if (!c.active) void onDefault(c.id);
+                  }}
+                  title={
+                    c.active
+                      ? 'The default for new chats'
+                      : `Make ${c.name} the default for new chats`
+                  }
+                  aria-label={`Set ${c.name} as default`}
+                  aria-pressed={c.active}
+                >
+                  <StarIcon filled={c.active} />
+                </button>
                 <button
                   className="icon-button"
                   onClick={() => {

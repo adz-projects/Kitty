@@ -147,6 +147,46 @@ describe('chatStore adoptOverlayRun', () => {
     });
   });
 
+  it('starts the answer after a tool call as a new paragraph, once', async () => {
+    const sid = 'ovp';
+    const text = (t: string) => ({
+      event: 'chat://message-delta',
+      payload: { session_id: sid, text: t },
+    });
+    const call = (id: string, phase: string) => ({
+      event: 'chat://tool-call',
+      payload: {
+        session_id: sid,
+        phase,
+        update: {
+          toolCallId: id,
+          title: 'look',
+          status: phase === 'tool_call' ? 'pending' : 'completed',
+        },
+      },
+    });
+    vi.mocked(ipc.drainOverlayRun).mockResolvedValue({
+      busy: false,
+      events: [
+        { event: 'chat://user-message', payload: { session_id: sid, text: 'Q', attachments: [] } },
+        call('c0', 'tool_call'),
+        call('c0', 'tool_call_update'),
+        text('I will check.'),
+        call('c1', 'tool_call'),
+        call('c1', 'tool_call_update'),
+        { event: 'chat://reasoning-delta', payload: { session_id: sid, text: 'hm' } },
+        text('Two of '),
+        text('three hold.'),
+        call('c2', 'tool_call'),
+        text('\n'),
+        text('\nDone.'),
+      ],
+    } as OverlayDrainResult);
+    await useChatStore.getState().adoptOverlayRun({ session_id: sid, cwd: '/c/chats/ovp' });
+    const last = useChatStore.getState().messages.slice(-1)[0];
+    expect(last?.text).toBe('I will check.\n\nTwo of three hold.\n\nDone.');
+  });
+
   it('closes an already-completed overlay turn cleanly when drained.busy is false', async () => {
     vi.mocked(ipc.drainOverlayRun).mockResolvedValue({
       busy: false,

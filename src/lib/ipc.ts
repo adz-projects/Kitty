@@ -65,6 +65,7 @@ import type {
   DebateSeat,
   LearningModelSetting,
   SummarizerModelSetting,
+  SummarizerRun,
   OpenRouterCredits,
   OverlayDrainResult,
   OverlayHitRect,
@@ -177,6 +178,9 @@ export const ipc = {
   getEngineInfo: () => invoke<EngineInfo>('get_engine_info'),
   /** The error log as plain text, for Copy. */
   logText: () => invoke<string>('log_text'),
+  /** The last chat and the unsent messages (Android; see `lib/resume.ts`). */
+  getResumeState: () => invoke<unknown>('get_resume_state'),
+  setResumeState: (state: unknown) => invoke<void>('set_resume_state', { state }),
   /** Shares and notification taps Android has queued (see `lib/incoming.ts`). */
   takeIncoming: () => invoke<{ intents: unknown[]; copying: boolean }>('take_incoming'),
   saveLogFile: (path: string) => invoke<void>('save_log_file', { path }),
@@ -650,12 +654,18 @@ export const ipc = {
       source: 'local' | 'chat' | 'provider';
       model: string;
       model_installed: boolean;
-      /** The local model file in use (LFM3, or Gemma 4 E2B until LFM3 is downloaded). */
+      /** The local model file in use (the current one, or a previous one until
+          that is downloaded). */
       local_file: string | null;
-      /** Gemma 4 E2B is still on disk though LFM3 is in use. */
-      legacy_removable: boolean;
+      /** The previous model still in use, by name, until the current one is
+          downloaded. */
+      using_legacy: string | null;
+      /** Previous models still on disk though no longer used. */
+      removable: { file: string; label: string; size_bytes: number }[];
       effective: 'local' | 'chat' | 'provider';
     }>('get_summarizer_status'),
+  /** What this computer's summarizer last ran on; null before its first run. */
+  getSummarizerRun: () => invoke<SummarizerRun | null>('get_summarizer_run'),
   /** Which model chat compaction and titles run on. */
   getSummarizerModel: () => invoke<SummarizerModelSetting>('get_summarizer_model'),
   setSummarizerModel: (choice: SummarizerModelSetting) =>

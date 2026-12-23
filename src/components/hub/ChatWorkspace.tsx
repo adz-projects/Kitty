@@ -9,7 +9,6 @@ import { useRouteStore } from '@/stores/routeStore';
 import { useMobileUiStore } from '@/stores/mobileUiStore';
 import { isAndroid } from '@/lib/platform';
 import { StackStatusView } from '@/components/shared/StackStatusView';
-import { StartupSpinner } from '@/components/shared/StartupSpinner';
 import { ChatView } from '@/components/chat/ChatView';
 import { SessionList } from '@/components/sessions/SessionList';
 import { ArtifactsPane } from '@/components/artifacts/ArtifactsPane';
@@ -127,9 +126,10 @@ export function ChatWorkspace({
 
   const booting = useStackStore(selectBooting);
   const degraded = DEGRADED.includes(status);
-  // A first-connect `backend_down` during the grace window is a slow daemon
-  // bind, not a failure — show a spinner instead of the hard panel (item 2).
-  const bootSpinner = status === 'backend_down' && booting;
+  // A first-connect `backend_down` during the grace window is a slow start,
+  // not a failure. The chat stays: it says "Starting…" and takes typing, and
+  // only sending waits (`ChatView`).
+  const failed = degraded && !booting;
   const artifactsShown = artifactsOpen;
 
   // The chat's actions. Desktop: in the title bar (only while the chat route
@@ -258,16 +258,10 @@ export function ChatWorkspace({
         )}
         <HubBanners />
         <div className="main-body">
-          {bootSpinner ? (
-            <StartupSpinner />
-          ) : degraded ? (
-            <StackStatusView status={status} />
-          ) : (
-            <ChatView />
-          )}
+          {failed ? <StackStatusView status={status} /> : <ChatView />}
         </div>
       </div>
-      {artifactsShown && !degraded && <ArtifactsPane onClose={() => setArtifactsOpen(false)} />}
+      {artifactsShown && !failed && <ArtifactsPane onClose={() => setArtifactsOpen(false)} />}
     </div>
   );
 }

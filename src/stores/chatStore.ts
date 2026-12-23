@@ -65,6 +65,7 @@ import {
   isAutoSpecialistCollection,
   isStragglerAssistantMessage,
   hasSomethingToSend,
+  resumeText,
   untrustedWarning,
 } from './chat/messageUtils';
 import type { Attachment, Message, OutputRef, PendingImage, ToolCall } from './chat/types';
@@ -732,11 +733,19 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
         last.role === 'assistant' &&
         (last.open || isStragglerAssistantMessage(last, s.busy))
       ) {
+        const added = dropEchoedChunk(last.text, t);
+        // Reasoning after text is a new step, like a tool call. Text that is
+        // only white space so far leaves the pause standing.
+        const paused = last.textPaused || (!!r.trim() && !!last.text.trim());
         const fixed = resolveThinkLeak(
-          last.text + dropEchoedChunk(last.text, t),
+          paused && added.trim() ? resumeText(last.text, added) : last.text + added,
           last.reasoning + dropEchoedChunk(last.reasoning, r)
         );
-        msgs[msgs.length - 1] = { ...last, ...fixed };
+        msgs[msgs.length - 1] = {
+          ...last,
+          ...fixed,
+          textPaused: paused && !added.trim(),
+        };
         return { messages: msgs };
       }
       // A new assistant message starts here, so the leaked-tag scan cursor has
@@ -803,6 +812,9 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
   };
 
   const bufferDelta = (field: 'text' | 'reasoning', text: string) => {
+    // Within one flush the reasoning comes before the text, so text already
+    // waiting goes out first.
+    if (field === 'reasoning' && pendingText) flushDeltas();
     if (field === 'text') pendingText += text;
     else pendingReasoning += text;
     if (flushHandle == null) flushHandle = requestAnimationFrame(flushDeltas);
@@ -2577,6 +2589,7 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
             last.draftText = last.draftText ? `${last.draftText}\n\n${last.text}` : last.text;
             last.text = '';
           }
+          if (e.phase === 'tool_call' && last.text.trim()) last.textPaused = true;
           const toolCalls = last.toolCalls.slice();
           const existing = toolCalls.findIndex((t) => t.id === id);
           const prev = existing >= 0 ? toolCalls[existing] : undefined;

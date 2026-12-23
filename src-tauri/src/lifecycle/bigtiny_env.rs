@@ -178,15 +178,14 @@ pub fn daemon_env(
     // yields an empty value, which the daemon reads as "that slot is
     // unconfigured" — chat falls back to the active provider, embeddings to
     // lexical hashing. Both are degradations, neither is an error.
-    // LiteRT engine paths (successor to the llama.cpp `BIGTINY_LOCAL__*` block).
     // Resolved host-side because the daemon has no idea where Kitty keeps
-    // models. `summarizer.model` now names the generative `.litertlm`;
+    // models. `summarizer.model` names the summarizer's `.gguf`;
     // `pathway_embedding_model` names the EmbeddingGemma `.tflite`; the Gemma
     // `tokenizer.json` is a bundled resource placed in the models dir. An empty
     // value means that slot is unconfigured, which the daemon degrades on
     // (embeddings -> lexical hashing, summarizer -> remote session model) rather
-    // than failing to start. The llama-only knobs (`n_ctx`, `n_gpu_layers`,
-    // `backend`, cache types) are no longer sent — LiteRT has no equivalent.
+    // than failing to start. How llama.cpp runs (window, device) is the
+    // engine's to choose.
     // The configured embedding model, or the EmbeddingGemma 1 file while the
     // configured one is not downloaded yet; empty when neither is usable.
     let embed_model = crate::models::embedding_model_ready(pathway_embedding_model)
@@ -200,35 +199,52 @@ pub fn daemon_env(
     // Sent only when the local summarizer is switched on: the engine loads
     // whatever model it is given, so a path sent with the switch off kept the
     // model resident (RAM or VRAM) for nothing.
-    let summarizer_litertlm = if summarizer.enabled {
-        crate::models::summarizer_model_ready(&summarizer.model)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    } else {
-        String::new()
+    let summarizer_model = summarizer
+        .enabled
+        .then(|| crate::models::summarizer_model_ready(&summarizer.model))
+        .flatten();
+    // A `.gguf` runs on llama.cpp, a previous model's `.litertlm` on LiteRT.
+    let (summarizer_gguf, summarizer_litertlm) = match summarizer_model {
+        Some(p)
+            if p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf")) =>
+        {
+            (Some(p), None)
+        }
+        other => (None, other),
     };
-    // Bare filename: loaded via `Library::from_path`, which dlopen/LoadLibrary
-    // resolves through the OS search path — the APK `jniLibs` dir on Android and
-    // the daemon's own directory on Windows, where each is bundled.
+    let text = |p: Option<std::path::PathBuf>| {
+        p.map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let summarizer_draft = text(
+        summarizer_gguf
+            .as_deref()
+            .and_then(crate::models::summarizer_draft),
+    );
+    let (summarizer_gguf, summarizer_litertlm) = (text(summarizer_gguf), text(summarizer_litertlm));
+    // EmbeddingGemma 1's runtime, desktop only. Bare filename: loaded via
+    // `Library::from_path`, which the OS resolves to the daemon's own
+    // directory, where it is bundled.
     let lib_name = if cfg!(target_os = "android") {
-        "libLiteRt.so"
+        ""
     } else {
         "libLiteRt.dll"
     };
     // The LiteRT-LM runtime: EmbeddingGemma 2's `.litertlm` bundle and the
     // local summarizer both run on it. Shipped under its own name (an older,
     // incompatible `litert-lm.dll` used to sit beside it). Bare filename,
-    // resolved like `lib_name` above.
+    // resolved like `lib_name` above, and on Android from the APK's `jniLibs`.
     let embed_lib_name = if cfg!(target_os = "android") {
         "liblitert-lm.so"
     } else {
         "litert-lm-embed.dll"
     };
     // `embedding_model_ready` already required the tokenizer for a `.tflite`.
-    // On whenever either local model is usable: the engine starts the local
-    // summarizer only with LiteRT on, so tying it to the embedding model alone
-    // sent compaction to the chat's provider whenever EmbeddingGemma was not
-    // downloaded. The embedder checks its own path separately.
+    // On whenever a LiteRT model is usable: the engine starts a previous
+    // summarizer (`.litertlm`) only with LiteRT on, so tying it to the
+    // embedding model alone sent compaction to the chat's provider whenever
+    // EmbeddingGemma was not downloaded. The embedder checks its own path separately.
     let litert_enabled = !embed_model.is_empty() || !summarizer_litertlm.is_empty();
     if embed_model.is_empty() {
         tracing::info!(
@@ -250,6 +266,8 @@ pub fn daemon_env(
             "BIGTINY_LITERT__SUMMARIZER_MODEL_PATH".to_string(),
             summarizer_litertlm,
         ),
+        ("BIGTINY_LLAMA__MODEL_PATH".to_string(), summarizer_gguf),
+        ("BIGTINY_LLAMA__DRAFT_PATH".to_string(), summarizer_draft),
     ]);
 
     // Set only when configured. Leaving the variable absent (rather than

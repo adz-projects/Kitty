@@ -7,7 +7,7 @@ import type { DownloadProgress } from '@/lib/types';
     download starts rather than racing it. */
 export const downloadIdFor = (role: CuratedModel['role']) => `wizard-${role}-model`;
 
-/** One curated LiteRT model: its name, size, a Download button, and progress.
+/** One curated model: its name, size, a Download button, and progress.
  *
  * A card rather than a step, so `SupportModelsStep` can host both the memory
  * model and the desktop summarizer together in one step. */
@@ -73,7 +73,7 @@ export function ModelDownloadCard({
       if (p.done) {
         setBusySynced(false);
         if (p.error) setError(p.error);
-        else refresh();
+        refresh();
       } else {
         setBusySynced(true);
       }

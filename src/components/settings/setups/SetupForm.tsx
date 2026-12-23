@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Modal } from '@/components/shared/Modal';
+import { FormScreen } from '@/components/shared/FormScreen';
 import { ModelPicker } from '@/components/shared/ModelPicker';
 import { ipc } from '@/lib/ipc';
 import type { ModelInfo, ProviderAccountView, Setup, ThinkingEffort } from '@/lib/types';
@@ -94,7 +94,7 @@ export function SetupForm({
   const canSave = !!setup.provider_id && !!setup.model && !unavailable && !saving;
 
   return (
-    <Modal title={setup.id ? 'Edit model' : 'Add model'} onClose={onCancel}>
+    <FormScreen title={setup.id ? 'Edit model' : 'Add model'} onClose={onCancel}>
       <div className="field">
         <span>Model</span>
         <ModelPicker
@@ -169,7 +169,8 @@ export function SetupForm({
         className="disclosure-toggle"
         onClick={() => setCustomizeOpen((o) => !o)}
       >
-        {customizeOpen ? '▾' : '▸'} Customize (context length, system prompt, specialists)
+        {customizeOpen ? '▾' : '▸'} Customize
+        <span className="label-extra"> (context length, system prompt, specialists)</span>
       </button>
 
       {customizeOpen && (
@@ -253,6 +254,6 @@ export function SetupForm({
           Cancel
         </button>
       </div>
-    </Modal>
+    </FormScreen>
   );
 }

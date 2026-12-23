@@ -34,6 +34,9 @@ export interface Message {
       `isAutoSpecialistCollection`), so the bubble holds only the real answer
       and export never includes the draft. */
   draftText?: string;
+  /** The text stopped for a tool call or more reasoning, so what comes next
+      starts a new paragraph (`resumeText`). */
+  textPaused?: boolean;
   streaming: boolean;
   /** Currently being appended to (internal to the assembly). */
   open: boolean;

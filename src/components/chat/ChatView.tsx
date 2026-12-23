@@ -5,7 +5,8 @@ import { useEffect, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { ipc, onConfigChanged, onFileDrop, pickFolder } from '@/lib/ipc';
 import { humanizeChatError, useChatStore } from '@/stores/chatStore';
-import { useStackStore } from '@/stores/stackStore';
+import { useResumeStore } from '@/lib/resume';
+import { selectBooting, useStackStore } from '@/stores/stackStore';
 import { useArtifactsStore } from '@/stores/artifactsStore';
 import { ChatTranscript } from './ChatTranscript';
 import { Composer } from './Composer';
@@ -105,7 +106,9 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   const backgroundTurnToast = useChatStore((s) => s.backgroundTurnToast);
   const dismissBackgroundToast = useChatStore((s) => s.dismissBackgroundToast);
   const startupPhase = useStackStore((s) => s.startupPhase);
-  const starting = startupPhase !== 'ready';
+  const booting = useStackStore((s) => s.status === 'backend_down' && selectBooting(s));
+  const starting = startupPhase !== 'ready' || booting;
+  const restoring = useResumeStore((s) => s.restoring !== null);
   // A chat takes no turn while a cartridge runs in it (`CartridgeRunCard`).
   const runGoing = useCartridgeStore((st) => !!sessionId && hasLiveRun(st.runs, sessionId));
 
@@ -394,7 +397,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
         onStop={() => void cancel()}
         disabled={busy}
         concluded={sessionConcluded}
-        sendBlocked={starting || runGoing}
+        sendBlocked={starting || restoring || runGoing}
         spectating={spectating}
         footerControls={headerSlot === undefined ? <ChatHeaderControls /> : undefined}
       />

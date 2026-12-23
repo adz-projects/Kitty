@@ -24,7 +24,9 @@ pub struct StackStatusPayload {
     pub detail: Option<String>,
 }
 
-/// Recompute status every 5s and emit `stack://status` when it changes.
+/// Recompute status every 5s, and at once when an engine has just been
+/// attached (`AppState::health_check_now`), and emit `stack://status` when it
+/// changes.
 pub fn spawn_health_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = crate::util::engine_http_client();
@@ -47,8 +49,19 @@ pub fn spawn_health_loop(app: AppHandle) {
         // model being deleted out-of-band.
         let mut tick: u64 = 0;
         loop {
-            ticker.tick().await;
-            if tick % 6 == 0 {
+            // An engine attached between two ticks is reported straight away:
+            // it is usually up within a second of launch, and nothing (a
+            // shared file, a tapped notification, the first message) should
+            // wait out the rest of the tick. Everything on a slower cadence
+            // below counts ticks only.
+            let ticked = {
+                let state = app.state::<AppState>();
+                tokio::select! {
+                    _ = ticker.tick() => true,
+                    _ = state.health_check_now.notified() => false,
+                }
+            };
+            if ticked && tick % 6 == 0 {
                 // Pathway embedding-model presence refresh. Never overwrites
                 // `Downloading`: that state belongs to an in-flight download
                 // task; this is purely a periodic Present/Missing refresh.
@@ -89,7 +102,7 @@ pub fn spawn_health_loop(app: AppHandle) {
             // a couple of no-op REST reads. Unconditional on the pathway
             // feature. Gated only on the daemon itself being reachable, so a down
             // BigTiny doesn't make the MCP proxy spin uselessly.
-            if self_heal_due(tick) {
+            if ticked && self_heal_due(tick) {
                 let port = app.state::<AppState>().bigtiny.lock().unwrap().port;
                 if let Some(port) = port {
                     if super::bigtiny_proc::probe_health(&client, port).await {
@@ -108,13 +121,15 @@ pub fn spawn_health_loop(app: AppHandle) {
             }
             // A restart another app was holding up: ask again about once a
             // minute, so it goes through once they have let go.
-            if tick > 0 && tick % 12 == 0 {
+            if ticked && tick > 0 && tick % 12 == 0 {
                 let pending = super::engine_restart::current(&app);
                 if pending.restart_pending && !pending.blocked_by.is_empty() {
                     super::engine_restart::apply_if_pending(&app);
                 }
             }
-            tick = tick.wrapping_add(1);
+            if ticked {
+                tick = tick.wrapping_add(1);
+            }
             let computed = compute_status(&app, &client).await;
 
             // A daemon that crashed, was restarted by another app, or moved

@@ -1,25 +1,18 @@
 // Curated models offered in the first-run wizard and Settings → Helper Models.
 //
-// As of the LiteRT migration these are **LiteRT** artifacts, not GGUFs: Kitty's
-// local engine is LiteRT (see the repo plan "Replace llama.cpp with LiteRT").
-//   • embedding — EmbeddingGemma `.tflite` (both platforms; the shared vector
-//     space for adaptive-pathway memory).
-//   • chat — the generative summarizer `.litertlm`, run by LiteRT-LM on
-//     Windows only (Android offloads compaction to the remote chat model, so it
-//     downloads only the embedding model).
+//   • embedding — EmbeddingGemma 2, a LiteRT-LM bundle (both platforms; the
+//     vector space the memory engines share).
+//   • chat — the summarizer, a GGUF run by llama.cpp on Windows only (Android
+//     summarizes with the chat's or a chosen model, so it downloads only the
+//     embedding model).
 //
 // Repos/filenames are case-sensitive and verified against huggingface.co at the
 // time of writing — record changes in docs/ANDROID.md §9.
-//
-// The Gemma `tokenizer.json` the embedder needs is **bundled as an app
-// resource**, not downloaded here (the LiteRT repo ships only
-// `sentencepiece.model`; the canonical `tokenizer.json` is converted/bundled at
-// build time). See docs/RELEASE.md.
 
 export interface CuratedModel {
   /** Hugging Face repo, `owner/name`. */
   repo: string;
-  /** Exact filename in that repo (`.tflite` or `.litertlm`). */
+  /** Exact filename in that repo (`.litertlm` or `.gguf`). */
   file: string;
   label: string;
   blurb: string;
@@ -33,8 +26,8 @@ export interface CuratedModel {
    */
   gated?: boolean;
   /**
-   * Only usable on desktop. The generative summarizer runs via LiteRT-LM on
-   * Windows only — Android offloads compaction to the remote chat model, so no
+   * Only usable on desktop. The summarizer runs on llama.cpp on Windows only —
+   * Android offloads compaction to the remote chat model, so no
    * generative model runs on the phone. Such models must not be offered for
    * download on Android (Settings or the wizard).
    */
@@ -42,23 +35,21 @@ export interface CuratedModel {
 }
 
 /** Curated models offered on the current platform — drops desktop-only models
-    (the Windows LiteRT-LM summarizer) on Android. */
+    (the Windows summarizer) on Android. */
 export const curatedModelsFor = (android: boolean): CuratedModel[] =>
   CURATED_MODELS.filter((m) => !(android && m.desktopOnly));
 
 export const CURATED_MODELS: CuratedModel[] = [
   {
-    // LFM3 1.7B (Liquid AI) as a LiteRT-LM bundle with a 32K window. Replaced
-    // Gemma 4 E2B, whose compaction replies did not parse
-    // (docs/SUMMARIZER_LFM3_PLAN.md). The Rust side pins the download to one
-    // revision and hash (`models::PINNED_MODELS`): one person maintains the
-    // conversion.
-    repo: 'maruel/LFM3-1.7B-LiteRT-INT8-32K',
-    file: 'LFM3-1.7B_int8_32k_fp16.litertlm',
-    label: 'LFM3 · 1.7B (LiteRT-LM)',
+    // LFM3 1.7B, Liquid AI's own 4-bit build. The Rust side pins the download
+    // to one revision and hash (`models::PINNED_MODELS`) and fetches the
+    // DFlash2 drafter (0.23 GB of the size) after it, under the same id.
+    repo: 'LiquidAI/LFM3-1.7B-GGUF',
+    file: 'LFM3-1.7B-QAD-Q4_0.gguf',
+    label: 'LFM3 · 1.7B',
     blurb:
-      'Windows only. Summarizes long chats and writes chat titles on this computer. LFM Open License v1.0: free for personal use and for organizations under $10M a year in revenue.',
-    size_gb: 1.79,
+      'Windows only. Summarizes long chats and writes chat titles on this computer, on its graphics card when it has one. LFM Open License v1.0: free for personal use and for organizations under $10M a year in revenue.',
+    size_gb: 1.28,
     role: 'chat',
     desktopOnly: true, // Android summarizes with the chat's (or a chosen) model.
   },

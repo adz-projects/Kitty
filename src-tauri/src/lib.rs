@@ -37,6 +37,7 @@ mod uninstall;
 mod util;
 mod windows;
 mod wizard;
+mod working;
 mod zip_writer;
 
 use tauri::RunEvent;
@@ -252,6 +253,7 @@ pub fn run() {
             commands::list_partial_downloads,
             commands::delete_partial_download,
             commands::get_summarizer_status,
+            commands::get_summarizer_run,
             commands::get_startup_phase,
             commands::window_ready,
             commands::restart_backend,
@@ -260,6 +262,8 @@ pub fn run() {
             commands::new_session,
             commands::bind_window_session,
             commands::set_app_foreground,
+            commands::get_resume_state,
+            commands::set_resume_state,
             commands::send_prompt,
             commands::cancel_prompt,
             commands::is_session_busy,

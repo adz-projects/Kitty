@@ -13,7 +13,9 @@
 //!   route: it needs its own decorationless fullscreen surface, for the same
 //!   reason the overlay does.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;

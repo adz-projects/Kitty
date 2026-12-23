@@ -12,6 +12,7 @@ import { ConfirmHost } from '@/components/shared/ConfirmDialog';
 import { TitleBar } from '@/components/shared/TitleBar';
 import { useStackStore } from '@/stores/stackStore';
 import { drainIncoming } from '@/lib/incoming';
+import { finishRestore, startResume } from '@/lib/resume';
 import { ApprovalModal } from '@/components/chat/ApprovalModal';
 import { useChatStore } from '@/stores/chatStore';
 import { ContextMenu } from '@/components/shared/ContextMenu';
@@ -46,13 +47,21 @@ export function App() {
     void init();
   }, [init]);
 
+  // Android: the last chat and the unsent messages, read back at once; the
+  // chat itself opens when the engine is up, below.
+  useEffect(() => {
+    if (android) void startResume();
+  }, [android]);
+
   // Android: shares into Kitty and tapped notifications (A2–A4), collected
   // once the engine is up (a share opens a new chat) and each time the app
   // comes back to the front.
   const stackOk = useStackStore((s) => s.status === 'ok');
   useEffect(() => {
     if (!android || !stackOk) return;
-    void drainIncoming();
+    // A share or a tapped notification says which chat to show; without one
+    // it is the chat the user was in.
+    void drainIncoming().then(finishRestore);
     const onVisible = () => {
       if (!document.hidden) void drainIncoming();
     };

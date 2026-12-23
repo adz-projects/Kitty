@@ -34,6 +34,7 @@ import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
@@ -84,6 +85,22 @@ class NotifyArgs {
     var sessionId: String? = null
     /** Pending approval action id; when set on `approval`, attaches Allow/Deny buttons. */
     var actionId: String? = null
+    /** Change this chat's finished notification, quietly, or do nothing if it is gone. */
+    var onlyIfShown: Boolean = false
+}
+
+@InvokeArg
+class TurnNoticeArgs {
+    var title: String = ""
+    var text: String = ""
+    var stopLabel: String? = null
+    /** The chat a tap opens, when there is one. */
+    var sessionId: String? = null
+}
+
+@InvokeArg
+class StopHandlerArgs {
+    lateinit var handler: Channel
 }
 
 @InvokeArg
@@ -819,8 +836,9 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun startTurnNotice(invoke: Invoke) {
+        val args = invoke.parseArgs(TurnNoticeArgs::class.java)
         try {
-            TurnService.start(activity)
+            TurnService.show(activity, args.title, args.text, args.stopLabel, args.sessionId)
             invoke.resolve()
         } catch (e: Exception) {
             invoke.reject("could not start the turn service: ${e.message}", e)
@@ -837,6 +855,13 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** Where a tap on the working notification's Stop goes. */
+    @Command
+    fun setStopHandler(invoke: Invoke) {
+        stopHandler = invoke.parseArgs(StopHandlerArgs::class.java).handler
+        invoke.resolve()
+    }
+
     // --- One-shot notifications & inline approvals ----------------------
 
     @Command
@@ -844,13 +869,24 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(NotifyArgs::class.java)
         try {
             val channel = ensureChannels(args.channel)
-            val id = nextAlertId()
+            val manager =
+                activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // A chat has one finished notification: its newest reply's.
+            val tag = args.sessionId?.takeIf { args.channel == "finished" }
+            val id = if (tag != null) FINISHED_ID else nextAlertId()
+            if (args.onlyIfShown &&
+                manager.activeNotifications.none { it.id == id && it.tag == tag }
+            ) {
+                invoke.resolve()
+                return
+            }
             val open = Intent(activity, MainActivity::class.java)
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             args.sessionId?.let { open.putExtra(EXTRA_SESSION_ID, it) }
             val tapToOpen = PendingIntent.getActivity(
                 activity,
-                id,
+                // Its own per chat, or the taps of two would open the same one.
+                tag?.hashCode() ?: id,
                 open,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
@@ -862,6 +898,7 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 .setSmallIcon(R.drawable.ic_stat_activity)
                 .setContentIntent(tapToOpen)
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(args.onlyIfShown)
 
             val actionId = args.actionId?.takeIf { it.isNotBlank() }
             if (args.channel == "approval" && actionId != null) {
@@ -883,9 +920,7 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
                 builder.addAction(Notification.Action.Builder(null, "Deny", denyPending).build())
             }
 
-            val manager =
-                activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(id, builder.build())
+            manager.notify(tag, id, builder.build())
             invoke.resolve()
         } catch (e: Exception) {
             invoke.reject("could not post a notification: ${e.message}", e)
@@ -977,9 +1012,21 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         private const val CHANNEL_FINISHED = "kitty_finished"
         private const val CHANNEL_FAILED = "kitty_failed"
         private const val CHANNEL_DEGRADED = "kitty_degraded"
-        private const val EXTRA_SESSION_ID = "com.kitty.app.SESSION_ID"
+        const val EXTRA_SESSION_ID = "com.kitty.app.SESSION_ID"
         private const val EXTRA_CONSUMED = "com.kitty.app.CONSUMED"
+        /** The id of every finished notification; the chat is its tag. */
+        private const val FINISHED_ID = 4299
         private var alertSeq = 0
+
+        @Volatile
+        private var stopHandler: Channel? = null
+
+        /** Ask Rust to stop what is running; false when nothing is listening. */
+        fun requestStop(): Boolean {
+            val handler = stopHandler ?: return false
+            handler.send(JSObject())
+            return true
+        }
 
         @Volatile
         private var activeInstance: KittyPlugin? = null

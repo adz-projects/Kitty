@@ -634,14 +634,14 @@ fn default_ap_embedding_model() -> String {
 /// GGUF ids (file stems) of the two models the local engine uses by default,
 /// matching docs/ANDROID.md §9. Ids rather than Ollama tags since Phase 2b:
 /// these name a file in `models_dir()`, resolved by `crate::models::resolve`.
-// LiteRT migration: these now name LiteRT artifacts (`.tflite` embedder,
-// `.litertlm` generative summarizer), not GGUFs. Names kept for churn reasons;
-// the values match `src/lib/curated_models.ts` and what `bigtiny_env` resolves.
+// The embedder is a LiteRT artifact, not a GGUF (the name is kept for churn
+// reasons); the summarizer is a GGUF run by llama.cpp. The values match `src/lib/curated_models.ts` and what `bigtiny_env` resolves.
 pub const DEFAULT_EMBEDDING_GGUF: &str = "embeddinggemma-2-text-270m.litertlm";
 /// LFM3 1.7B (Liquid AI), which replaced Gemma 4 E2B: smaller, a 32K window,
 /// and valid JSON under constrained decoding where Gemma's compaction replies
-/// did not parse (docs/SUMMARIZER_LFM3_PLAN.md).
-pub const DEFAULT_SUMMARIZER_GGUF: &str = "LFM3-1.7B_int8_32k_fp16.litertlm";
+/// did not parse (docs/SUMMARIZER_LFM3_PLAN.md). Liquid's own 4-bit build, run
+/// by llama.cpp: about five times as fast as the LiteRT conversion before it.
+pub const DEFAULT_SUMMARIZER_GGUF: &str = "LFM3-1.7B-QAD-Q4_0.gguf";
 
 /// The previous default, EmbeddingGemma 1 (`.tflite`). Its mixed-precision
 /// build gave vectors that barely separated topics
@@ -1312,11 +1312,11 @@ fn migrate_model_tags_to_gguf(mut config: Config) -> Config {
     }
     let sum = config.summarizer.model.as_str();
     if LEGACY_SUMMARIZER_TAGS.contains(&sum)
-        || sum.ends_with(".gguf")
+        || (sum.ends_with(".gguf") && sum != DEFAULT_SUMMARIZER_GGUF)
         || sum == "LFM2.5-1.2B-Instruct-Q4_K_M"
-        // Gemma 4 E2B, the previous default: moves to LFM3. Until LFM3 is
-        // downloaded, `models::summarizer_model_ready` keeps using Gemma.
-        || sum.eq_ignore_ascii_case(crate::models::LEGACY_SUMMARIZER_FILE)
+        // A previous default moves to the current one. Until that is
+        // downloaded, `models::summarizer_model_ready` keeps using the old.
+        || crate::models::legacy_summarizer(sum).is_some()
     {
         config.summarizer.model = DEFAULT_SUMMARIZER_GGUF.to_string();
     }
@@ -1905,7 +1905,7 @@ mod tests {
         );
     }
 
-    /// Gemma 4 E2B, the previous summarizer default, moves to LFM3; a user
+    /// Gemma 4 E2B, an earlier summarizer default, moves to LFM3; a user
     /// who had the local summarizer off keeps the chat's own model.
     #[test]
     fn the_gemma_summarizer_moves_to_lfm3_and_an_off_switch_becomes_the_chat_model() {
@@ -1922,6 +1922,17 @@ mod tests {
             m.summarizer_model,
             crate::config::providers::SummarizerModelSetting::Local
         );
+
+        // So does the LiteRT build of LFM3, and the current model stays put.
+        for model in [
+            "LFM3-1.7B_int8_32k_fp16.litertlm",
+            DEFAULT_SUMMARIZER_GGUF,
+        ] {
+            let mut cfg = Config::default();
+            cfg.summarizer.model = model.into();
+            let m = migrate_model_tags_to_gguf(cfg);
+            assert_eq!(m.summarizer.model, DEFAULT_SUMMARIZER_GGUF);
+        }
 
         let off = Config {
             summarizer: SummarizerSettings {

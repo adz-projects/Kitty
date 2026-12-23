@@ -356,6 +356,13 @@ pub async fn set_specialists_disabled(
     Ok(())
 }
 
+/// The name a chat goes by, or `None` while it has none.
+#[cfg(target_os = "android")]
+pub(crate) async fn name_of(app: &AppHandle, session_id: &str) -> Option<String> {
+    let client = ensure_client(app).ok()?;
+    crate::working::chat_name(&session_row(&client, session_id).await?)
+}
+
 /// One session's row, as the engine's session list returns it.
 ///
 /// Read through `GET /api/chat/{id}` (one row, delegates included). Engines
@@ -627,7 +634,7 @@ fn build_replay(session_id: &str, rows: &[Value]) -> Vec<Value> {
                 let Some(tool_call_id) = row.get("tool_call_id").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let failed = crate::bigtiny::stream::tool_result_is_error(&text);
+                let failed = crate::bigtiny::stream::stored_result_failed(row, &text);
                 push(
                     "chat://tool-call",
                     json!({

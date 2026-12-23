@@ -23,6 +23,7 @@ import {
 } from '@/lib/slashCommands';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useBackDismiss } from '@/hooks/useBackDismiss';
+import { useDraftText } from '@/hooks/useDraftText';
 
 // Pastes larger than this (chat-only mode) collapse into a document attachment.
 const PASTE_THRESHOLD = 500;
@@ -87,7 +88,7 @@ export function Composer({
   // One flag for "input is closed", so a new reason cannot be added to the
   // placeholder and forgotten on the three `disabled` attributes below.
   const readOnly = concluded || !!spectating;
-  const [text, setText] = useState('');
+  const [text, setText] = useDraftText(() => scheduleResize());
   // Slash-command suggestions: which one is highlighted, and the text they
   // were dismissed for (Escape), so they stay closed until it changes.
   const [slashIndex, setSlashIndex] = useState(0);
@@ -169,7 +170,7 @@ ${prefill}`
     );
     useChatStore.getState().setComposerPrefill(null);
     scheduleResize();
-  }, [prefill]);
+  }, [prefill, setText]);
 
   // Cancel any pending resize frame on unmount.
   useEffect(

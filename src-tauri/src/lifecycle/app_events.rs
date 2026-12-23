@@ -131,7 +131,7 @@ fn handle(app: &AppHandle, event: SSEEvent) {
         SSEEventType::ScheduleRun => schedule_run(app, &event),
         // A cartridge run moved on: its stage, step, tools and live text.
         SSEEventType::CartridgeProgress => {
-            track_cartridge_foreground(event.run_id.as_deref(), event.content.as_deref());
+            track_cartridge_foreground(app, &event);
             let _ = app.emit(
                 "cartridge://progress",
                 json!({
@@ -152,6 +152,11 @@ fn handle(app: &AppHandle, event: SSEEvent) {
                 .lock()
                 .unwrap()
                 .insert(session_id.clone());
+            #[cfg(target_os = "android")]
+            {
+                crate::android::turn_service::name(&format!("turn:{session_id}"), &title);
+                crate::notifications::name_reply_notice(&session_id, &title);
+            }
             let _ = app.emit(
                 "chat://session-title",
                 json!({ "session_id": session_id, "title": title }),
@@ -172,10 +177,7 @@ fn handle(app: &AppHandle, event: SSEEvent) {
 /// a run that failed, or had to skip tools nobody approved in time, is
 /// worth a notification (decision: failures only), opening the run's chat.
 fn schedule_run(app: &AppHandle, event: &SSEEvent) {
-    track_schedule_foreground(
-        event.session_id.as_deref().or(event.tool_name.as_deref()),
-        event.content.as_deref(),
-    );
+    track_schedule_foreground(app, event);
     let _ = app.emit("scheduled_tasks://changed", ());
     let name = event.tool_name.as_deref().unwrap_or("A scheduled task");
     let (title, body) = match event.content.as_deref() {
@@ -511,8 +513,9 @@ fn is_terminal_schedule_status(status: &str) -> bool {
 
 /// Keeps Android's foreground service up while a cartridge run is going: a
 /// deep research run outlasts any single turn.
-fn track_cartridge_foreground(run_id: Option<&str>, status: Option<&str>) {
-    let (Some(id), Some(status)) = (run_id, status) else {
+#[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+fn track_cartridge_foreground(app: &AppHandle, event: &SSEEvent) {
+    let (Some(id), Some(status)) = (event.run_id.as_deref(), event.content.as_deref()) else {
         return;
     };
     if id.is_empty() {
@@ -522,16 +525,29 @@ fn track_cartridge_foreground(run_id: Option<&str>, status: Option<&str>) {
     if is_terminal_cartridge_status(status) {
         if set.remove(id) {
             #[cfg(target_os = "android")]
-            crate::android::turn_service::release();
+            crate::android::turn_service::release(&format!("run:{id}"));
         }
     } else if set.insert(id.to_string()) {
         #[cfg(target_os = "android")]
-        crate::android::turn_service::acquire();
+        {
+            use crate::android::turn_service;
+            let key = format!("run:{id}");
+            turn_service::hold(app, &key, crate::working::Stop::Run(id.to_string()), None);
+            if let Some(chat) = event.session_id.clone() {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(title) = crate::bigtiny::sessions::name_of(&app, &chat).await {
+                        turn_service::name(&key, &title);
+                    }
+                });
+            }
+        }
     }
 }
 
-fn track_schedule_foreground(key: Option<&str>, status: Option<&str>) {
-    let (Some(key), Some(status)) = (key, status) else {
+#[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+fn track_schedule_foreground(app: &AppHandle, event: &SSEEvent) {
+    let (Some(key), Some(status)) = (event.session_id.as_deref(), event.content.as_deref()) else {
         return;
     };
     if key.is_empty() {
@@ -541,13 +557,18 @@ fn track_schedule_foreground(key: Option<&str>, status: Option<&str>) {
     if is_terminal_schedule_status(status) {
         if set.remove(key) {
             #[cfg(target_os = "android")]
-            crate::android::turn_service::release();
+            crate::android::turn_service::release(&format!("schedule:{key}"));
         }
     } else if matches!(status.trim().to_ascii_lowercase().as_str(), "running" | "started")
         && set.insert(key.to_string())
     {
         #[cfg(target_os = "android")]
-        crate::android::turn_service::acquire();
+        crate::android::turn_service::hold(
+            app,
+            &format!("schedule:{key}"),
+            crate::working::Stop::Chat(key.to_string()),
+            event.tool_name.as_deref(),
+        );
     }
 }
 

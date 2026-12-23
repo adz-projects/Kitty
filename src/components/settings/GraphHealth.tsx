@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ipc } from '@/lib/ipc';
-import { STALL_HOURS, describeAge, isStalled } from './memoryHealth';
+import { isAndroid } from '@/lib/platform';
+import { STALL_HOURS, describeAge, describeAgeShort, isStalled } from './memoryHealth';
 import type { PathwayStats } from '@/lib/types';
 
 const LAYER_ORDER = ['identity', 'context', 'conversation'] as const;
@@ -69,6 +70,8 @@ export function GraphHealth({ refreshKey = 0 }: { refreshKey?: number }) {
 
   const signalEntries = Object.entries(stats?.signals ?? {}).filter(([, v]) => v.total > 0);
   const staged = stats?.staged;
+  // Four cards share a phone's width.
+  const lastLearned = isAndroid() ? describeAgeShort : describeAge;
 
   return (
     <div className="mem-card">
@@ -117,8 +120,8 @@ export function GraphHealth({ refreshKey = 0 }: { refreshKey?: number }) {
 
             <div className="mem-stat">
               <span className="mem-stat-label">Last learned</span>
-              <span className="mem-stat-value" style={{ fontSize: 'var(--fs-md)', paddingTop: 4 }}>
-                {stats.learning ? describeAge(stats.learning.last_learn_at) : '—'}
+              <span className="mem-stat-value mem-stat-when">
+                {stats.learning ? lastLearned(stats.learning.last_learn_at) : '—'}
               </span>
               <span className="mem-stat-sub">
                 {contradictedCount > 0

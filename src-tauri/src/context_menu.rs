@@ -16,6 +16,7 @@
 //! reload, Ctrl+U, DevTools) are switched off too; editing keys stay.
 //! Windows only: elsewhere the frontend opens its menu from the DOM event
 //! (Android keeps the system's long-press).
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use serde::Serialize;
 

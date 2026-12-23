@@ -37,6 +37,9 @@ import android.os.PowerManager
  * the moment it ends (see `bigtiny::stream`'s `foreground::TurnSession`), so the
  * notification appears only while a turn is actually running. Modelled on
  * `DownloadService`; the difference is lifetime scope.
+ *
+ * What the notification says comes from Rust (`working.rs`): the chat's name,
+ * and a Stop button ([TurnStopReceiver]).
  */
 class TurnService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
@@ -45,12 +48,101 @@ class TurnService : Service() {
         const val CHANNEL_ID = "kitty_turns"
         const val NOTIFICATION_ID = 4202
 
-        fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, TurnService::class.java))
+        private const val WORKING = "Kitty is working…"
+
+        // Set before the service exists, and read when it shows itself.
+        private var title = WORKING
+        private var text = ""
+        private var stopLabel: String? = null
+        private var sessionId: String? = null
+
+        /** Between `startForegroundService` and `startForeground`. */
+        private var starting = false
+        /** The service has shown its notification and not been destroyed. */
+        private var showing = false
+        private var stopWhenStarted = false
+
+        /** Show [title] and [text], starting the service if it isn't up. */
+        @Synchronized
+        fun show(ctx: Context, title: String, text: String, stopLabel: String?, sessionId: String?) {
+            this.title = title
+            this.text = text
+            this.stopLabel = stopLabel
+            this.sessionId = sessionId
+            stopWhenStarted = false
+            if (showing) {
+                // Not another start: Android refuses one from the background,
+                // which is exactly where a chat's name may arrive.
+                manager(ctx).notify(NOTIFICATION_ID, buildNotification(ctx))
+            } else if (!starting) {
+                start(ctx)
+            }
         }
 
+        /** Up with whatever was last shown (`ScheduleWakeWorker`). */
+        @Synchronized
+        fun start(ctx: Context) {
+            ctx.startForegroundService(Intent(ctx, TurnService::class.java))
+            if (!showing) starting = true
+        }
+
+        @Synchronized
         fun stop(ctx: Context) {
-            ctx.stopService(Intent(ctx, TurnService::class.java))
+            title = WORKING
+            text = ""
+            stopLabel = null
+            sessionId = null
+            if (starting) {
+                // Android closes an app whose service is stopped before it
+                // showed its notification, so it shows it first.
+                stopWhenStarted = true
+            } else {
+                // Now, not in `onDestroy`: a turn that starts in between needs
+                // a service of its own.
+                showing = false
+                ctx.stopService(Intent(ctx, TurnService::class.java))
+            }
+        }
+
+        /** The answer to a tap on Stop, until the work has ended. */
+        @Synchronized
+        fun stopping(ctx: Context) {
+            if (!showing) return
+            text = "Stopping…"
+            stopLabel = null
+            manager(ctx).notify(NOTIFICATION_ID, buildNotification(ctx))
+        }
+
+        private fun manager(ctx: Context) =
+            ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        private fun buildNotification(ctx: Context): Notification {
+            val open = Intent(ctx, MainActivity::class.java)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            sessionId?.let { open.putExtra(KittyPlugin.EXTRA_SESSION_ID, it) }
+            val tapToOpen = PendingIntent.getActivity(
+                ctx,
+                NOTIFICATION_ID,
+                open,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val builder = Notification.Builder(ctx, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_stat_activity)
+                .setContentIntent(tapToOpen)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+            stopLabel?.let {
+                val stop = PendingIntent.getBroadcast(
+                    ctx,
+                    NOTIFICATION_ID,
+                    Intent(ctx, TurnStopReceiver::class.java),
+                    PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(Notification.Action.Builder(null, it, stop).build())
+            }
+            return builder.build()
         }
     }
 
@@ -58,11 +150,24 @@ class TurnService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        synchronized(TurnService) {
+            val notification = buildNotification(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            starting = false
+            showing = !stopWhenStarted
+            if (stopWhenStarted) {
+                stopWhenStarted = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
         if (wakeLock == null) {
@@ -93,6 +198,7 @@ class TurnService : Service() {
     }
 
     override fun onDestroy() {
+        synchronized(TurnService) { if (!starting) showing = false }
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
@@ -113,24 +219,5 @@ class TurnService : Service() {
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(): Notification {
-        val tapToOpen = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Kitty is working…")
-            .setContentText("Finishing your turn in the background.")
-            .setSmallIcon(R.drawable.ic_stat_activity)
-            .setContentIntent(tapToOpen)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .build()
     }
 }

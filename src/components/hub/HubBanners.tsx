@@ -10,9 +10,9 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { CURATED_MODELS } from '@/lib/curated_models';
 import { MemoryMigrationBanner } from './MemoryMigrationBanner';
 
-/** Set once the user has answered the LFM3 offer, so it is made once. */
-const SUMMARIZER_OFFER_KEY = 'kitty.summarizer-lfm3-offer';
-const LEGACY_SUMMARIZER = 'gemma-4-E2B-it.litertlm';
+/** Set once the user has answered the offer of the current summarizer model,
+    so it is made once. */
+const SUMMARIZER_OFFER_KEY = 'kitty.summarizer-lfm3-gguf-offer';
 
 /** What an import brought across, in a sentence. Pure. */
 export function importSummaryText(s: V1ImportSummary): string {
@@ -84,13 +84,14 @@ export function HubBanners() {
       .then(setV1)
       .catch(() => {});
   }, []);
-  // Still summarizing with Gemma 4 E2B: offer LFM3 once (desktop).
+  // Still summarizing with a previous model: offer the current one once
+  // (desktop).
   const [offerLfm3, setOfferLfm3] = useState(false);
   useEffect(() => {
     if (android || localStorage.getItem(SUMMARIZER_OFFER_KEY)) return;
     void ipc
       .getSummarizerStatus()
-      .then((s) => setOfferLfm3(s.local_file?.toLowerCase() === LEGACY_SUMMARIZER.toLowerCase()))
+      .then((s) => setOfferLfm3(s.using_legacy !== null))
       .catch(() => {});
   }, [android]);
   const answerLfm3 = (download: boolean) => {
@@ -172,7 +173,7 @@ export function HubBanners() {
           actions={
             <>
               <button className="link" onClick={() => answerLfm3(true)}>
-                Download (1.8 GB)
+                Download (1.3 GB)
               </button>
               <button className="link" onClick={() => answerLfm3(false)}>
                 Not now
@@ -180,8 +181,8 @@ export function HubBanners() {
             </>
           }
         >
-          A smaller, more reliable summarizer is available: LFM3 replaces Gemma 4 E2B for folding
-          long chats and writing titles. Gemma keeps working until it is downloaded.
+          A faster summarizer is available: a new build of LFM3 that folds long chats and writes
+          titles several times quicker. The one you have keeps working until it is downloaded.
         </Banner>
       )}
       {v1 && (

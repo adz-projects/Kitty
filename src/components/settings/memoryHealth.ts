@@ -47,3 +47,12 @@ export function describeAge(at: string | null | undefined, now: number = Date.no
   }
   return `${Math.floor(hours / 24)} days ago`;
 }
+
+/** `describeAge` for a narrow card: "<1 h ago", "5 h ago", "3 d ago". */
+export function describeAgeShort(at: string | null | undefined, now: number = Date.now()): string {
+  const last = parseEngineTime(at);
+  if (last === null) return 'never';
+  const hours = Math.max(0, Math.floor((now - last) / HOUR_MS));
+  if (hours < 1) return '<1 h ago';
+  return hours < 48 ? `${hours} h ago` : `${Math.floor(hours / 24)} d ago`;
+}

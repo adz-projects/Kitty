@@ -4,7 +4,7 @@ import type { ProviderView, Specialist, SpecialistRun } from '@/lib/types';
 import { setupTitle } from '@/components/settings/setups/setupUtils';
 import { DelegateRunRow } from './DelegateRunRow';
 import { DebatePanel } from './DebatePanel';
-import { Modal } from '@/components/shared/Modal';
+import { FormScreen } from '@/components/shared/FormScreen';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 
 interface FormState {
@@ -422,7 +422,7 @@ export function Specialists() {
       )}
 
       {editing && (
-        <Modal
+        <FormScreen
           title={
             editing === 'new'
               ? 'New specialist'
@@ -601,7 +601,7 @@ export function Specialists() {
               {saving ? 'Saving…' : 'Save'}
             </button>
           </div>
-        </Modal>
+        </FormScreen>
       )}
     </section>
   );

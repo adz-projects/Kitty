@@ -140,6 +140,64 @@ pub fn notify_approval_if_hidden(
     );
 }
 
+/// A reply finished while the user was elsewhere. Windows says so; Android's
+/// notification is the chat's name over the start of the reply, so it can be
+/// read without opening the app.
+pub async fn notify_reply_if_hidden(
+    app: &AppHandle,
+    session_id: &str,
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))] reply: &str,
+) {
+    #[cfg(target_os = "android")]
+    {
+        // A chat's first reply ends before the chat has a name: it is put on
+        // the notification when it arrives (`name_reply_notice`).
+        let name = crate::bigtiny::sessions::name_of(app, session_id).await;
+        let mut body = crate::working::preview(reply);
+        if body.is_empty() {
+            body = "Your reply is ready.".to_string();
+        }
+        notify_if_hidden(
+            app,
+            Event::TaskComplete,
+            name.as_deref().unwrap_or(UNNAMED_REPLY),
+            &body,
+            Some(session_id),
+        );
+        *UNNAMED.lock().unwrap_or_else(|e| e.into_inner()) = match name {
+            None => Some((session_id.to_string(), body)),
+            Some(_) => None,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    notify_if_hidden(
+        app,
+        Event::TaskComplete,
+        "Kitty finished",
+        "Your task is complete.",
+        Some(session_id),
+    );
+}
+
+#[cfg(target_os = "android")]
+const UNNAMED_REPLY: &str = "Kitty finished";
+
+/// The last reply whose chat had no name yet: its session and its text.
+#[cfg(target_os = "android")]
+static UNNAMED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// The chat got its name: say it on the notification of its first reply, if
+/// that is still up.
+#[cfg(target_os = "android")]
+pub fn name_reply_notice(session_id: &str, name: &str) {
+    let mut unnamed = UNNAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if unnamed.as_ref().is_some_and(|(id, _)| id == session_id) {
+        if let Some((id, body)) = unnamed.take() {
+            crate::android::notify::rename(name, &body, &id);
+        }
+    }
+}
+
 fn notify_impl(
     app: &AppHandle,
     event: Event,

@@ -159,7 +159,7 @@ pub(crate) fn build(
                                 .find(|c| c["id"].as_str().is_some() && c["id"].as_str() == id)
                             {
                                 entry["is_error"] =
-                                    json!(crate::bigtiny::stream::tool_result_is_error(&result));
+                                    json!(crate::bigtiny::stream::stored_result_failed(r, &result));
                                 entry["result"] = Value::String(result);
                             }
                         }

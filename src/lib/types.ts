@@ -73,8 +73,8 @@ export interface Config {
 
 export interface SummarizerSettings {
   enabled: boolean;
-  /** Local summarizer model file (`.litertlm`), resolved into
-      `BIGTINY_LITERT__SUMMARIZER_MODEL_PATH` at spawn. */
+  /** Local summarizer model file (`.gguf`), resolved into
+      `BIGTINY_LLAMA__MODEL_PATH` at spawn. */
   model: string;
 }
 
@@ -494,6 +494,17 @@ export interface LocalModel {
   path: string;
   size_bytes: number;
   info?: GgufInfo | null;
+  /** A file that goes with the model is missing (the summarizer's drafter);
+      downloading the model again fetches only that. */
+  incomplete?: boolean;
+}
+
+/** What this computer's summarizer last ran on (the engine's `llama::Status`). */
+export interface SummarizerRun {
+  mode: 'gpu_dflash2' | 'gpu' | 'gpu_basic' | 'cpu';
+  device: string | null;
+  /** Whether this computer has a graphics device it could use. */
+  gpu_found: boolean;
 }
 
 /** Partial GGUF header — every field optional because the reader stops at

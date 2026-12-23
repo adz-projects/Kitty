@@ -24,6 +24,7 @@ struct NotifyArgs<'a> {
     channel: &'a str,
     session_id: Option<&'a str>,
     action_id: Option<&'a str>,
+    only_if_shown: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,17 +53,33 @@ pub fn post(
     session_id: Option<&str>,
     action_id: Option<&str>,
 ) {
+    send(NotifyArgs {
+        title,
+        body,
+        channel,
+        session_id,
+        action_id,
+        only_if_shown: false,
+    });
+}
+
+/// Give the finished-reply notification of `session_id` its chat's name,
+/// quietly, and only while it is still there: one that was swiped away or
+/// opened must not come back.
+pub fn rename(title: &str, body: &str, session_id: &str) {
+    send(NotifyArgs {
+        title,
+        body,
+        channel: "finished",
+        session_id: Some(session_id),
+        action_id: None,
+        only_if_shown: true,
+    });
+}
+
+fn send(args: NotifyArgs<'_>) {
     let Ok(h) = handle() else { return };
-    if let Err(e) = h.run_mobile_plugin::<serde_json::Value>(
-        "postNotification",
-        NotifyArgs {
-            title,
-            body,
-            channel,
-            session_id,
-            action_id,
-        },
-    ) {
+    if let Err(e) = h.run_mobile_plugin::<serde_json::Value>("postNotification", args) {
         tracing::debug!("could not post an Android notification: {e}");
     }
 }

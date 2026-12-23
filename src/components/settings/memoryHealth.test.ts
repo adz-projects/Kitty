@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeAge, isStalled, parseEngineTime } from './memoryHealth';
+import { describeAge, describeAgeShort, isStalled, parseEngineTime } from './memoryHealth';
 
 const NOW = Date.parse('2026-10-31T12:00:00Z');
 
@@ -29,5 +29,9 @@ describe('memory health helpers', () => {
     expect(describeAge('2026-10-31T11:30:00Z', NOW)).toBe('within the last hour');
     expect(describeAge('2026-10-31T09:00:00Z', NOW)).toBe('3 hours ago');
     expect(describeAge('2026-10-12T12:00:00Z', NOW)).toBe('19 days ago');
+    expect(describeAgeShort(null, NOW)).toBe('never');
+    expect(describeAgeShort('2026-10-31T11:30:00Z', NOW)).toBe('<1 h ago');
+    expect(describeAgeShort('2026-10-31T09:00:00Z', NOW)).toBe('3 h ago');
+    expect(describeAgeShort('2026-10-12T12:00:00Z', NOW)).toBe('19 d ago');
   });
 });

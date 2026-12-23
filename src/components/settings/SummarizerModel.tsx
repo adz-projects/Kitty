@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { isAndroid } from '@/lib/platform';
-import type { ProviderAccountView, SummarizerModelSetting } from '@/lib/types';
+import type { ProviderAccountView, SummarizerModelSetting, SummarizerRun } from '@/lib/types';
 import { ModelPicker, splitCheckedGroups } from '@/components/shared/ModelPicker';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
+import { humanBytes } from '@/lib/bytes';
 
 type Kind = SummarizerModelSetting['kind'];
 type Status = Awaited<ReturnType<typeof ipc.getSummarizerStatus>>;
+type Removable = Status['removable'][number];
 
 /** Whether two choices are the same (for the Save button). Exported for testing. */
 export function sameSummarizerModel(a: SummarizerModelSetting, b: SummarizerModelSetting): boolean {
@@ -17,8 +19,17 @@ export function sameSummarizerModel(a: SummarizerModelSetting, b: SummarizerMode
   return true;
 }
 
-/** The previous local summarizer, removable once LFM3 is in use. */
-const LEGACY_FILE = 'gemma-4-E2B-it.litertlm';
+/** What the local summarizer last ran on, in words. Exported for testing. */
+export function summarizerRunText(run: SummarizerRun): string {
+  if (run.device) {
+    return run.mode === 'gpu_dflash2'
+      ? `Last ran on the graphics card (${run.device}), at full speed.`
+      : `Last ran on the graphics card (${run.device}).`;
+  }
+  return run.gpu_found
+    ? 'Last ran on the processor: the graphics card had too little memory free, or did not work with it. It is tried again.'
+    : 'Last ran on the processor: no graphics card it can use was found.';
+}
 
 /** Settings → Helper Models → Summarizing: which model folds long chats and
     writes chat titles. Mirrors `config::providers::summarizer`. On Android,
@@ -29,6 +40,7 @@ export function SummarizerModel() {
   const [draft, setDraft] = useState<SummarizerModelSetting>({ kind: 'local' });
   const [accounts, setAccounts] = useState<ProviderAccountView[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
+  const [run, setRun] = useState<SummarizerRun | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const android = isAndroid();
@@ -52,6 +64,12 @@ export function SummarizerModel() {
       .then(setAccounts)
       .catch(() => {});
     refreshStatus();
+    if (!isAndroid()) {
+      void ipc
+        .getSummarizerRun()
+        .then(setRun)
+        .catch(() => {});
+    }
   }, []);
 
   const setKind = (kind: Kind) => {
@@ -74,17 +92,16 @@ export function SummarizerModel() {
     }
   };
 
-  const removeLegacy = async () => {
+  const removeLegacy = async (m: Removable) => {
     const ok = await confirmDialog({
-      title: 'Remove Gemma 4 E2B?',
-      message:
-        'LFM3 now summarizes your chats, so the previous model is no longer used. Removing it frees about 2.6 GB. It can be downloaded again, but it is no longer offered.',
+      title: `Remove ${m.label.replace(/^The /, 'the ')}?`,
+      message: `A newer model now summarizes your chats, so this one is no longer used. Removing it frees ${humanBytes(m.size_bytes)}. It is no longer offered for download.`,
       confirmLabel: 'Remove',
       danger: true,
     });
     if (!ok) return;
     try {
-      await ipc.deleteLocalModel(LEGACY_FILE);
+      await ipc.deleteLocalModel(m.file);
       refreshStatus();
     } catch (e) {
       setError(String(e));
@@ -103,7 +120,6 @@ export function SummarizerModel() {
   const dirty = !sameSummarizerModel(draft, saved);
   // On Android "local" and "chat" are the same thing: there is no local model.
   const chatChecked = draft.kind === 'chat' || (android && draft.kind === 'local');
-  const usingLegacy = status?.local_file?.toLowerCase() === LEGACY_FILE.toLowerCase();
 
   return (
     <>
@@ -214,20 +230,26 @@ export function SummarizerModel() {
           Download it under Models above.
         </p>
       )}
-      {!android && status && usingLegacy && (
+      {!android && status?.using_legacy && (
         <p className="muted" style={{ margin: 0 }}>
-          Using Gemma 4 E2B until LFM3 is downloaded. LFM3 is smaller (1.8 GB) and summarizes
-          reliably; download it under Models above.
+          {status.using_legacy} is in use until the new LFM3 is downloaded. The new one is smaller
+          (1.3 GB) and several times faster; download it under Models above.
         </p>
       )}
-      {!android && status?.legacy_removable && (
+      {!android && saved.kind === 'local' && status?.model_installed && run && (
         <p className="muted" style={{ margin: 0 }}>
-          Gemma 4 E2B is still on disk but no longer used.{' '}
-          <button className="link" onClick={() => void removeLegacy()}>
-            Remove it (2.6 GB)
-          </button>
+          {summarizerRunText(run)}
         </p>
       )}
+      {!android &&
+        status?.removable.map((m) => (
+          <p key={m.file} className="muted" style={{ margin: 0 }}>
+            {m.label} is still on disk but no longer used.{' '}
+            <button className="link" onClick={() => void removeLegacy(m)}>
+              Remove it ({humanBytes(m.size_bytes)})
+            </button>
+          </p>
+        ))}
     </>
   );
 }

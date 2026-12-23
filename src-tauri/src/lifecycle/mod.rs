@@ -244,7 +244,7 @@ pub fn start_stack(app: &AppHandle) {
         // D8, §2.3).
         #[cfg(target_os = "android")]
         let spawn_result = {
-            // Android finds `libLiteRt.so` in the APK `jniLibs`, not via PATH.
+            // Android finds `liblitert-lm.so` in the APK `jniLibs`, not via PATH.
             let _ = &litert_lib_dir;
             bigtiny_embedded::start(&snap, &tokenizer_path).await
         };
@@ -311,6 +311,9 @@ pub(crate) async fn install_handle(app: &AppHandle, handle: crate::state::Daemon
     if let Err(e) = crate::bigtiny::providers::sync_all_providers(app).await {
         tracing::warn!("bigtiny provider sync failed: {e}");
     }
+    // The engine is up and can take a message: say so now, not at the health
+    // loop's next tick.
+    app.state::<AppState>().health_check_now.notify_one();
     // Which setups read images, before the user reaches for an attach button.
     crate::bigtiny::vision::spawn_discover_all(app);
     // And how much each one can read, where that is still unknown.
@@ -329,6 +332,9 @@ pub(crate) async fn install_handle(app: &AppHandle, handle: crate::state::Daemon
     decider::apply_decider(app).await;
     // Safe tool calls approved by the engine itself, without a pause.
     app_events::apply_approval_policy(app).await;
+    // What is left is settings the engine already remembers from last time,
+    // so a first message need not wait for them.
+    set_startup_phase(app, StartupPhase::Ready);
     // Overnight learning: the engine's window, and the wake-up task (which an
     // upgrade's uninstall removes).
     overnight::apply_overnight(app).await;

@@ -94,8 +94,12 @@ export function applyPlanCall(
       return { steps: next, closed: next.every((s) => s.done) };
     }
     case 'revise': {
-      if (!plan || plan.closed || !steps.length) return plan;
-      const kept = plan.steps.filter((s) => s.done);
+      // A finished plan can be given another step; a dropped one stays dropped.
+      const finished = !!plan && plan.steps.every((s) => s.done);
+      if (!plan || (plan.closed && !finished) || !steps.length) return plan;
+      const done = plan.steps.filter((s) => s.done);
+      const over = finished ? Math.max(0, done.length + steps.length - MAX_STEPS) : 0;
+      const kept = done.slice(over);
       const added = steps.slice(0, MAX_STEPS - kept.length).map((text) => ({ text, done: false }));
       return { steps: [...kept, ...added], closed: false };
     }

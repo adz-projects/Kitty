@@ -77,6 +77,17 @@ pub async fn locate(
         let existing = std::env::var("PATH").unwrap_or_default();
         let sep = if cfg!(windows) { ";" } else { ":" };
         env.push(("PATH".to_string(), format!("{lib_dir}{sep}{existing}")));
+        // The local summarizer's own program (Windows). Not on the PATH: its
+        // libraries are found beside it, and nothing else should find them.
+        let server = PathBuf::from(lib_dir)
+            .join("llama")
+            .join("llama-server.exe");
+        if server.is_file() {
+            env.push((
+                "BIGTINY_LLAMA__SERVER_PATH".to_string(),
+                server.to_string_lossy().into_owned(),
+            ));
+        }
     }
 
     let located = attach_or_spawn(&DiscoveryConfig {

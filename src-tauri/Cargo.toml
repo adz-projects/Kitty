@@ -1,6 +1,6 @@
 [package]
 name = "kitty"
-version = "1.7.0"
+version = "1.7.2"
 description = "Hotkey-summoned floating overlay chat client backed by BigTiny"
 authors = ["Adam Zolkover"]
 edition = "2021"
@@ -125,11 +125,11 @@ tauri-plugin-global-shortcut = "2"
 # taking the UI down with it, and lets other frontends share it. Linking it on
 # both platforms would trade that away for nothing.
 #
-# `litert-embed`, not `litert-engine`: embeddings run in-process via LiteRT
-# (EmbeddingGemma `.tflite` + the AAR `libLiteRt.so`), while
+# `litert-embed`, not `litert-engine`: embeddings run in-process via LiteRT-LM
+# (EmbeddingGemma 2 on `liblitert-lm.so`), while
 # compaction/summarization offloads to the remote chat model, so no generative
 # model — and no native build — runs on the phone. `litert-embed` is pure
-# `libloading` + pure-Rust `tokenizers`, which cross-compiles clean.
+# `libloading`, which cross-compiles clean.
 [target.'cfg(target_os = "android")'.dependencies]
 bigtiny2_daemon = { path = "../BigTinyV2/daemon", features = ["litert-embed"] }
 

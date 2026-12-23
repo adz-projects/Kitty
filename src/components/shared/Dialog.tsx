@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useBackDismiss } from '@/hooks/useBackDismiss';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { SettingsLayersContext } from './settingsLayers';
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -33,6 +35,7 @@ export function Dialog({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const layers = useContext(SettingsLayersContext);
 
   useEscapeLayer(!blocking, onClose);
   useBackDismiss(!blocking, onClose);
@@ -65,7 +68,7 @@ export function Dialog({
     }
   };
 
-  return (
+  const dialog = (
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
@@ -86,4 +89,5 @@ export function Dialog({
       </div>
     </div>
   );
+  return layers ? createPortal(dialog, layers.dialogs) : dialog;
 }

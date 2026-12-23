@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal } from '@/components/shared/Modal';
+import { FormScreen } from '@/components/shared/FormScreen';
 import { SecretInput } from '@/components/shared/SecretInput';
 import { QuickConnect, type QuickConnectChoice } from '@/components/shared/QuickConnect';
 import type { ModelInfo, ProviderProfile, ProviderType, Setup } from '@/lib/types';
@@ -406,7 +406,7 @@ export function ProviderForm({
   };
 
   return (
-    <Modal title={profile.id ? 'Edit provider' : 'Add provider'} onClose={onCancel}>
+    <FormScreen title={profile.id ? 'Edit provider' : 'Add provider'} onClose={onCancel}>
       {quick && (
         <QuickConnect
           inputId="provider-quick-connect"
@@ -781,7 +781,8 @@ export function ProviderForm({
                   className="disclosure-toggle"
                   onClick={() => setManualModelOpen((o) => !o)}
                 >
-                  {manualModelOpen ? '▾' : '▸'} Add a model ID manually (fine-tuned or unlisted)
+                  {manualModelOpen ? '▾' : '▸'} Add a model ID manually
+                  <span className="label-extra"> (fine-tuned or unlisted)</span>
                 </button>
                 {manualModelOpen && (
                   <div className="row model-list-tools">
@@ -947,6 +948,6 @@ export function ProviderForm({
           Cancel
         </button>
       </div>
-    </Modal>
+    </FormScreen>
   );
 }

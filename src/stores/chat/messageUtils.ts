@@ -247,3 +247,15 @@ function parseJsonObject(v: unknown): Record<string, unknown> | null {
     return null;
   }
 }
+
+/** `incoming` added to a message whose text stopped for a tool call (or for a
+ *  new stretch of reasoning): a paragraph break goes between them unless one is
+ *  there already. A model that opens its answer without one would otherwise run
+ *  it on from its last remark. */
+export function resumeText(soFar: string, incoming: string): string {
+  if (!soFar.trim() || !incoming) return soFar + incoming;
+  const before = /\s*$/.exec(soFar)?.[0] ?? '';
+  const after = /^\s*/.exec(incoming)?.[0] ?? '';
+  const breaks = (before + after).split('\n').length - 1;
+  return breaks >= 2 ? soFar + incoming : soFar + '\n'.repeat(2 - breaks) + incoming;
+}

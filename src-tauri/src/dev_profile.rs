@@ -34,6 +34,7 @@ use std::sync::OnceLock;
 pub const ENV: &str = "KITTY_DEV_PROFILE";
 
 /// Credential Manager service a dev profile writes to.
+#[cfg(not(target_os = "android"))]
 pub const KEYRING_SERVICE: &str = "kitty-dev";
 
 static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();

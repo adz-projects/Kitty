@@ -81,6 +81,9 @@ pub struct AppState {
     pub config_recovered: Mutex<Option<String>>,
     /// Last computed stack status, so the health loop only emits on change.
     pub stack_status: Mutex<StackStatus>,
+    /// Asks the health loop to look at the engine now instead of at its next
+    /// 5-second tick (`lifecycle::health`): signalled once one is attached.
+    pub health_check_now: tokio::sync::Notify,
     /// Why the engine could not be reached the last time Kitty tried to start
     /// or attach to it, for `stack://status`'s `detail`. Cleared on success.
     pub startup_error: Mutex<Option<String>>,
@@ -255,6 +258,7 @@ impl AppState {
             config: Mutex::new(config),
             config_recovered: Mutex::new(config_recovered),
             stack_status: Mutex::new(StackStatus::default()),
+            health_check_now: tokio::sync::Notify::new(),
             startup_error: Mutex::new(None),
             memory_status: Mutex::new(Default::default()),
             hotkey_failures: Mutex::new(Vec::new()),

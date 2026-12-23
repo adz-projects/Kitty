@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ipc, onModelProgress, onModelsChanged } from '@/lib/ipc';
 import { curatedModelsFor } from '@/lib/curated_models';
+import { humanBytes } from '@/lib/bytes';
 import { isAndroid } from '@/lib/platform';
 import { TrashIcon } from '@/components/icons/TrashIcon';
 import type { DownloadProgress, LocalModel } from '@/lib/types';
@@ -9,14 +10,6 @@ import { LearningModel } from './LearningModel';
 import { SummarizerModel } from './SummarizerModel';
 import { useMemoryStatus } from '@/hooks/useMemoryStatus';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
-
-/** Bytes as a short human string. Exported for testing — the repo has no
-    component-render tests, so display logic is only reachable this way. */
-export function humanBytes(bytes: number): string {
-  if (!bytes) return '';
-  const gb = bytes / 1e9;
-  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${(bytes / 1e6).toFixed(0)} MB`;
-}
 
 /** Warn below this much free space (§5.2). */
 const LOW_SPACE_BYTES = 2e9;
@@ -158,7 +151,7 @@ export function HelperModels() {
         <p className="muted">
           {isAndroid()
             ? 'Kitty runs this itself, in the background, to power memory. Chat, and summarizing long chats, runs through the provider you connect. Downloads come from Hugging Face.'
-            : 'Models run inside Kitty, with no separate server to install or keep running. Downloads come from Hugging Face.'}
+            : 'Kitty runs these itself, with nothing separate to install or keep running. Downloads come from Hugging Face.'}
         </p>
       </div>
 
@@ -266,11 +259,17 @@ export function HelperModels() {
                 </div>
                 <div className="row">
                   <button
-                    disabled={!!have || busy}
+                    disabled={(!!have && !have.incomplete) || busy}
                     onClick={() => void start(c.repo, c.file, c.gated)}
-                    className={have ? undefined : 'primary'}
+                    className={have && !have.incomplete ? undefined : 'primary'}
                   >
-                    {have ? 'Installed' : busy ? 'Downloading…' : 'Download'}
+                    {busy
+                      ? 'Downloading…'
+                      : have?.incomplete
+                        ? 'Finish download'
+                        : have
+                          ? 'Installed'
+                          : 'Download'}
                   </button>
                   {have && (
                     <button

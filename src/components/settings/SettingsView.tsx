@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { useRouteStore } from '@/stores/routeStore';
 import { isAndroid } from '@/lib/platform';
 import { KittyIcon } from '@/components/icons/KittyIcon';
+import { SettingsLayersContext } from '@/components/shared/settingsLayers';
 import { General } from '@/components/settings/General';
 import { Providers } from '@/components/settings/Providers';
 import { Setups } from '@/components/settings/Setups';
@@ -92,6 +93,13 @@ export function SettingsView() {
   const [highlight, setHighlight] = useState<string | null>(routedHighlight);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const navRef = useRef<HTMLElement>(null);
+  // Android: forms open as screens under the tabs (`FormScreen`).
+  const [screens, setScreens] = useState<HTMLElement | null>(null);
+  const [dialogs, setDialogs] = useState<HTMLElement | null>(null);
+  const layers = useMemo(
+    () => (screens && dialogs ? { screens, dialogs } : null),
+    [screens, dialogs]
+  );
   const [navFade, setNavFade] = useState<'none' | 'left' | 'right' | 'both'>('none');
 
   useEffect(() => {
@@ -197,21 +205,29 @@ export function SettingsView() {
           </Fragment>
         ))}
       </nav>
-      <main className="settings-main">
-        {section === 'general' && <General />}
-        {section === 'providers' && <Providers highlight={highlight} />}
-        {section === 'setups' && <Setups highlight={highlight} />}
-        {section === 'local_models' && <HelperModels />}
-        {section === 'mcp_servers' && <McpServers />}
-        {section === 'tool_permissions' && <ToolPermissions />}
-        {section === 'remote_hosts' && <RemoteHosts />}
-        {section === 'scheduled_tasks' && <ScheduledTasks />}
-        {section === 'specialists' && <Specialists />}
-        {section === 'adaptive_pathway' && <AdaptivePathway />}
-        {section === 'memorabilia' && <Memorabilia />}
-        {section === 'appearance' && <Appearance />}
-        {section === 'advanced' && <Advanced />}
-      </main>
+      <SettingsLayersContext.Provider value={layers}>
+        <main className="settings-main">
+          {section === 'general' && <General />}
+          {section === 'providers' && <Providers highlight={highlight} />}
+          {section === 'setups' && <Setups highlight={highlight} />}
+          {section === 'local_models' && <HelperModels />}
+          {section === 'mcp_servers' && <McpServers />}
+          {section === 'tool_permissions' && <ToolPermissions />}
+          {section === 'remote_hosts' && <RemoteHosts />}
+          {section === 'scheduled_tasks' && <ScheduledTasks />}
+          {section === 'specialists' && <Specialists />}
+          {section === 'adaptive_pathway' && <AdaptivePathway />}
+          {section === 'memorabilia' && <Memorabilia />}
+          {section === 'appearance' && <Appearance />}
+          {section === 'advanced' && <Advanced />}
+        </main>
+      </SettingsLayersContext.Provider>
+      {isAndroid() && (
+        <>
+          <div ref={setScreens} className="settings-screens" />
+          <div ref={setDialogs} />
+        </>
+      )}
     </div>
   );
 }

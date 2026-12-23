@@ -299,11 +299,11 @@ pub async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         let _ = app;
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             crate::android::share::open_file(&path, Some(mime_for(&path)))
         })
         .await
-        .map_err(|e| format!("open file task panicked: {e}"))?;
+        .map_err(|e| format!("open file task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -319,11 +319,11 @@ pub async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
 pub async fn share_file(path: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             crate::android::share::share_file(&path, Some(mime_for(&path)))
         })
         .await
-        .map_err(|e| format!("share file task panicked: {e}"))?;
+        .map_err(|e| format!("share file task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -337,11 +337,11 @@ pub async fn share_file(path: String) -> Result<(), String> {
 pub async fn share_text(text: String, title: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             crate::android::share::share_text(&text, title.as_deref())
         })
         .await
-        .map_err(|e| format!("share text task panicked: {e}"))?;
+        .map_err(|e| format!("share text task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -355,9 +355,9 @@ pub async fn share_text(text: String, title: Option<String>) -> Result<(), Strin
 pub async fn capture_photo() -> Result<Option<String>, String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(crate::android::media::capture_photo)
+        tokio::task::spawn_blocking(crate::android::media::capture_photo)
             .await
-            .map_err(|e| format!("camera task panicked: {e}"))?;
+            .map_err(|e| format!("camera task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     Ok(None)
@@ -368,9 +368,9 @@ pub async fn capture_photo() -> Result<Option<String>, String> {
 pub async fn pick_media() -> Result<Vec<String>, String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(crate::android::media::pick_media)
+        tokio::task::spawn_blocking(crate::android::media::pick_media)
             .await
-            .map_err(|e| format!("photo picker task panicked: {e}"))?;
+            .map_err(|e| format!("photo picker task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     Ok(Vec::new())
@@ -381,9 +381,9 @@ pub async fn pick_media() -> Result<Vec<String>, String> {
 pub async fn start_voice_input() -> Result<Option<String>, String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(crate::android::media::start_voice_input)
+        tokio::task::spawn_blocking(crate::android::media::start_voice_input)
             .await
-            .map_err(|e| format!("voice input task panicked: {e}"))?;
+            .map_err(|e| format!("voice input task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     Ok(None)
@@ -394,9 +394,9 @@ pub async fn start_voice_input() -> Result<Option<String>, String> {
 pub async fn speak_text(text: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(move || crate::android::media::speak_text(&text))
+        tokio::task::spawn_blocking(move || crate::android::media::speak_text(&text))
             .await
-            .map_err(|e| format!("speech task panicked: {e}"))?;
+            .map_err(|e| format!("speech task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -410,9 +410,9 @@ pub async fn speak_text(text: String) -> Result<(), String> {
 pub async fn stop_speaking() -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        return tokio::task::spawn_blocking(crate::android::media::stop_speaking)
+        tokio::task::spawn_blocking(crate::android::media::stop_speaking)
             .await
-            .map_err(|e| format!("stop speech task panicked: {e}"))?;
+            .map_err(|e| format!("stop speech task panicked: {e}"))?
     }
     #[cfg(not(target_os = "android"))]
     Ok(())

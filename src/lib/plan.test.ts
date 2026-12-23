@@ -34,12 +34,17 @@ describe('applyPlanCall', () => {
     p = applyPlanCall(p, { action: 'done', step: 3 }, 'ok');
     p = applyPlanCall(p, { action: 'done' }, 'ok');
     expect(p?.closed).toBe(true);
+    // A finished plan can be given another step; a dropped one stays dropped.
+    const more = applyPlanCall(p, { action: 'revise', steps: ['Check it'] }, 'ok');
+    expect(more?.steps.map((s) => s.done)).toEqual([true, true, true, false]);
+    expect(more?.closed).toBe(false);
     const dropped = applyPlanCall(
       { steps: [{ text: 'a', done: false }], closed: false },
       { action: 'drop' },
       'ok'
     );
     expect(dropped?.closed).toBe(true);
+    expect(applyPlanCall(dropped, { action: 'revise', steps: ['b'] }, 'ok')).toBe(dropped);
   });
 
   it('ignores a call the tool refused', () => {

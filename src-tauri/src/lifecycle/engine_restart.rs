@@ -100,6 +100,7 @@ pub const BUNDLED_ENGINE: &str = env!("KITTY_BUNDLED_ENGINE");
 /// Whether `running` is an older release than `bundled`, comparing the
 /// numeric parts of `MAJOR.MINOR.PATCH`. An unreadable version is never
 /// older: Kitty does not restart an engine on a guess.
+#[cfg(any(not(target_os = "android"), test))]
 pub fn is_older(running: &str, bundled: &str) -> bool {
     let parse = |v: &str| -> Option<Vec<u64>> {
         let core = v.trim().split(['-', '+']).next()?;
@@ -118,14 +119,12 @@ pub fn is_older(running: &str, bundled: &str) -> bool {
 /// once per launch: if another app restarts its own older engine in the
 /// race, Kitty does not keep asking.
 pub fn check_engine_version(app: &AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ASKED: AtomicBool = AtomicBool::new(false);
     #[cfg(target_os = "android")]
-    {
-        let _ = (app, &ASKED);
-    }
+    let _ = app;
     #[cfg(not(target_os = "android"))]
     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
         let running = app
             .state::<AppState>()
             .bigtiny

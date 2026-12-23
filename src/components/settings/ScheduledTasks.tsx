@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ipc, onScheduledTasksChanged, pickFolder } from '@/lib/ipc';
 import type { ProviderView, Schedule, ScheduledTask } from '@/lib/types';
 import { setupTitle } from '@/components/settings/setups/setupUtils';
-import { Modal } from '@/components/shared/Modal';
+import { FormScreen } from '@/components/shared/FormScreen';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { relativeTime } from '@/lib/relativeTime';
 import { isAndroid } from '@/lib/platform';
@@ -315,7 +315,7 @@ export function ScheduledTasks() {
       </button>
 
       {editing && (
-        <Modal
+        <FormScreen
           title={editing === 'new' ? 'New scheduled task' : `Edit: ${editing.name}`}
           onClose={() => setEditing(null)}
         >
@@ -472,7 +472,7 @@ export function ScheduledTasks() {
             </button>
             <button onClick={() => setEditing(null)}>Cancel</button>
           </div>
-        </Modal>
+        </FormScreen>
       )}
     </section>
   );

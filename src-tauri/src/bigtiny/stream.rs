@@ -199,6 +199,9 @@ struct TurnOutcome {
     cancelled: bool,
     usage: Option<Value>,
     timing: Option<Value>,
+    /// The text since the last tool call: what the reader takes for the
+    /// answer, and what the notification quotes.
+    reply: String,
 }
 
 /// Hold the app process in the foreground for the lifetime of a turn on
@@ -216,20 +219,38 @@ mod foreground {
     /// Holds the turn foreground service for its lifetime, so every exit path
     /// out of the streaming task (success, error, panic) releases it without
     /// anyone having to remember to.
-    pub struct TurnSession;
+    pub struct TurnSession {
+        #[cfg(target_os = "android")]
+        key: String,
+    }
 
     impl TurnSession {
-        pub fn start() -> Self {
-            #[cfg(target_os = "android")]
-            crate::android::turn_service::acquire();
-            TurnSession
+        #[cfg(target_os = "android")]
+        pub fn start(app: &tauri::AppHandle, session_id: &str) -> Self {
+            use crate::android::turn_service;
+            let key = format!("turn:{session_id}");
+            let stop = crate::working::Stop::Chat(session_id.to_string());
+            turn_service::hold(app, &key, stop, None);
+            // The chat's name follows; the turn doesn't wait for it.
+            let (app, named, id) = (app.clone(), key.clone(), session_id.to_string());
+            tauri::async_runtime::spawn(async move {
+                if let Some(title) = crate::bigtiny::sessions::name_of(&app, &id).await {
+                    turn_service::name(&named, &title);
+                }
+            });
+            TurnSession { key }
+        }
+
+        #[cfg(not(target_os = "android"))]
+        pub fn start(_app: &tauri::AppHandle, _session_id: &str) -> Self {
+            TurnSession {}
         }
     }
 
     impl Drop for TurnSession {
         fn drop(&mut self) {
             #[cfg(target_os = "android")]
-            crate::android::turn_service::release();
+            crate::android::turn_service::release(&self.key);
         }
     }
 }
@@ -359,7 +380,7 @@ pub async fn send_prompt(
 
     // Keep the process foreground for the whole turn on Android; moved into
     // the task below and dropped at its end. No-op on desktop.
-    let turn_foreground = foreground::TurnSession::start();
+    let turn_foreground = foreground::TurnSession::start(&app, &session_id);
     // Open the stream here, not in the task: a refusal (409: a turn started
     // elsewhere, e.g. by a schedule) is this caller's error alone.
     let resp = open_send_stream(&client, &session_id, &body)
@@ -381,6 +402,7 @@ pub async fn send_prompt(
                 cancelled,
                 usage,
                 timing,
+                reply,
                 ..
             }) => {
                 let mut result = json!({
@@ -402,13 +424,7 @@ pub async fn send_prompt(
                 // A turn the user stopped did not "finish"; an overlay turn that
                 // just revealed its new Kitty window shouldn't also fire a toast.
                 if !cancelled && !was_unrevealed {
-                    notifications::notify_if_hidden(
-                        &app_bg,
-                        notifications::Event::TaskComplete,
-                        "Kitty finished",
-                        "Your task is complete.",
-                        Some(&session_id),
-                    );
+                    notifications::notify_reply_if_hidden(&app_bg, &session_id, &reply).await;
                 }
                 providers::emit_health_from_send_result(&app_bg, card.as_ref(), None);
                 poll_compaction_status(app_bg.clone(), session_id.clone());
@@ -908,6 +924,7 @@ fn handle_event(
     match kind {
         "llm_delta" => {
             if let Some(text) = content {
+                outcome.reply.push_str(text);
                 deltas.push_text(text);
             }
         }
@@ -930,6 +947,7 @@ fn handle_event(
             }
         }
         "tool_start" => {
+            outcome.reply.clear();
             let id = open_tool_card(
                 event.get("tool_call_id").and_then(|v| v.as_str()),
                 tool_seq,
@@ -1227,8 +1245,18 @@ fn close_tool_card(
 /// text-prefix check alone read as success.
 pub(crate) fn tool_result_is_error(result_text: &str) -> bool {
     let trimmed = result_text.trim_start();
-    if trimmed.starts_with("Error") || trimmed.starts_with("[Tool error") {
+    if ["Error", "[Tool error", "[Tool call cancelled", "Not run:"]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+    {
         return true;
+    }
+    // The engine's own wording for a failed call: `[Tool 'name' error: ...]`.
+    if let Some((name, after)) = trimmed
+        .strip_prefix("[Tool '")
+        .and_then(|rest| rest.split_once('\''))
+    {
+        return !name.contains(char::is_whitespace) && after.starts_with(" error:");
     }
     if trimmed.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -1236,6 +1264,14 @@ pub(crate) fn tool_result_is_error(result_text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a stored tool-result row is a failed call: the engine's own record,
+/// or its text for a row from before the engine kept one.
+pub(crate) fn stored_result_failed(row: &Value, result_text: &str) -> bool {
+    row.get("tool_failed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| tool_result_is_error(result_text))
 }
 
 /// The `chat://tool-call` update for a finished tool. `daemonToolCallId` is
@@ -1671,5 +1707,31 @@ mod tests {
         assert!(!tool_result_is_error(""));
         assert!(tool_result_is_error("Error: file not found"));
         assert!(tool_result_is_error("[Tool error: timeout]"));
+        assert!(tool_result_is_error(
+            "[Tool 'search_items' error: [Invalid arguments for tool 'search_items': /fields/3]]"
+        ));
+        assert!(tool_result_is_error(
+            "Not run: web reading is closed for now."
+        ));
+        assert!(!tool_result_is_error("[Tool 'hammer' is on page 4]"));
+    }
+
+    /// The engine's record wins over the text, either way.
+    #[test]
+    fn a_stored_failure_flag_beats_the_text() {
+        let failed = json!({"role": "tool", "tool_failed": true});
+        assert!(stored_result_failed(
+            &failed,
+            "Tool x denied by HITL policy"
+        ));
+        let fine = json!({"role": "tool", "tool_failed": false});
+        assert!(!stored_result_failed(
+            &fine,
+            "Error handling in Rust, chapter 1"
+        ));
+        assert!(stored_result_failed(
+            &json!({"role": "tool"}),
+            "Error: gone"
+        ));
     }
 }

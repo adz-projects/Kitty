@@ -43,17 +43,48 @@ pub struct LocalModel {
     #[serde(flatten)]
     pub model: InstalledModel,
     pub info: Option<gguf::GgufInfo>,
+    /// A file that goes with the model is missing (the summarizer's drafter):
+    /// downloading the model again fetches only that.
+    pub incomplete: bool,
 }
 
 #[tauri::command]
 pub fn list_local_models() -> Result<Vec<LocalModel>, String> {
-    Ok(crate::models::installed()
+    Ok(with_drafter_folded(crate::models::installed())
         .into_iter()
-        .map(|m| {
+        .map(|(m, incomplete)| {
             let info = gguf::read_info(std::path::Path::new(&m.path));
-            LocalModel { model: m, info }
+            LocalModel {
+                model: m,
+                info,
+                incomplete,
+            }
         })
         .collect())
+}
+
+/// Each model, and whether its drafter is missing. The drafter counts as part
+/// of its model (one row, one size); on its own it is a row like any other,
+/// so it can be deleted.
+fn with_drafter_folded(mut models: Vec<InstalledModel>) -> Vec<(InstalledModel, bool)> {
+    let is_draft = |m: &InstalledModel| {
+        m.file
+            .eq_ignore_ascii_case(crate::models::SUMMARIZER_DRAFT_FILE)
+    };
+    let draft = models.iter().find(|m| is_draft(m)).map(|m| m.size_bytes);
+    if models.iter().any(|m| crate::models::needs_draft(&m.file)) {
+        models.retain(|m| !is_draft(m));
+    }
+    models
+        .into_iter()
+        .map(|mut m| {
+            let wants = crate::models::needs_draft(&m.file);
+            if wants {
+                m.size_bytes += draft.unwrap_or(0);
+            }
+            (m, wants && draft.is_none())
+        })
+        .collect()
 }
 
 /// Free bytes on the models volume, for the low-space warning. `None` when it
@@ -69,7 +100,21 @@ pub fn get_models_disk_free() -> Result<Option<u64>, String> {
 #[tauri::command]
 pub fn delete_local_model(app: AppHandle, id: String) -> Result<(), String> {
     let path = crate::models::resolve(&id).ok_or_else(|| format!("no such model: {id}"))?;
-    std::fs::remove_file(&path).map_err(|e| format!("could not delete {}: {e}", path.display()))?;
+    let delete = |path: &std::path::Path| {
+        std::fs::remove_file(path).map_err(|e| {
+            // Windows: another process has it open, or mapped.
+            if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 1224)) {
+                "That model is in use right now. Try again in a few minutes.".to_string()
+            } else {
+                format!("could not delete {}: {e}", path.display())
+            }
+        })
+    };
+    let draft = crate::models::summarizer_draft(&path);
+    delete(&path)?;
+    if let Some(draft) = draft {
+        delete(&draft)?;
+    }
     let _ = app.emit("models://changed", ());
     refresh_embedding_status(&app);
     let app = app.clone();
@@ -133,27 +178,37 @@ pub fn download_model(
     };
     // A pinned model downloads its pinned revision and is checked against
     // its hash, whatever the caller asked for.
-    let spec = match crate::models::pinned(&repo, &file) {
-        Some(pin) => DownloadSpec {
-            repo,
-            file,
-            rev: pin.rev.to_string(),
-            sha256: Some(pin.sha256.to_string()),
-            expected_size: Some(pin.size),
-        },
-        None => DownloadSpec {
-            repo,
-            file,
-            rev: rev.unwrap_or_else(|| "main".into()),
-            sha256: None,
-            expected_size: None,
-        },
-    };
+    let spec = pinned_spec(&repo, &file).unwrap_or_else(|| DownloadSpec {
+        repo,
+        file,
+        rev: rev.unwrap_or_else(|| "main".into()),
+        sha256: None,
+        expected_size: None,
+    });
     let id_for_task = id.clone();
     tauri::async_runtime::spawn(async move {
         run_download(app, spec, id_for_task, token, cancel).await;
     });
     Ok(id)
+}
+
+/// What to download for a pinned `repo`/`file`.
+fn pinned_spec(repo: &str, file: &str) -> Option<DownloadSpec> {
+    crate::models::pinned(repo, file).map(|pin| DownloadSpec {
+        repo: pin.repo.to_string(),
+        file: pin.file.to_string(),
+        rev: pin.rev.to_string(),
+        sha256: Some(pin.sha256.to_string()),
+        expected_size: Some(pin.size),
+    })
+}
+
+/// Take what the server says about the file where the spec has nothing. A
+/// pinned hash and size stand: checking a download against the hash the same
+/// server just named would let a changed file through.
+fn fill_from_server(spec: &mut DownloadSpec, size: Option<u64>, sha: Option<String>) {
+    spec.expected_size = spec.expected_size.or(size);
+    spec.sha256 = spec.sha256.take().or(sha);
 }
 
 /// Every download in progress, as its latest progress - for a page that
@@ -202,8 +257,9 @@ pub fn delete_partial_download(file: String) -> Result<(), String> {
 }
 
 /// One download, start to finish, reporting everything through
-/// `models://progress`. For EmbeddingGemma the Gemma tokenizer follows, under
-/// the same id, and the download reports done only when both are in place.
+/// `models://progress`. For EmbeddingGemma 1 the Gemma tokenizer follows, and
+/// for the summarizer its drafter, under the same id; the download reports
+/// done only when both are in place.
 ///
 /// Returns nothing: a download is fire-and-forget from the caller's point of
 /// view, and every outcome — including every failure — is an event, so a UI
@@ -260,8 +316,13 @@ async fn run_download(
         Err(e) => return finish(&model, Some(e.to_string()), None),
     };
     let wants_tokenizer = crate::models::needs_tokenizer(&spec.file);
+    let wants_draft = crate::models::needs_draft(&spec.file)
+        && crate::models::resolve(crate::models::SUMMARIZER_DRAFT_FILE).is_none();
     let model_present = dir.join(&spec.file).exists();
-    if model_present && !(wants_tokenizer && crate::models::tokenizer_path().is_none()) {
+    if model_present
+        && !wants_draft
+        && !(wants_tokenizer && crate::models::tokenizer_path().is_none())
+    {
         return finish(
             &model,
             Some(download::DownloadError::AlreadyInstalled(spec.file.clone()).to_string()),
@@ -275,10 +336,24 @@ async fn run_download(
     let _foreground = foreground::Session::start(&model);
     let client = crate::util::http_client();
 
+    let draft_spec = wants_draft
+        .then(|| {
+            pinned_spec(
+                crate::models::SUMMARIZER_DRAFT_REPO,
+                crate::models::SUMMARIZER_DRAFT_FILE,
+            )
+        })
+        .flatten();
+    // One bar for the model and its drafter.
+    let draft_size = draft_spec
+        .as_ref()
+        .and_then(|d| d.expected_size)
+        .unwrap_or(0);
+
     let mut last_total = None;
     if !model_present {
         match fetch(&client, &dir, spec.clone(), token, &cancel, &|r, t| {
-            emit(&model, r, t, false, None)
+            emit(&model, r, t.map(|t| t + draft_size), false, None)
         })
         .await
         {
@@ -313,7 +388,27 @@ async fn run_download(
         }
     }
 
-    finish(&model, None, last_total);
+    let mut draft_error = None;
+    if let Some(draft) = draft_spec {
+        let before = last_total.unwrap_or(0);
+        match fetch(&client, &dir, draft, token, &cancel, &|r, t| {
+            emit(&model, before + r, t.map(|t| before + t), false, None)
+        })
+        .await
+        {
+            Ok(total) => last_total = total.map(|t| before + t),
+            Err(e) => draft_error = Some(e),
+        }
+    }
+
+    // The model works without its drafter, so what follows happens anyway.
+    let draft_error = draft_error.map(|e| {
+        format!(
+            "The model downloaded and works, but the part that speeds it up on a graphics card \
+             did not ({e}). Finish the download to add it."
+        )
+    });
+    finish(&model, draft_error, last_total);
     let _ = app.emit("models://changed", ());
     refresh_embedding_status(&app);
     crate::lifecycle::memory::apply_memory_plugins(&app).await;
@@ -347,8 +442,7 @@ async fn fetch(
     emit: &(dyn Fn(u64, Option<u64>) + Sync),
 ) -> Result<Option<u64>, String> {
     let (size, sha) = download::head_metadata(client, &spec, token).await;
-    spec.expected_size = size;
-    spec.sha256 = sha;
+    fill_from_server(&mut spec, size, sha);
     download::check_space(dir, spec.expected_size).map_err(|e| e.to_string())?;
 
     // Two different retries, for two different failures.
@@ -607,14 +701,26 @@ pub struct SummarizerStatus {
     pub source: &'static str,
     /// The configured local model.
     pub model: String,
-    /// Whether a local model is on disk (LFM3, or Gemma 4 E2B meanwhile).
+    /// Whether a local model is on disk (the current one, or a previous one
+    /// meanwhile).
     pub model_installed: bool,
     /// The local model file actually in use, when there is one.
     pub local_file: Option<String>,
-    /// Gemma 4 E2B is on disk although LFM3 is in use: it can be removed.
-    pub legacy_removable: bool,
+    /// The name of the previous model still in use until the current one is
+    /// downloaded.
+    pub using_legacy: Option<&'static str>,
+    /// Previous models still on disk although the current one is in use: they
+    /// can be removed.
+    pub removable: Vec<RemovableModel>,
     /// What compaction uses first: `local` only when chosen and present.
     pub effective: &'static str,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RemovableModel {
+    pub file: &'static str,
+    pub label: &'static str,
+    pub size_bytes: u64,
 }
 
 #[tauri::command]
@@ -635,15 +741,29 @@ pub fn get_summarizer_status(
     };
     let using_legacy = local_file
         .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case(crate::models::LEGACY_SUMMARIZER_FILE));
-    let legacy_removable = !using_legacy
-        && local_file.is_some()
-        && crate::models::resolve(crate::models::LEGACY_SUMMARIZER_FILE).is_some();
+        .and_then(crate::models::legacy_summarizer)
+        .map(|m| m.label);
+    let removable = if using_legacy.is_none() && local_file.is_some() {
+        crate::models::LEGACY_SUMMARIZERS
+            .iter()
+            .filter_map(|m| {
+                let path = crate::models::resolve(m.file)?;
+                Some(RemovableModel {
+                    file: m.file,
+                    label: m.label,
+                    size_bytes: std::fs::metadata(path).map_or(0, |d| d.len()),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(SummarizerStatus {
         source,
         model: cfg.summarizer.model.clone(),
         model_installed: ready.is_some(),
-        legacy_removable,
+        using_legacy,
+        removable,
         effective: if source == "local" && ready.is_some() {
             "local"
         } else {
@@ -660,6 +780,16 @@ pub fn get_summarizer_model(
     state: tauri::State<'_, AppState>,
 ) -> Result<crate::config::providers::SummarizerModelSetting, String> {
     Ok(state.config.lock().unwrap().summarizer_model.clone())
+}
+
+/// What this computer's summarizer last ran on: `{mode, device, gpu_found}`
+/// (the engine's `llama::Status`), or null before its first run since the
+/// engine started.
+#[tauri::command]
+pub async fn get_summarizer_run(app: AppHandle) -> Result<serde_json::Value, String> {
+    let client = crate::bigtiny::client::ensure_client(&app)?;
+    let v = client.get_json("/api/apps/me/summarizer-model").await?;
+    Ok(v.get("local_run").cloned().unwrap_or_default())
 }
 
 /// Save the summarizer model, sync its card (a provider choice is a row of
@@ -682,4 +812,55 @@ pub async fn set_summarizer_model(
     }
     crate::lifecycle::overnight::apply_summarizer_model(&app).await;
     Ok(choice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_SUMMARIZER_GGUF;
+    use crate::models::{SUMMARIZER_DRAFT_FILE, SUMMARIZER_DRAFT_REPO};
+
+    #[test]
+    fn a_pinned_hash_and_size_outrank_what_the_server_says() {
+        let mut spec = pinned_spec(SUMMARIZER_DRAFT_REPO, SUMMARIZER_DRAFT_FILE).unwrap();
+        let pin = spec.clone();
+        fill_from_server(&mut spec, Some(1), Some("other".into()));
+        assert_eq!(spec.sha256, pin.sha256);
+        assert_eq!(spec.expected_size, pin.expected_size);
+
+        spec.sha256 = None;
+        spec.expected_size = None;
+        fill_from_server(&mut spec, Some(1), Some("other".into()));
+        assert_eq!(spec.sha256.as_deref(), Some("other"));
+        assert_eq!(spec.expected_size, Some(1));
+    }
+
+    fn on_disk(files: &[(&str, u64)]) -> Vec<InstalledModel> {
+        files
+            .iter()
+            .map(|(file, size)| InstalledModel {
+                id: file.to_string(),
+                file: file.to_string(),
+                path: file.to_string(),
+                size_bytes: *size,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_drafter_is_part_of_its_models_row() {
+        let list = |files: &[(&str, u64)]| -> Vec<(String, u64, bool)> {
+            with_drafter_folded(on_disk(files))
+                .into_iter()
+                .map(|(m, incomplete)| (m.file, m.size_bytes, incomplete))
+                .collect()
+        };
+        let (model, draft) = (DEFAULT_SUMMARIZER_GGUF, SUMMARIZER_DRAFT_FILE);
+        assert_eq!(
+            list(&[(draft, 2), (model, 10), ("other.gguf", 5)]),
+            [(model.into(), 12, false), ("other.gguf".into(), 5, false)]
+        );
+        assert_eq!(list(&[(model, 10)]), [(model.into(), 10, true)]);
+        assert_eq!(list(&[(draft, 2)]), [(draft.into(), 2, false)]);
+    }
 }

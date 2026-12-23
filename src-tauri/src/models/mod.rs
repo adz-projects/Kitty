@@ -41,11 +41,11 @@ pub fn installed_in(dir: &Path) -> Vec<InstalledModel> {
             if !path.is_file() {
                 return None;
             }
-            // Recognised local-model artifacts. `.gguf` is legacy (llama.cpp,
-            // being retired); `.tflite`/`.litertlm`/`.task` are the LiteRT
-            // engine's. The Gemma `tokenizer.json` lives here too but is not a
-            // model (see [`tokenizer_path`]), and `.part`/`.part.meta` are not
-            // finished yet.
+            // Recognised local-model artifacts: `.gguf` is the summarizer's
+            // (llama.cpp); `.tflite`/`.litertlm`/`.task` are LiteRT's. The
+            // Gemma `tokenizer.json` lives here too but is not a model (see
+            // [`tokenizer_path`]), and `.part`/`.part.meta` are not finished
+            // yet.
             let ok = path.extension().is_some_and(|x| {
                 ["gguf", "tflite", "litertlm", "task"]
                     .iter()
@@ -112,6 +112,10 @@ pub fn tokenizer_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether this build can run EmbeddingGemma 1. The Android app no longer
+/// carries its runtime (12.5 MB for a model only an old install still has).
+const RUNS_TFLITE: bool = !cfg!(target_os = "android");
+
 /// Whether `file` is an EmbeddingGemma `.tflite`, the one that needs the
 /// tokenizer beside it. A `.litertlm` bundle (EmbeddingGemma 2) carries its
 /// own tokenizer.
@@ -132,7 +136,8 @@ pub const LEGACY_EMBEDDING_FILE: &str = "embeddinggemma-300M_seq256_mixed-precis
 /// migration repointed), the legacy EmbeddingGemma 1 file if that is on disk;
 /// then, for a `.tflite`, only with the tokenizer there too. `None` means the
 /// engine runs without semantic embeddings (memory off). A missing model the
-/// user chose themselves never silently becomes EmbeddingGemma 1.
+/// user chose themselves never silently becomes EmbeddingGemma 1. On Android a
+/// `.tflite` is never ready ([`RUNS_TFLITE`]), so Settings offers the download.
 pub fn embedding_model_ready(name: &str) -> Option<PathBuf> {
     let path = resolve(name).or_else(|| {
         if !name
@@ -149,19 +154,60 @@ pub fn embedding_model_ready(name: &str) -> Option<PathBuf> {
         Some(fallback)
     })?;
     let file = path.file_name()?.to_string_lossy().into_owned();
-    if needs_tokenizer(&file) && tokenizer_path().is_none() {
+    if needs_tokenizer(&file) && !(RUNS_TFLITE && tokenizer_path().is_some()) {
         return None;
     }
     Some(path)
 }
 
-/// The local summarizer before LFM3. An install that has it keeps using it
-/// until LFM3 is downloaded ([`summarizer_model_ready`]).
-pub const LEGACY_SUMMARIZER_FILE: &str = "gemma-4-E2B-it.litertlm";
+/// A summarizer model Kitty used before. An install that has one keeps using
+/// it until the current one is downloaded ([`summarizer_model_ready`]).
+pub struct LegacySummarizer {
+    pub file: &'static str,
+    pub label: &'static str,
+}
 
-/// A download held to one exact file: a repo revision and the file's hash.
-/// For a model from a repo one person maintains, so a later upload under the
-/// same name never reaches users unchecked.
+/// Newest first. Both run on LiteRT-LM inside the engine; the current model
+/// runs on llama.cpp.
+pub const LEGACY_SUMMARIZERS: &[LegacySummarizer] = &[
+    LegacySummarizer {
+        file: "LFM3-1.7B_int8_32k_fp16.litertlm",
+        label: "The previous LFM3",
+    },
+    LegacySummarizer {
+        file: "gemma-4-E2B-it.litertlm",
+        label: "Gemma 4 E2B",
+    },
+];
+
+/// The previous summarizer `file` is, if it is one.
+pub fn legacy_summarizer(file: &str) -> Option<&'static LegacySummarizer> {
+    LEGACY_SUMMARIZERS
+        .iter()
+        .find(|m| m.file.eq_ignore_ascii_case(file))
+}
+
+/// LFM3's DFlash2 drafter, which the engine loads beside the model on a GPU
+/// to write about a third faster. Downloaded with the model; the model works
+/// without it.
+pub const SUMMARIZER_DRAFT_REPO: &str = "LiquidAI/LFM3-1.7B-DFlash2-GGUF";
+pub const SUMMARIZER_DRAFT_FILE: &str = "LFM3-1.7B-DFlash2-Q4_0.gguf";
+
+/// The drafter for the summarizer `model` file, when it is on disk.
+pub fn summarizer_draft(model: &Path) -> Option<PathBuf> {
+    if !needs_draft(&model.file_name()?.to_string_lossy()) {
+        return None;
+    }
+    resolve(SUMMARIZER_DRAFT_FILE)
+}
+
+/// Whether `file` is the model the drafter was made for.
+pub fn needs_draft(file: &str) -> bool {
+    file.eq_ignore_ascii_case(crate::config::DEFAULT_SUMMARIZER_GGUF)
+}
+
+/// A download held to one exact file: a repo revision and the file's hash, so
+/// a later upload under the same name never reaches users unchecked.
 pub struct PinnedModel {
     pub repo: &'static str,
     pub file: &'static str,
@@ -172,15 +218,23 @@ pub struct PinnedModel {
 
 /// Every pinned model. `commands::download_model` applies the pin whatever
 /// the webview asks for.
-pub const PINNED_MODELS: &[PinnedModel] = &[PinnedModel {
-    // LFM3 1.7B (Liquid AI), converted to LiteRT-LM by one individual from
-    // `LiquidAI/LFM3-1.7B`. LFM Open License v1.0.
-    repo: "maruel/LFM3-1.7B-LiteRT-INT8-32K",
-    file: "LFM3-1.7B_int8_32k_fp16.litertlm",
-    rev: "dcc46e2491394dc6b1780fd5ad60b97c4c7f58f4",
-    sha256: "695e33f821cde8e01d9ecc90edb0273e2a4db7ff40037066d2ea57da373b80a8",
-    size: 1_787_337_904,
-}];
+pub const PINNED_MODELS: &[PinnedModel] = &[
+    // LFM3 1.7B and its drafter, both Liquid AI's own. LFM Open License v1.0.
+    PinnedModel {
+        repo: "LiquidAI/LFM3-1.7B-GGUF",
+        file: "LFM3-1.7B-QAD-Q4_0.gguf",
+        rev: "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+        sha256: "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+        size: 1_049_615_680,
+    },
+    PinnedModel {
+        repo: SUMMARIZER_DRAFT_REPO,
+        file: SUMMARIZER_DRAFT_FILE,
+        rev: "d061c25fbbc1c516a1e0ff077e0195bf860d2277",
+        sha256: "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707",
+        size: 231_948_000,
+    },
+];
 
 /// The pin for `repo`/`file`, if it has one.
 pub fn pinned(repo: &str, file: &str) -> Option<&'static PinnedModel> {
@@ -190,9 +244,8 @@ pub fn pinned(repo: &str, file: &str) -> Option<&'static PinnedModel> {
 }
 
 /// The summarizer model the engine should load for the configured `name`:
-/// that file when it is on disk; else, only when `name` is the default
-/// (LFM3, which the migration moved Gemma installs to), the previous
-/// default (Gemma 4 E2B) if that is on disk, so summarizing stays local
+/// that file when it is on disk; else, only when `name` is the default, a
+/// previous default that is on disk, so summarizing stays on this computer
 /// across the upgrade until the new model is downloaded. `None`: no local
 /// summarizer; the chat's (or the chosen) model summarizes.
 pub fn summarizer_model_ready(name: &str) -> Option<PathBuf> {
@@ -203,10 +256,12 @@ pub fn summarizer_model_ready(name: &str) -> Option<PathBuf> {
         {
             return None;
         }
-        let fallback = resolve(LEGACY_SUMMARIZER_FILE)?;
+        let (label, fallback) = LEGACY_SUMMARIZERS
+            .iter()
+            .find_map(|m| Some((m.label, resolve(m.file)?)))?;
         tracing::info!(
             configured = %name,
-            "summarizer model not downloaded yet; using Gemma 4 E2B meanwhile"
+            "summarizer model not downloaded yet; using {label} meanwhile"
         );
         Some(fallback)
     })
@@ -235,6 +290,23 @@ mod tests {
         ));
         assert!(!needs_tokenizer("embeddinggemma-2-text-270m.litertlm"));
         assert!(!needs_tokenizer("gemma-4-E2B-it.litertlm"));
+    }
+
+    /// The current model's pins and the names the rest of the app uses for the
+    /// two files must stay in step, or the download is not checked at all.
+    #[test]
+    fn the_summarizer_and_its_drafter_are_pinned() {
+        for file in [
+            crate::config::DEFAULT_SUMMARIZER_GGUF,
+            SUMMARIZER_DRAFT_FILE,
+        ] {
+            let pin = PINNED_MODELS.iter().find(|p| p.file == file).expect(file);
+            assert!(pinned(pin.repo, file).is_some());
+            assert_eq!(pin.sha256.len(), 64);
+        }
+        assert!(needs_draft(crate::config::DEFAULT_SUMMARIZER_GGUF));
+        assert!(!needs_draft(LEGACY_SUMMARIZERS[0].file));
+        assert!(legacy_summarizer("GEMMA-4-E2B-it.litertlm").is_some());
     }
 
     #[test]
