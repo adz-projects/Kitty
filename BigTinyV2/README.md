@@ -292,7 +292,7 @@ cargo build --release --features litert-embed --bin bigtiny2-daemon
 ```
 
 `litert-embed` is only needed for the memory engines (see below);
-`litert-engine` adds nothing on Linux, since the local summarizer is
+`litert-engine` adds nothing on Linux, since the local summarizer (llama.cpp, `src/llama/`) is
 Windows-only and compaction uses the chat's own provider, as on Android.
 
 What differs from Windows, and what to set:
@@ -321,10 +321,12 @@ What differs from Windows, and what to set:
   runs `/bin/sh -c` in its own process group, so a timeout kills everything it
   started. kitty-wasm downloads its CPython guest on first use (or set
   `KITTY_WASM_PYTHON` in the row's `env`).
-- **Memory engines** need a Linux build of the LiteRT runtime and the
-  EmbeddingGemma files, pointed at by `BIGTINY_LITERT__ENABLED=1`,
-  `BIGTINY_LITERT__LIB_PATH` (`libLiteRt.so`),
-  `BIGTINY_LITERT__EMBED_MODEL_PATH` and `BIGTINY_LITERT__TOKENIZER_PATH`.
+- **Memory engines** need a Linux build of the LiteRT-LM runtime and the
+  EmbeddingGemma 2 file, pointed at by `BIGTINY_LITERT__ENABLED=1`,
+  `BIGTINY_LITERT__EMBED_LIB_PATH` (`liblitert-lm.so`) and
+  `BIGTINY_LITERT__EMBED_MODEL_PATH`. (An EmbeddingGemma 1 `.tflite` needs
+  `--features litert-tflite`, `BIGTINY_LITERT__LIB_PATH` with `libLiteRt.so`,
+  and `BIGTINY_LITERT__TOKENIZER_PATH`.)
   Without them chat is unaffected and memory is off.
 
 ```ini

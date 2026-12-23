@@ -297,6 +297,7 @@ mod tests {
             memory_block: None,
             memory_trace: None,
             reasoning_blocks: None,
+            tool_failed: None,
         }
     }
 

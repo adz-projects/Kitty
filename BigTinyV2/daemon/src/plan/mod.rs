@@ -52,6 +52,9 @@ pub const MAX_STEPS: usize = 12;
 /// Longest a step is kept, in characters.
 pub const MAX_STEP_CHARS: usize = 120;
 
+/// Longest a step's finding is kept, in characters.
+pub const MAX_FINDING_CHARS: usize = 240;
+
 /// User messages without progress after which an open plan is closed.
 pub const IDLE_TURNS_TO_CLOSE: u32 = 2;
 
@@ -59,14 +62,22 @@ pub const IDLE_TURNS_TO_CLOSE: u32 = 2;
 /// the current step.
 pub const DRIFT_CALLS: u32 = 4;
 
+/// On the first call made after the plan was finished.
+pub const BEYOND_PLAN_NOTE: &str = "\n\n[note] Your plan is complete. If something is missing, \
+     add a step for it (`plan`, action `revise`); otherwise answer.";
+
 /// Longest the task state compaction writes from a plan, in characters.
-const TASK_STATE_MAX_CHARS: usize = 900;
+const TASK_STATE_MAX_CHARS: usize = 1600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub text: String,
     #[serde(default)]
     pub done: bool,
+    /// What the model settled on this step, in a line, given back with every
+    /// later step so it is not worked out again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +117,19 @@ fn clean_step(text: &str) -> String {
     }
 }
 
+fn clean_finding(text: &str) -> Option<String> {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return None;
+    }
+    if one_line.chars().count() <= MAX_FINDING_CHARS {
+        return Some(one_line);
+    }
+    let mut s: String = one_line.chars().take(MAX_FINDING_CHARS - 1).collect();
+    s.push('\u{2026}');
+    Some(s)
+}
+
 fn strip_list_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
         return rest;
@@ -126,7 +150,11 @@ fn clean_steps(steps: &[String]) -> Vec<Step> {
         .map(|s| clean_step(s))
         .filter(|s| !s.is_empty())
         .take(MAX_STEPS)
-        .map(|text| Step { text, done: false })
+        .map(|text| Step {
+            text,
+            done: false,
+            finding: None,
+        })
         .collect()
 }
 
@@ -143,6 +171,11 @@ impl Plan {
     /// Open: not closed, and a step is left.
     pub fn is_open(&self) -> bool {
         !self.closed && self.current().is_some()
+    }
+
+    /// Every step done (not dropped or left idle).
+    pub fn is_finished(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.done)
     }
 
     /// `[Plan 4/7: draft the summary]`, the reminder a tool result carries.
@@ -166,11 +199,26 @@ impl Plan {
         }
         let (i, step) = self.current()?;
         Some(format!(
-            "You are on step {} of {} of your plan: {}.",
+            "You are on step {} of {} of your plan: {}.{}",
             i + 1,
             self.steps.len(),
-            step.text.trim_end_matches('.')
+            step.text.trim_end_matches('.'),
+            self.findings().map(|f| format!(" {f}")).unwrap_or_default()
         ))
+    }
+
+    /// `Settled so far: 1. two sources disagree; 3. the date is wrong.`
+    fn findings(&self) -> Option<String> {
+        let found: Vec<String> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let f = s.finding.as_deref()?.trim_end_matches('.');
+                Some(format!("{}. {f}", i + 1))
+            })
+            .collect();
+        (!found.is_empty()).then(|| format!("Settled so far: {}.", found.join("; ")))
     }
 
     /// The task state compaction writes while a plan exists: what is done,
@@ -211,6 +259,9 @@ impl Plan {
         }
         if !left.is_empty() && !self.closed {
             out.push_str(&format!(" Left: {}.", left.join("; ")));
+        }
+        if let Some(f) = self.findings() {
+            out.push_str(&format!(" {f}"));
         }
         if out.chars().count() > TASK_STATE_MAX_CHARS {
             out = out.chars().take(TASK_STATE_MAX_CHARS - 1).collect();
@@ -268,6 +319,10 @@ pub struct PlanRequest {
     /// step done.
     #[serde(default)]
     pub step: Option<u32>,
+    /// For `done`, optional: what the step settled, in one line. It comes back
+    /// with the later steps.
+    #[serde(default)]
+    pub finding: Option<String>,
     /// Host-injected, never model-supplied.
     #[serde(default)]
     #[schemars(skip)]
@@ -370,6 +425,7 @@ pub async fn apply(pool: &SqlitePool, session_id: &str, req: &PlanRequest) -> St
     let action = req.action.as_str();
     let steps = req.steps.as_deref().map(clean_steps).unwrap_or_default();
     let step = req.step;
+    let finding = req.finding.as_deref().and_then(clean_finding);
     let user = last_user_rowid(pool, session_id).await;
     let result = update(pool, session_id, |slot| -> Result<String, String> {
         match action {
@@ -406,6 +462,10 @@ pub async fn apply(pool: &SqlitePool, session_id: &str, req: &PlanRequest) -> St
                         .ok_or("every step is already done")?,
                 };
                 plan.steps[idx].done = true;
+                if finding.is_some() {
+                    plan.steps[idx].finding = finding;
+                }
+                let settled = plan.findings().map(|f| format!("{f} ")).unwrap_or_default();
                 plan.progressed = true;
                 plan.idle_turns = 0;
                 plan.user_rowid = user;
@@ -413,13 +473,13 @@ pub async fn apply(pool: &SqlitePool, session_id: &str, req: &PlanRequest) -> St
                 if plan.current().is_none() {
                     plan.closed = true;
                     Ok(format!(
-                        "Step {} of {total} done. All {total} steps are done: finish the task and \
-                         report to the user.",
+                        "Step {} of {total} done. {settled}All {total} steps are done: finish the \
+                         task and report to the user.",
                         idx + 1
                     ))
                 } else {
                     Ok(format!(
-                        "Step {} of {total} done. {}",
+                        "Step {} of {total} done. {settled}{}",
                         idx + 1,
                         plan.next_line()
                     ))
@@ -431,9 +491,16 @@ pub async fn apply(pool: &SqlitePool, session_id: &str, req: &PlanRequest) -> St
                 }
                 let plan = slot
                     .as_mut()
-                    .filter(|p| !p.closed)
+                    .filter(|p| !p.closed || p.is_finished())
                     .ok_or("no plan is open; write one with action `set` first")?;
                 let mut kept: Vec<Step> = plan.steps.iter().filter(|s| s.done).cloned().collect();
+                if plan.is_finished() {
+                    // Something was missing after all (`BEYOND_PLAN_NOTE`).
+                    // A full plan gives up its oldest steps for the new ones.
+                    let over = (kept.len() + steps.len()).saturating_sub(MAX_STEPS);
+                    kept.drain(..over.min(kept.len()));
+                    plan.closed = false;
+                }
                 let room = MAX_STEPS.saturating_sub(kept.len());
                 kept.extend(steps.into_iter().take(room));
                 plan.steps = kept;
@@ -539,7 +606,7 @@ impl PlanServer {
 ticking them off; each reply names the next step.\n\
 Not for: a task of one or two steps, or for notes and results, which belong in files.\n\
 How: `set` the steps once, before starting (short, at most 12); mark each `done` as you finish \
-it; `revise` the unfinished steps if the approach changes; `drop` the plan if the task is \
+it, with a one-line `finding` when it settled something; `revise` the unfinished steps if the approach changes; `drop` the plan if the task is \
 abandoned."
     )]
     pub async fn plan(&self, Parameters(req): Parameters<PlanRequest>) -> String {
@@ -601,8 +668,66 @@ mod tests {
             action,
             steps: (!steps.is_empty()).then(|| steps.iter().map(|s| s.to_string()).collect()),
             step,
+            finding: None,
             session_id: Some("s".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn a_finding_comes_back_with_the_later_steps() {
+        let pool = pool().await;
+        user_message(&pool, "check the essay").await;
+        apply(
+            &pool,
+            "s",
+            &req("set", &["List sources", "Check dates", "Report"], None),
+        )
+        .await;
+        let mut done = req("done", &[], None);
+        done.finding = Some("Six sources;\n the fourth is not in the library.".into());
+        let out = apply(&pool, "s", &done).await;
+        assert_eq!(
+            out,
+            "Step 1 of 3 done. Settled so far: 1. Six sources; the fourth is not in the library. \
+             Next: step 2 of 3: Check dates."
+        );
+        // A step done without one still brings the earlier findings back.
+        let out = apply(&pool, "s", &req("done", &[], None)).await;
+        assert!(out.contains("Settled so far: 1. Six sources"), "{out}");
+        let plan = load(&pool, "s").await.unwrap();
+        assert!(plan.position().unwrap().ends_with("not in the library."));
+        assert!(plan.task_state().unwrap().contains("Settled so far"));
+        done.finding = Some("x".repeat(900));
+        let out = apply(&pool, "s", &done).await;
+        assert!(
+            out.chars().count() < 600 && out.contains("All 3 steps are done"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_plan_can_be_given_another_step() {
+        let pool = pool().await;
+        user_message(&pool, "check the essay").await;
+        let twelve: Vec<String> = (1..=MAX_STEPS).map(|n| format!("Part {n}")).collect();
+        let twelve: Vec<&str> = twelve.iter().map(String::as_str).collect();
+        apply(&pool, "s", &req("set", &twelve, None)).await;
+        for _ in 0..MAX_STEPS {
+            apply(&pool, "s", &req("done", &[], None)).await;
+        }
+        assert!(load(&pool, "s").await.unwrap().is_finished());
+        let out = apply(&pool, "s", &req("revise", &["Check the last source"], None)).await;
+        assert!(
+            out.contains("step 12 of 12: Check the last source"),
+            "{out}"
+        );
+        let plan = load(&pool, "s").await.unwrap();
+        assert!(plan.is_open() && !plan.is_finished());
+        // A dropped plan stays dropped.
+        apply(&pool, "s", &req("drop", &[], None)).await;
+        assert!(apply(&pool, "s", &req("revise", &["More"], None))
+            .await
+            .contains("no plan is open"));
     }
 
     #[tokio::test]
@@ -755,14 +880,17 @@ mod tests {
                 Step {
                     text: "Read".into(),
                     done: true,
+                    finding: None,
                 },
                 Step {
                     text: "Draft".into(),
                     done: false,
+                    finding: None,
                 },
                 Step {
                     text: "Save".into(),
                     done: false,
+                    finding: None,
                 },
             ],
             ..Default::default()

@@ -224,100 +224,17 @@ mod imp {
         Some((filetime(&i), filetime(&k), filetime(&u)))
     }
 
-    /// A PDH query over every process's 3D-engine utilisation.
-    struct GpuQuery {
-        query: windows_sys::Win32::System::Performance::PDH_HQUERY,
-        counter: windows_sys::Win32::System::Performance::PDH_HCOUNTER,
-    }
-
-    impl GpuQuery {
-        fn open() -> Option<Self> {
-            use windows_sys::Win32::System::Performance::{
-                PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
-            };
-            let mut query = std::ptr::null_mut();
-            // SAFETY: null data source = live counters; valid out-pointer.
-            if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
-                return None;
-            }
-            let path: Vec<u16> = "\\GPU Engine(*engtype_3D)\\Utilization Percentage"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut counter = std::ptr::null_mut();
-            // SAFETY: `query` is open; `path` is NUL-terminated UTF-16.
-            if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } != 0 {
-                // SAFETY: `query` is open.
-                unsafe { PdhCloseQuery(query) };
-                return None;
-            }
-            // First collection: a rate counter needs two.
-            // SAFETY: `query` is open.
-            unsafe { PdhCollectQueryData(query) };
-            Some(Self { query, counter })
-        }
-
-        /// Total 3D utilisation since `open`, `0.0..=1.0`.
-        fn read(&self) -> Option<f64> {
-            use windows_sys::Win32::System::Performance::{
-                PdhCollectQueryData, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W,
-                PDH_FMT_DOUBLE, PDH_MORE_DATA,
-            };
-            // SAFETY: `query` is open.
-            if unsafe { PdhCollectQueryData(self.query) } != 0 {
-                return None;
-            }
-            let (mut bytes, mut count) = (0u32, 0u32);
-            // SAFETY: a null buffer with size 0 asks for the size needed.
-            let status = unsafe {
-                PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    PDH_FMT_DOUBLE,
-                    &mut bytes,
-                    &mut count,
-                    std::ptr::null_mut(),
-                )
-            };
-            if status != PDH_MORE_DATA || bytes == 0 {
-                return if count == 0 { Some(0.0) } else { None };
-            }
-            // 8-byte aligned storage for the items plus their name strings.
-            let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            // SAFETY: `buf` holds `bytes` bytes, aligned for the item type.
-            let status = unsafe {
-                PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items)
-            };
-            if status != 0 {
-                return None;
-            }
-            let mut total = 0.0f64;
-            for n in 0..count as usize {
-                // SAFETY: PDH wrote `count` items at the start of `buf`.
-                let item = unsafe { &*items.add(n) };
-                // CStatus 0 (valid) or 1 (new data) carry a value.
-                if item.FmtValue.CStatus <= 1 {
-                    // SAFETY: PDH_FMT_DOUBLE fills `doubleValue`.
-                    total += unsafe { item.FmtValue.Anonymous.doubleValue };
-                }
-            }
-            Some((total / 100.0).clamp(0.0, 1.0))
-        }
-    }
-
-    impl Drop for GpuQuery {
-        fn drop(&mut self) {
-            // SAFETY: `query` is open and closed once, here.
-            unsafe { windows_sys::Win32::System::Performance::PdhCloseQuery(self.query) };
-        }
-    }
-
     pub fn load_sample(window: Duration) -> (Option<f64>, Option<f64>) {
         let t0 = system_times();
-        let gpu = GpuQuery::open();
+        // Every process's use of the 3D engines.
+        let gpu = crate::win_counters::Counters::open(
+            "\\GPU Engine(*engtype_3D)\\Utilization Percentage",
+        );
         std::thread::sleep(window);
         let t1 = system_times();
-        let gpu = gpu.and_then(|g| g.read());
+        let gpu = gpu
+            .and_then(|g| g.read())
+            .map(|each| (each.iter().map(|(_, v)| v).sum::<f64>() / 100.0).clamp(0.0, 1.0));
         let cpu = match (t0, t1) {
             (Some((i0, k0, u0)), Some((i1, k1, u1))) => {
                 let total = k1.saturating_sub(k0) + u1.saturating_sub(u0);

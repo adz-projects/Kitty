@@ -16,6 +16,14 @@ use super::tools::validate_tool_args;
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long the engine's start waits for the servers on this machine
+/// ([`MCPManager::connect_at_start`]). They answer in well under a second;
+/// one that doesn't goes on connecting while the engine serves.
+const START_LOCAL_WAIT: Duration = Duration::from_secs(5);
+/// How long after the start a turn still waits for servers that are being
+/// connected ([`MCPManager::wait_for_start`]).
+const START_TURN_WAIT: Duration = Duration::from_secs(5);
+
 /// How often the supervisor looks for servers that have died or never came
 /// up. Short enough that a crashed server's tools stop being offered to the
 /// model within a turn or two, long enough to be free.
@@ -131,6 +139,9 @@ pub struct MCPManager {
     /// Earliest instant the supervisor may retry a server, derived from
     /// `reconnect_failures`.
     reconnect_after: DashMap<String, std::time::Instant>,
+    /// Until when a turn waits for the start's connects, and `None` once they
+    /// have all been tried (or none were started).
+    starting: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 }
 
 impl MCPManager {
@@ -164,6 +175,7 @@ impl MCPManager {
             connect_locks: DashMap::new(),
             reconnect_failures: DashMap::new(),
             reconnect_after: DashMap::new(),
+            starting: tokio::sync::watch::Sender::new(None),
         }
     }
 
@@ -176,7 +188,7 @@ impl MCPManager {
     /// Supply the per-app plugin host the `pathway` built-in resolves its
     /// engine through. Idempotent; a second call is ignored.
     ///
-    /// Must be called before `connect_all`, or the `pathway` row connects with
+    /// Must be called before `connect_at_start`, or the `pathway` row connects with
     /// no engine and is left in `error` until the health supervisor retries.
     pub fn attach_plugins(&self, plugins: Arc<crate::plugins::PluginHost>) {
         let _ = self.plugins.set(plugins);
@@ -405,28 +417,73 @@ impl MCPManager {
         }
     }
 
-    /// Connect every `enabled` server concurrently. Each server's failure is
-    /// isolated (logged, not propagated) so one bad server can't fail startup.
-    pub async fn connect_all(&self) {
-        let rows = match mcp_servers::list_servers(&self.pool).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("failed to list mcp servers: {e}");
-                return;
-            }
-        };
-        let enabled: Vec<String> = rows
-            .into_iter()
-            .filter(|r| r.enabled != 0)
-            .map(|r| r.id)
-            .collect();
-
-        let futures = enabled.into_iter().map(|id| async move {
+    /// Connect these servers at once. Each one's failure is its own: logged,
+    /// never propagated.
+    async fn connect_each(&self, ids: Vec<String>) {
+        let futures = ids.into_iter().map(|id| async move {
             if let Err(e) = self.connect_server(&id).await {
                 tracing::warn!("failed to connect mcp server {id}: {e}");
             }
         });
         futures::future::join_all(futures).await;
+    }
+
+    /// The start's connects: every enabled server, without letting one that
+    /// doesn't answer hold up the engine.
+    ///
+    /// A remote server that is unreachable (a home server with the VPN off)
+    /// takes 20 seconds or more to fail, and the engine used to answer nobody
+    /// until it had. So this returns once the servers on this machine are
+    /// connected, or after [`START_LOCAL_WAIT`], and the rest go on in the
+    /// returned task. A turn that starts meanwhile gives them a moment
+    /// ([`Self::wait_for_start`]).
+    pub async fn connect_at_start(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let rows = match mcp_servers::list_servers(&self.pool).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("failed to list mcp servers: {e}");
+                Vec::new()
+            }
+        };
+        let (local, remote): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .filter(|r| r.enabled != 0)
+            .partition(|r| matches!(r.transport.as_str(), "stdio" | "in_process"));
+        let ids = |rows: Vec<mcp_servers::MCPServerRow>| -> Vec<String> {
+            rows.into_iter().map(|r| r.id).collect()
+        };
+        let (local, remote) = (ids(local), ids(remote));
+
+        self.starting
+            .send_replace(Some(tokio::time::Instant::now() + START_TURN_WAIT));
+        let (local_tx, local_rx) = tokio::sync::oneshot::channel::<()>();
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let on_this_machine = async {
+                me.connect_each(local).await;
+                let _ = local_tx.send(());
+            };
+            tokio::join!(on_this_machine, me.connect_each(remote));
+            me.starting.send_replace(None);
+        });
+        if tokio::time::timeout(START_LOCAL_WAIT, local_rx)
+            .await
+            .is_err()
+        {
+            tracing::warn!("an mcp server on this machine is slow to start; going on without it");
+        }
+        task
+    }
+
+    /// Wait for servers still being connected by the engine's start, so the
+    /// first turn after it has their tools. Only up to [`START_TURN_WAIT`]
+    /// after the start began, and not at all later.
+    pub async fn wait_for_start(&self) {
+        let mut starting = self.starting.subscribe();
+        let Some(until) = *starting.borrow_and_update() else {
+            return;
+        };
+        let _ = tokio::time::timeout_at(until, starting.wait_for(Option::is_none)).await;
     }
 
     fn note_reconnect_failure(&self, server_id: &str) {
@@ -455,7 +512,7 @@ impl MCPManager {
     /// One pass of the supervisor: retire servers whose transport has died,
     /// then try to bring back any `enabled` server that isn't connected.
     ///
-    /// Before this existed, `connect_all` ran exactly once at boot: a server
+    /// Before this existed, `connect_at_start` ran exactly once at boot: a server
     /// that crashed afterwards stayed in the map with its tools still in the
     /// registry and its DB row still reading `"connected"`, so the model kept
     /// being offered tools that could only ever fail, and the only recovery
@@ -510,6 +567,11 @@ impl MCPManager {
             if !self.reconnect_is_due(&row.id) {
                 continue;
             }
+            // Being connected right now (the start's own attempt, or a PATCH):
+            // waiting for it here would hold up every other server's turn.
+            if self.connect_lock_for(&row.id).try_lock().is_err() {
+                continue;
+            }
             match self.connect_server(&row.id).await {
                 Ok(()) => tracing::info!("mcp server {} reconnected", row.id),
                 Err(e) => tracing::debug!("mcp server {} still down: {e}", row.id),
@@ -524,7 +586,7 @@ impl MCPManager {
             let mut ticker = tokio::time::interval(HEALTH_TICK);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first tick fires immediately; skip it so this never races
-            // the initial `connect_all`.
+            // the initial `connect_at_start`.
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -1291,6 +1353,68 @@ mod tests {
             first, second,
             "tool order must be identical across repeat calls"
         );
+    }
+
+    /// A server that never answers (here: a listener that accepts and stays
+    /// silent) must not hold up the engine's start, and a turn waits for it
+    /// only briefly.
+    #[tokio::test]
+    async fn an_unanswering_remote_server_does_not_hold_up_the_start() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let pool = test_pool().await;
+        for (id, transport) in [("remote", "streamable_http"), ("plan", "in_process")] {
+            mcp_servers::create_server(&pool, id, id, transport, None)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE mcp_servers SET url = ?, enabled = 1 WHERE id = 'remote'")
+            .bind(format!("http://127.0.0.1:{port}/mcp"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mcp_servers SET command = 'plan', enabled = 1 WHERE id = 'plan'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let manager = Arc::new(MCPManager::new(pool, None));
+
+        let started = std::time::Instant::now();
+        let task = manager.connect_at_start().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the start waited for the remote server"
+        );
+        assert!(
+            manager.servers.contains_key("plan"),
+            "the server on this machine is ready when the start returns"
+        );
+        assert!(!manager.servers.contains_key("remote"));
+        assert!(!task.is_finished(), "the remote connect goes on");
+
+        // The health sweep leaves the attempt in progress alone.
+        tokio::time::timeout(Duration::from_secs(2), manager.health_sweep())
+            .await
+            .expect("the sweep must not queue behind the start's connect");
+
+        manager.wait_for_start().await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(4) && waited < Duration::from_secs(8),
+            "a turn waits a moment, then goes ahead: {waited:?}"
+        );
+        let again = std::time::Instant::now();
+        manager.wait_for_start().await;
+        assert!(again.elapsed() < Duration::from_millis(100));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_turn_does_not_wait_when_nothing_is_being_connected() {
+        let manager = Arc::new(MCPManager::new(test_pool().await, None));
+        manager.wait_for_start().await;
+        manager.connect_at_start().await.await.unwrap();
+        assert!(manager.starting.borrow().is_none());
     }
 
     /// Regression (WS3-4): a successful reconnect must prune the previous

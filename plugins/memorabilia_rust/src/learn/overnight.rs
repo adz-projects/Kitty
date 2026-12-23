@@ -365,6 +365,10 @@ impl Engine {
             r.extraction_succeeded += d.succeeded as u64;
             r.extraction_failed += d.failed as u64;
             r.propositions_written += d.propositions_written as u64;
+            // Stopped to make way: the pass is over, but not finished.
+            if d.yielded {
+                return r;
+            }
             // Nothing ready (failed chunks wait out their backoff), or every
             // attempt failed (the model is down): either way, done for now.
             if d.attempted == 0 || (d.succeeded == 0 && d.skipped_suppressed == 0) {

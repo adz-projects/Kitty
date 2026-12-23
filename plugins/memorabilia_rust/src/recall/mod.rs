@@ -1873,7 +1873,7 @@ fn render_index_block(
         if top.is_disputed { " (disputed)" } else { "" }
     ));
     out.push_str(
-        "Look any item up in full with the memorabilia_read_item tool (item_id), \
+        "Only if you will rely on an item, read it in full with the memorabilia_read_item tool (item_id), \
          or search with memorabilia_search.\n\nIndex:\n",
     );
 

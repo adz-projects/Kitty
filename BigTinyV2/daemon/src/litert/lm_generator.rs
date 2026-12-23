@@ -14,10 +14,17 @@
 //! (LiteRT-LM's llguidance provider), so a small model's reply is JSON by
 //! construction.
 //!
+//! **A generation can be stopped.** The reply is streamed, and the caller's
+//! `should_stop` is asked while it runs. The blocking call this replaced
+//! could not be interrupted: a request whose caller had given up kept the GPU
+//! busy for minutes, with the user back at the machine.
+//!
 //! Not thread-safe by contract: an [`Engine`] lives on one thread (the
 //! summarizer's actor), and each call runs on a fresh conversation.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 const STATUS_OK: c_int = 0;
 /// `LiteRtLmConstraintProviderType::kLlGuidance`.
@@ -26,6 +33,10 @@ const PROVIDER_LL_GUIDANCE: c_int = 1;
 const CONSTRAINT_JSON_SCHEMA: c_int = 2;
 /// `LogSeverity::kError`: the runtime is otherwise very chatty on stderr.
 const LOG_ERROR: c_int = 4;
+/// How often a running generation asks whether it should stop.
+const STOP_POLL: Duration = Duration::from_millis(100);
+/// How long a cancelled generation may take to end before it is reported stuck.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
 
 type Handle = *mut c_void;
 type FnOut = unsafe extern "C" fn(*mut Handle) -> c_int;
@@ -44,9 +55,18 @@ type FnSetHandle = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type FnSetStr = unsafe extern "C" fn(Handle, *const c_char) -> c_int;
 type FnConvCreate = unsafe extern "C" fn(Handle, Handle, *mut Handle) -> c_int;
 type FnSetConstraint = unsafe extern "C" fn(Handle, c_int, *const c_char) -> c_int;
-type FnSend =
-    unsafe extern "C" fn(Handle, *const c_char, *const c_char, Handle, *mut Handle) -> c_int;
-type FnGetStr = unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int;
+type FnStreamCallback = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnSendStream = unsafe extern "C" fn(
+    Handle,
+    *const c_char,
+    *const c_char,
+    Handle,
+    FnStreamCallback,
+    *mut c_void,
+) -> c_int;
+type FnCancel = unsafe extern "C" fn(Handle) -> c_int;
+type FnChunkStr = unsafe extern "C" fn(*const c_void, *mut *const c_char) -> c_int;
+type FnChunkBool = unsafe extern "C" fn(*const c_void, *mut bool) -> c_int;
 type FnTokenize = unsafe extern "C" fn(Handle, *const c_char, *mut Handle) -> c_int;
 type FnGetSize = unsafe extern "C" fn(Handle, *mut usize) -> c_int;
 type FnLastError = unsafe extern "C" fn() -> *const c_char;
@@ -79,9 +99,11 @@ struct Api {
     optional_args_create: FnOut,
     optional_args_delete: FnDelete,
     optional_args_set_constraint: FnSetConstraint,
-    send_message: FnSend,
-    json_response_delete: FnDelete,
-    json_response_get_string: FnGetStr,
+    send_message_stream: FnSendStream,
+    conversation_cancel: FnCancel,
+    chunk_get_text: FnChunkStr,
+    chunk_get_error: FnChunkStr,
+    chunk_is_final: FnChunkBool,
     tokenize: FnTokenize,
     tokenize_result_delete: FnDelete,
     tokenize_result_num_tokens: FnGetSize,
@@ -148,9 +170,11 @@ impl Api {
             optional_args_set_constraint: sym!(
                 b"litert_lm_conversation_optional_args_set_constraint\0"
             ),
-            send_message: sym!(b"litert_lm_conversation_send_message\0"),
-            json_response_delete: sym!(b"litert_lm_json_response_delete\0"),
-            json_response_get_string: sym!(b"litert_lm_json_response_get_string\0"),
+            send_message_stream: sym!(b"litert_lm_conversation_send_message_stream\0"),
+            conversation_cancel: sym!(b"litert_lm_conversation_cancel_process\0"),
+            chunk_get_text: sym!(b"litert_lm_stream_chunk_get_text\0"),
+            chunk_get_error: sym!(b"litert_lm_stream_chunk_get_error\0"),
+            chunk_is_final: sym!(b"litert_lm_stream_chunk_is_final\0"),
             tokenize: sym!(b"litert_lm_engine_tokenize\0"),
             tokenize_result_delete: sym!(b"litert_lm_tokenize_result_delete\0"),
             tokenize_result_num_tokens: sym!(b"litert_lm_tokenize_result_get_num_tokens\0"),
@@ -211,6 +235,91 @@ impl Drop for Owned<'_> {
 
 fn cstr(s: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| "text contains a NUL byte".to_string())
+}
+
+/// Why a generation gave no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenError {
+    /// `should_stop` said so.
+    Stopped,
+    /// The runtime reported an error.
+    Failed(String),
+}
+
+impl From<String> for GenError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// One piece of a streamed reply, copied out of the runtime's chunk.
+enum Chunk {
+    /// A response message (JSON) holding the next piece of text.
+    Text(String),
+    Done,
+    Failed(String),
+}
+
+/// The chunk getters, copied so the callback needs no reference to [`Api`].
+#[derive(Clone, Copy)]
+struct StreamApi {
+    text: FnChunkStr,
+    error: FnChunkStr,
+    is_final: FnChunkBool,
+}
+
+impl StreamApi {
+    fn of(api: &Api) -> Self {
+        Self {
+            text: api.chunk_get_text,
+            error: api.chunk_get_error,
+            is_final: api.chunk_is_final,
+        }
+    }
+}
+
+/// Where [`on_chunk`] puts what it is given.
+struct StreamSink {
+    api: StreamApi,
+    tx: mpsc::Sender<Chunk>,
+}
+
+/// The stream callback. Runs on a thread of the runtime's, so it only copies
+/// the chunk out and returns.
+///
+/// # Safety
+/// `data` is a live `Arc<StreamSink>`'s pointer and `chunk` a live chunk.
+unsafe extern "C" fn on_chunk(data: *mut c_void, chunk: *const c_void) {
+    let ptr = data.cast_const().cast::<StreamSink>();
+    // A count of its own: the receiver may drop its `Arc` as soon as the
+    // final chunk is sent, while this call is still returning.
+    // SAFETY: per the contract above.
+    let sink = unsafe {
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
+    };
+    let read = |get: FnChunkStr| -> Option<String> {
+        let mut p: *const c_char = std::ptr::null();
+        // SAFETY: getter on a live chunk; the string is copied at once.
+        unsafe {
+            if get(chunk, &mut p) != STATUS_OK || p.is_null() {
+                return None;
+            }
+            Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+    };
+    if let Some(e) = read(sink.api.error).filter(|e| !e.is_empty()) {
+        let _ = sink.tx.send(Chunk::Failed(e));
+        return;
+    }
+    if let Some(t) = read(sink.api.text).filter(|t| !t.is_empty()) {
+        let _ = sink.tx.send(Chunk::Text(t));
+    }
+    let mut last = false;
+    // SAFETY: getter on a live chunk.
+    if unsafe { (sink.api.is_final)(chunk, &mut last) } == STATUS_OK && last {
+        let _ = sink.tx.send(Chunk::Done);
+    }
 }
 
 /// What one generation call asks for.
@@ -306,7 +415,18 @@ impl Engine {
     }
 
     /// One user message in, the reply's text out, on a fresh conversation.
-    pub fn generate(&self, prompt: &str, opts: &GenOptions) -> Result<String, String> {
+    ///
+    /// `should_stop` is asked about ten times a second while the reply is
+    /// generated; once it says so the generation is cancelled and the
+    /// answer is [`GenError::Stopped`]. `on_stuck` is called, repeatedly,
+    /// if the runtime has still not ended it after [`CANCEL_GRACE`].
+    pub fn generate(
+        &self,
+        prompt: &str,
+        opts: &GenOptions,
+        should_stop: &dyn Fn() -> bool,
+        on_stuck: &dyn Fn(),
+    ) -> Result<String, GenError> {
         let api = &self.api;
         let mut ptr: Handle = std::ptr::null_mut();
 
@@ -361,7 +481,7 @@ impl Engine {
         let s = unsafe { (api.conversation_create)(self.engine, conv_config.ptr, &mut conv) };
         drop(conv_config);
         if s != STATUS_OK || conv.is_null() {
-            return Err(api.error("conversation", s));
+            return Err(GenError::Failed(api.error("conversation", s)));
         }
         let conv = Owned::new(conv, api.conversation_delete);
 
@@ -385,38 +505,61 @@ impl Engine {
 
         let message = cstr(&serde_json::json!({"role": "user", "content": prompt}).to_string())?;
         let context = cstr("{}")?;
-        let mut resp: Handle = std::ptr::null_mut();
-        // SAFETY: live conversation and args; valid strings; out-parameter.
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(StreamSink {
+            api: StreamApi::of(api),
+            tx,
+        });
+        // SAFETY: live conversation and args; valid strings. `sink` outlives
+        // the stream: it is dropped only after the final chunk has arrived
+        // and the conversation is gone, and `on_chunk` holds its own count
+        // while it runs.
         let s = unsafe {
-            (api.send_message)(
+            (api.send_message_stream)(
                 conv.ptr,
                 message.as_ptr(),
                 context.as_ptr(),
                 args.ptr,
-                &mut resp,
+                on_chunk,
+                Arc::as_ptr(&sink).cast_mut().cast(),
             )
         };
-        if s != STATUS_OK || resp.is_null() {
-            return Err(api.error("generate", s));
+        if s != STATUS_OK {
+            return Err(GenError::Failed(api.error("generate", s)));
         }
-        let resp = Owned::new(resp, api.json_response_delete);
-        let mut text: *const c_char = std::ptr::null();
-        // SAFETY: getter; the string is owned by `resp` and copied out
-        // before `resp` drops.
-        let json = unsafe {
-            api.check(
-                "response",
-                (api.json_response_get_string)(resp.ptr, &mut text),
-            )?;
-            if text.is_null() {
-                return Err("empty response".into());
+
+        let mut text = String::new();
+        let mut cancelled_at: Option<Instant> = None;
+        let outcome = loop {
+            match rx.recv_timeout(STOP_POLL) {
+                Ok(Chunk::Text(json)) => text.push_str(&reply_text(&json)),
+                Ok(Chunk::Done) => break Ok(()),
+                Ok(Chunk::Failed(e)) => break Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Not reachable while `sink` holds a sender.
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err("stream closed".into()),
             }
-            CStr::from_ptr(text).to_string_lossy().into_owned()
+            match cancelled_at {
+                None if should_stop() => {
+                    // Only a request: the stream still ends with a final
+                    // chunk, which the loop waits for.
+                    // SAFETY: live conversation; the call that started the
+                    // stream has returned, so no call overlaps this one.
+                    unsafe { (api.conversation_cancel)(conv.ptr) };
+                    cancelled_at = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() >= CANCEL_GRACE => on_stuck(),
+                _ => {}
+            }
         };
-        drop(resp);
         drop(args);
         drop(conv);
-        Ok(reply_text(&json))
+        drop(sink);
+        if cancelled_at.is_some() {
+            return Err(GenError::Stopped);
+        }
+        outcome.map_err(|e| GenError::Failed(format!("generate failed: {e}")))?;
+        Ok(text)
     }
 }
 
@@ -487,7 +630,7 @@ mod tests {
                 Ok(e) => {
                     let load = t.elapsed();
                     let t = std::time::Instant::now();
-                    let r = e.generate(&prompt, &opts);
+                    let r = e.generate(&prompt, &opts, &|| false, &|| {});
                     eprintln!(
                         "{backend}: load {load:?}, generate {:?}: {r:?}",
                         t.elapsed()

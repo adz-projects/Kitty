@@ -164,6 +164,37 @@ async fn sweep_reaches_a_session_behind_three_finished_ones() {
     );
 }
 
+/// A chat whose host stops every call, counting them.
+struct YieldingChat(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl adaptive_pathway::traits::StructuredChat for YieldingChat {
+    async fn structured_chat(
+        &self,
+        _messages: Vec<serde_json::Value>,
+        _schema: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("the local model yielded to the user, who is back".into())
+    }
+}
+
+#[tokio::test]
+async fn a_yielded_call_ends_the_sweep_and_is_not_a_failure() {
+    let engine = PathwayEngine::open_in_memory(Config::default()).await.unwrap();
+    let host = app_host_pool().await;
+    insert_app_session(&host, "one", "kitty", 20).await;
+    insert_app_session(&host, "two", "kitty", 25).await;
+
+    let chat = std::sync::Arc::new(YieldingChat(Default::default()));
+    let mut backoff = SweepBackoff::new();
+    idle_sweep(&engine, &host, &chat, Some("kitty"), &mut backoff).await.unwrap();
+
+    assert_eq!(chat.0.load(std::sync::atomic::Ordering::SeqCst), 1, "went on to the next session");
+    assert!(backoff.is_empty(), "a yielded session must not sit out the next sweep");
+    assert_eq!(engine.db.last_learned_rowid("one").await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn sweep_never_learns_another_apps_session() {
     let engine = PathwayEngine::open_in_memory(Config::default()).await.unwrap();

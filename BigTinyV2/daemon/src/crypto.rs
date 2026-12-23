@@ -10,7 +10,7 @@
 //! var is absent — falls back to a key file this module generates once and
 //! persists itself (see [`key_file_path`]). Either way, `init` must
 //! run before anything else in `lib.rs::run()` that might decrypt a stored
-//! value (`ProviderRouter::load_providers`, `MCPManager::connect_all`).
+//! value (`ProviderRouter::load_providers`, `MCPManager::connect_at_start`).
 //!
 //! `encrypt`/`decrypt` are exposed as free functions reading a
 //! process-global key (a `OnceCell`, not threaded through every call site)

@@ -392,7 +392,7 @@ impl PathwayEngine {
                     None => None,
                 }
             },
-            self.tension_line(selected, candidates),
+            self.tension_line(session_id, user_message, selected, topical),
         );
         let challenge = challenge_for(selected, topical);
         // The exploratory option is tied to the same belief as the contrary
@@ -411,21 +411,48 @@ impl PathwayEngine {
         }
     }
 
-    /// `[In tension]`: the oldest open contradiction touching a selected
-    /// belief whose other side is also eligible this turn (not suppressed,
-    /// not another chat's conversation belief). Both sides are shown; the
-    /// model is asked to check which holds instead of assuming either.
+    /// `[In tension]`: the oldest open contradiction both of whose sides bear
+    /// on this message in their own right (`topical`), at least one of them a
+    /// view or a preference. One pair waits [`TENSION_COOLDOWN_TURNS`] before
+    /// this chat sees it again; the same message sent again (a regenerate)
+    /// shows it again, so a turn always renders the same block.
+    ///
+    /// [`TENSION_COOLDOWN_TURNS`]: crate::antisycophancy::TENSION_COOLDOWN_TURNS
     async fn tension_line(
         &self,
+        session_id: &str,
+        user_message: &str,
         selected: &[crate::belief::SelectedBelief],
-        candidates: &[crate::store::beliefs::Belief],
+        topical: &std::collections::HashSet<String>,
     ) -> Option<String> {
+        let bearing = |id: &str| {
+            selected.iter().map(|s| &s.belief).find(|b| b.id == id && topical.contains(&b.id))
+        };
         let ids: Vec<String> = selected.iter().map(|s| s.belief.id.clone()).collect();
-        let text_of = |id: &str| candidates.iter().find(|b| b.id == id).map(|b| b.text.clone());
-        for (_, a, b) in self.db.open_tensions_for(&ids).await.ok()? {
-            if let (Some(ta), Some(tb)) = (text_of(&a), text_of(&b)) {
-                return Some(crate::antisycophancy::tension_line(&ta, &tb));
+        let open = self.db.open_tensions_for(&ids).await.ok()?;
+        if open.is_empty() {
+            return None;
+        }
+        let state = self.db.get_state(session_id).await.ok().flatten();
+        let exchange = state.map(|s| s.exchange_count).unwrap_or(0);
+        let hash = crate::belief::synthesis::text_hash(user_message.trim());
+        for (id, a, b) in open {
+            let (Some(a), Some(b)) = (bearing(&a), bearing(&b)) else {
+                continue;
+            };
+            if !a.kind.can_be_in_tension(b.kind) {
+                continue;
             }
+            match self.db.tension_shown(session_id, &id).await.ok()? {
+                Some((h, _)) if h == hash => {}
+                Some((_, at)) if exchange - at < crate::antisycophancy::TENSION_COOLDOWN_TURNS => {
+                    continue;
+                }
+                _ => {
+                    let _ = self.db.record_tension_shown(session_id, &id, &hash, exchange).await;
+                }
+            }
+            return Some(crate::antisycophancy::tension_line(&a.text, &b.text));
         }
         None
     }
@@ -468,7 +495,9 @@ impl PathwayEngine {
             return None;
         }
         let suppressed = suppressed.unwrap_or_default();
-        let candidates = crate::belief::filter_suppressed(candidates, &suppressed);
+        let mut candidates = crate::belief::filter_suppressed(candidates, &suppressed);
+        // Stored before the rule, or imported: kept, never sent to a model.
+        candidates.retain(|b| !crate::privacy::has_identifier(&b.text));
         if candidates.is_empty() {
             return None;
         }

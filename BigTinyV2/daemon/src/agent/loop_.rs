@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use futures::{Stream, StreamExt};
-use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::pin::Pin;
@@ -652,6 +651,7 @@ fn build_aborted_tool_results(tool_calls: &[ToolCall], reason: &str) -> Vec<Valu
                 "role": "tool",
                 "content": reason,
                 "tool_call_id": tc.id,
+                "_tool_failed": true,
             })
         })
         .collect()
@@ -1212,80 +1212,6 @@ async fn recall_within_budget<T>(
 /// responds) would wait on `Notify::notified()` forever.
 const HITL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// Strip prompt preamble wrappers from the first user message for title
-/// derivation.
-///
-/// `RE_RECIPE` is historical: nothing produces a `<recipe>` wrapper now that
-/// specialists replaced recipes (a delegate's request never reaches a user
-/// message at all). Sessions recorded before that still carry one, and a title
-/// derived from the wrapper instead of the user's own words is exactly the bad
-/// title this function exists to avoid -- so the pattern stays.
-fn strip_prompt_wrappers(text: &str) -> String {
-    // Compiled once rather than on every call: `summarizer_title` runs this
-    // per message across the title fold, and `Regex::new` is not cheap.
-    static RE_SYSTEM: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"^<system>\n.*?\n</system>\n\n").unwrap());
-    static RE_RECIPE: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"^<recipe\b[^>]*>\n.*?\n</recipe>\n\n[^\n]*\n\n").unwrap());
-
-    let text = RE_RECIPE.replace(text, "").to_string();
-    RE_SYSTEM.replace(&text, "").to_string()
-}
-
-/// Strip leading `--- <label> ---\n<content>` attachment/paste blocks (see
-/// `chatStore.ts`'s inlined-attachment prompt building — a dropped file or a
-/// long paste becomes exactly this marker followed by its content, before
-/// whatever the user actually typed) from the front of a message before
-/// deriving a title from it. Without this, the *label* — a filename like
-/// `lec11-remediated.pdf`, or `Pasted text — 83 words` — became the title
-/// verbatim, dashes included: it describes how the content arrived, not
-/// what the message is about, so it's a bad title even stripped of the
-/// dashes; the fix is to skip past it and use whatever real text follows,
-/// not just deverticked-decorate it.
-///
-/// Blocks are `\n\n`-joined (matching `chatStore.ts`), so each leading block
-/// whose first line matches the marker pattern is skipped in turn, stopping
-/// at the first block that isn't one — i.e. the user's own typed text, if
-/// any. An attachment-only message (nothing typed) reduces to an empty
-/// string, same as any other message with nothing left to title from —
-/// `derive_title`'s existing empty check already leaves the session
-/// unnamed rather than write a blank/junk title.
-fn strip_leading_attachment_markers(text: &str) -> String {
-    static MARKER: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"^--- .+ ---$").unwrap());
-    let marker = &*MARKER;
-    let mut rest = text;
-    loop {
-        let trimmed = rest.trim_start();
-        let first_line = trimmed.split('\n').next().unwrap_or("");
-        if !marker.is_match(first_line) {
-            return trimmed.to_string();
-        }
-        match trimmed.find("\n\n") {
-            Some(idx) => rest = &trimmed[idx + 2..],
-            None => return String::new(),
-        }
-    }
-}
-
-/// Derive a session title from the first user message.
-fn derive_title(text: &str) -> String {
-    let text = strip_prompt_wrappers(text);
-    let text = strip_leading_attachment_markers(&text);
-    let stripped = text.trim();
-    if stripped.is_empty() {
-        return String::new();
-    }
-    let first_line = stripped.lines().next().unwrap_or("").trim();
-    truncate_title(&truncate_title_words(first_line))
-}
-
-/// Titles are capped at five words. Short enough to scan a sidebar of them
-/// at a glance, which is the only job a session title has — the 60-char cap
-/// below is a *byte-safety* limit on top of this, not a substitute for it (a
-/// single five-word line can still be long, and one unbroken 200-char "word"
-/// passes the word cap untouched).
-const MAX_TITLE_WORDS: usize = 5;
-
 /// Consecutive steps calling the same tool before the model is reminded to
 /// check whether it still needs it.
 ///
@@ -1506,199 +1432,6 @@ fn research_note(
     )
 }
 
-/// Keep at most [`MAX_TITLE_WORDS`] words, marking the cut with an ellipsis
-/// so a clipped title doesn't read as a complete one. Also collapses runs of
-/// whitespace, since it rebuilds the string from its words.
-fn truncate_title_words(s: &str) -> String {
-    let words: Vec<&str> = s.split_whitespace().collect();
-    if words.len() <= MAX_TITLE_WORDS {
-        return words.join(" ");
-    }
-    format!("{}…", words[..MAX_TITLE_WORDS].join(" "))
-}
-
-/// Cap a title at 60 characters, breaking on a word boundary where possible.
-/// Shared by `derive_title` (the naive first-line fallback) and
-/// `sanitize_title` (the summarizer-derived title, release-fixes item 12) —
-/// both need the exact same limit and shouldn't drift apart.
-///
-/// Truncates by *char* count, not byte length — `s[..60]` panics ("byte
-/// index is not a char boundary") whenever a multi-byte UTF-8 character
-/// (CJK, emoji, etc.) straddles byte offset 60, which would otherwise
-/// silently kill the whole spawned turn/title task the moment a title is
-/// non-ASCII and long enough.
-fn truncate_title(s: &str) -> String {
-    if s.chars().count() > 60 {
-        let truncated: String = s.chars().take(60).collect();
-        match truncated.rsplit_once(' ') {
-            Some((before, _)) => format!("{}…", before),
-            None => format!("{}…", truncated),
-        }
-    } else {
-        s.to_string()
-    }
-}
-
-/// Post-turn, summarizer-derived title (release-fixes item 12) — the
-/// primary path now; `derive_title` above is the last-resort fallback for
-/// when every summarizer leg fails or produces nothing usable. Runs
-/// detached in its own spawned task after the turn has already completed
-/// (see the call site in `run_tool_loop`), so it re-fetches the session's
-/// own persisted messages rather than reusing anything off the caller's
-/// stack.
-///
-/// `source` stands in for the first message when the chat's own says little
-/// (a cartridge run's is often just its command): what the title is drawn from.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn derive_and_set_title(
-    pool: &SqlitePool,
-    session_id: &str,
-    summarizer: &SummarizerChain,
-    provider_id: Option<&str>,
-    model: Option<String>,
-    event_tx: &mpsc::UnboundedSender<SSEEvent>,
-    app_events: Option<Arc<crate::server::app_events::AppEvents>>,
-    source: Option<&str>,
-) {
-    let Ok(Some(row)) = sessions::get_session(pool, session_id).await else {
-        return;
-    };
-    if row.name.as_deref().is_some_and(|n| !n.is_empty()) {
-        return; // named by something else (e.g. a rename) while this was queued
-    }
-
-    let title =
-        match summarizer_title(pool, session_id, summarizer, provider_id, model, source).await {
-            Some(t) => t,
-            None if source.is_some() => derive_title(source.unwrap_or_default()),
-            None => {
-                // Every summarizer leg failed — fall back to the same naive
-                // first-line derivation the send-time path used to do,
-                // sourced from the session's own persisted first message
-                // rather than a caller-supplied string (this runs detached,
-                // long after the original `user_message` argument existed).
-                match crate::storage::messages::get_first_user_message(pool, session_id).await {
-                    Ok(Some(m)) => derive_title(&m.content.unwrap_or_default()),
-                    _ => return,
-                }
-            }
-        };
-    if title.is_empty() {
-        return;
-    }
-    let _ = sessions::update_session_name(pool, session_id, &title).await;
-    let event = SSEEvent {
-        event_type: SSEEventType::SessionTitle,
-        content: Some(title.clone()),
-        session_id: Some(session_id.to_string()),
-        ..Default::default()
-    };
-    // Also on the owning app's event stream: the title is derived after the
-    // turn's terminal frame, so the turn stream's reader has usually gone.
-    // Without this a client had to poll the session list to learn it.
-    if let Some(hub) = app_events {
-        if let Ok(Some(app_id)) = sessions::owner_of(pool, session_id).await {
-            hub.publish(&app_id, event.clone());
-        }
-    }
-    let _ = event_tx.send(event);
-}
-
-/// Ask the summarizer chain for a title describing what the user opened the
-/// session to do. `None` on any failure — no first message yet, every
-/// summarizer leg erroring, or a response with no usable `title` field — so
-/// the caller falls back to the naive derivation instead of surfacing an
-/// error anywhere a user could see it.
-///
-/// Titled from the **first user message alone**, not the last N messages.
-/// The title names the session in a sidebar, so it has to describe why the
-/// session exists; feeding in the tail of the exchange let it drift onto
-/// whatever the assistant happened to be doing at the end of the turn, which
-/// is exactly the thing a user scanning the list is not looking for. It also
-/// keeps the prompt small and stable, which matters for the small local
-/// model that usually answers it.
-async fn summarizer_title(
-    pool: &SqlitePool,
-    session_id: &str,
-    summarizer: &SummarizerChain,
-    provider_id: Option<&str>,
-    model: Option<String>,
-    source: Option<&str>,
-) -> Option<String> {
-    let first = match source {
-        Some(s) => s.to_string(),
-        None => crate::storage::messages::get_first_user_message(pool, session_id)
-            .await
-            .ok()??
-            .content
-            .unwrap_or_default(),
-    };
-    // Strip the same leading `--- <label> ---` attachment/paste markers
-    // `derive_title`'s naive fallback strips (see its doc comment) — a
-    // small/weak model given raw marker text as the most prominent thing in
-    // the prompt will happily parrot it back as the "title" despite being
-    // told not to (confirmed real report: a title of literally "--- Pasted
-    // text --- 130 words."). Stripping before the model ever sees it is the
-    // actual fix; `sanitize_title` below is only a second line of defense
-    // for whatever slips past that.
-    let first = strip_leading_attachment_markers(&strip_prompt_wrappers(&first));
-    let first = first.trim();
-    if first.is_empty() {
-        return None;
-    }
-    // A long first message is mostly pasted context; the ask is at the top
-    // and the tail only dilutes the prompt for a small model.
-    let first: String = first.chars().take(2000).collect();
-
-    // Kept as one flat line per rule so the model sees no stray indentation
-    // (a `\`-continued Rust string literal keeps every leading space of the
-    // next source line, which is exactly the kind of noise a 300M-class
-    // summarizer copies into its answer).
-    let instructions = concat!(
-        "Below is the first message a user sent in a new chat. ",
-        "Write a title for that chat saying what the user is asking about.\n",
-        "Rules: at most 5 words. No quotes, no trailing punctuation, no preamble. ",
-        "Describe the subject, not how any file or pasted text arrived. ",
-        "Never copy the message verbatim.\n\n",
-        "--- message ---\n",
-    );
-    let prompt = vec![json!({
-        "role": "user",
-        "content": format!("{instructions}{first}"),
-    })];
-
-    let schema = json!({
-        "type": "object",
-        "properties": { "title": { "type": "string" } },
-        "required": ["title"],
-    });
-
-    let choice = crate::agent::summarizer_model::for_session(pool, session_id).await;
-    let result = summarizer
-        .structured_chat_summarize(&choice, provider_id, model, prompt, &schema, true)
-        .await
-        .ok()?;
-    let title = result.get("title")?.as_str()?.trim();
-    if title.is_empty() {
-        return None;
-    }
-    Some(sanitize_title(title))
-}
-
-/// Strip surrounding quotes a model sometimes wraps the title in despite the
-/// schema, collapse internal whitespace, and cap length the same way the
-/// naive fallback does.
-fn sanitize_title(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-    // Second line of defense: `summarizer_title` now strips attachment
-    // markers before the model ever sees them, but this still catches a
-    // model that echoes one back anyway (or any other input path that
-    // reaches `sanitize_title` without going through that stripping).
-    let trimmed = strip_leading_attachment_markers(trimmed);
-    let collapsed = truncate_title_words(&trimmed);
-    truncate_title(&collapsed)
-}
-
 #[cfg(test)]
 mod control_message_tests {
     use super::control_message;
@@ -1808,153 +1541,6 @@ mod repeat_nudge_tests {
     }
 }
 
-#[cfg(test)]
-mod derive_title_tests {
-    // Several expectations below end in `…`: `derive_title` caps every title
-    // at five words (`MAX_TITLE_WORDS`), so a six-word message is clipped.
-    // That is the cap, not the marker-stripping, doing the work — these
-    // tests are still asserting what got stripped off the *front*.
-    use super::{
-        derive_title, sanitize_title, strip_leading_attachment_markers, truncate_title,
-        truncate_title_words,
-    };
-
-    #[test]
-    fn sanitize_title_caps_at_five_words() {
-        assert_eq!(
-            sanitize_title("Debugging a login redirect loop in staging"),
-            "Debugging a login redirect loop…"
-        );
-    }
-
-    #[test]
-    fn sanitize_title_leaves_five_words_alone() {
-        assert_eq!(
-            sanitize_title("Debugging a login redirect loop"),
-            "Debugging a login redirect loop"
-        );
-    }
-
-    #[test]
-    fn derive_title_caps_the_naive_fallback_at_five_words() {
-        // The fallback used to hand back the whole first line up to 60
-        // chars, which is what filled the sidebar with raw prompts like
-        // "please write me a python script to…".
-        let msg = "please write me a python script that counts words";
-        assert_eq!(derive_title(msg), "please write me a python…");
-    }
-
-    #[test]
-    fn truncate_title_words_is_char_safe_on_multi_byte_text() {
-        // Word-splitting a CJK/emoji title must not panic or split a
-        // grapheme — it only ever slices at whitespace boundaries.
-        let out = truncate_title_words("日本語 🎉 テスト です ね よ");
-        assert_eq!(out, "日本語 🎉 テスト です ね…");
-    }
-
-    #[test]
-    fn sanitize_title_strips_surrounding_quotes() {
-        assert_eq!(
-            sanitize_title("\"Debugging a login redirect loop\""),
-            "Debugging a login redirect loop"
-        );
-        assert_eq!(
-            sanitize_title("'Planning a trip to Japan'"),
-            "Planning a trip to Japan"
-        );
-    }
-
-    #[test]
-    fn sanitize_title_collapses_internal_whitespace() {
-        assert_eq!(
-            sanitize_title("Fixing   a   flaky\ntest"),
-            "Fixing a flaky test"
-        );
-    }
-
-    #[test]
-    fn truncate_title_leaves_a_short_title_untouched() {
-        assert_eq!(truncate_title("Short title"), "Short title");
-    }
-
-    #[test]
-    fn truncate_title_breaks_on_a_word_boundary_past_60_chars() {
-        let long = "a".repeat(55) + " overflow-word-that-pushes-past-the-limit";
-        let out = truncate_title(&long);
-        assert!(out.ends_with('…'));
-        assert!(out.chars().count() <= 61); // 60 chars + the ellipsis
-        assert!(!out.contains("overflow-word"));
-    }
-
-    #[test]
-    fn truncate_title_is_char_safe_on_multi_byte_text() {
-        // A CJK-heavy title straddling the 60-char cut point must not panic
-        // ("byte index is not a char boundary" — the exact bug this
-        // char-count-based truncation avoids).
-        let long = "文".repeat(80);
-        let out = truncate_title(&long);
-        assert!(out.chars().count() <= 61);
-    }
-
-    #[test]
-    fn strips_a_single_dropped_file_marker_with_nothing_typed() {
-        let msg = "--- lec11-remediated.pdf ---\nfull file contents here";
-        assert_eq!(strip_leading_attachment_markers(msg), "");
-        // Nothing left to title from — derive_title must not surface the
-        // raw marker (the exact bug reported: a title of literally
-        // "--- lec11-remediated.pdf ---").
-        assert_eq!(derive_title(msg), "");
-    }
-
-    #[test]
-    fn strips_a_pasted_text_marker_with_nothing_typed() {
-        let msg = "--- Pasted text — 83 words ---\nsome pasted content";
-        assert_eq!(derive_title(msg), "");
-    }
-
-    #[test]
-    fn keeps_the_users_own_text_after_a_marker_block() {
-        let msg = "--- lec11-remediated.pdf ---\nfull file contents\n\nSummarize this for me";
-        assert_eq!(derive_title(msg), "Summarize this for me");
-    }
-
-    #[test]
-    fn skips_multiple_leading_marker_blocks() {
-        let msg =
-            "--- a.txt ---\ncontent a\n\n--- b.txt ---\ncontent b\n\nWhat do these have in common?";
-        assert_eq!(derive_title(msg), "What do these have in…");
-    }
-
-    #[test]
-    fn a_message_with_no_markers_is_unaffected() {
-        let msg = "How do I center a div?";
-        assert_eq!(derive_title(msg), "How do I center a…");
-    }
-
-    #[test]
-    fn a_line_that_merely_starts_with_dashes_is_not_treated_as_a_marker() {
-        // Only a *whole line* matching `--- ... ---` counts — a message that
-        // happens to start with "---" for some other reason (a markdown
-        // horizontal rule, a code fence) must not be swallowed.
-        let msg = "--- this is not a marker\nbecause it has no closing dashes";
-        assert_eq!(derive_title(msg), "--- this is not a…");
-    }
-
-    #[test]
-    fn sanitize_title_strips_a_marker_the_model_echoed_back() {
-        // Defense-in-depth (release-fixes-2): the primary fix is that
-        // `summarizer_title` now strips markers from the model's *input*
-        // (see its own doc comment), so this only needs to cover a model
-        // that still echoes the exact marker line back verbatim as its
-        // whole answer (the reported bug: a title of literally "--- Pasted
-        // text --- 130 words."). A title response has no realistic reason
-        // to carry the `\n\n`-separated block structure `derive_title`'s
-        // fallback strips real message content against, so this is
-        // deliberately narrower than that path.
-        assert_eq!(sanitize_title("--- Pasted text — 130 words ---"), "");
-    }
-}
-
 /// A session's `(id, owner app, that app's default provider)`, cached per turn.
 type ScopeEntry = (String, Option<String>, Option<String>);
 
@@ -2016,6 +1602,9 @@ pub struct AgentLoop {
     /// (`sandbox::tool_scope`), set where the allowed set is built and handed
     /// to Kitty's tool servers with every call.
     chat_scopes: DashMap<String, String>,
+    /// Ids of this turn's calls that failed, stored with their results
+    /// (`messages.tool_failed`) so a chat loaded later shows them as failed.
+    failed_call_ids: dashmap::DashSet<String>,
     background_tasks: Arc<DashMap<String, Vec<tokio::task::AbortHandle>>>,
     /// The tool names this turn may call, or `None` for "everything the
     /// owning app can see" — the ordinary chat case.
@@ -2266,6 +1855,7 @@ impl AgentLoop {
             provider_mismatch_warned,
             workspace_snapshots,
             chat_scopes: DashMap::new(),
+            failed_call_ids: dashmap::DashSet::new(),
             background_tasks,
             tool_allow: None,
             specialists_off: false,
@@ -2524,6 +2114,8 @@ impl AgentLoop {
         // unexpected session keeps working with shared tools rather than
         // either failing or seeing everyone's.
         let tool_scope = owner.clone().unwrap_or_default();
+        // Right after the engine's start, servers may still be connecting.
+        self.mcp.wait_for_start().await;
         let mut active_tools: Vec<ToolDefinition> = self.mcp.list_tools_for_app(&tool_scope);
 
         // Per-run narrowing, on top of the per-app scope above. A specialist
@@ -2983,8 +2575,8 @@ impl AgentLoop {
         let memory_cfg = self.memory_cfg.clone();
         let decider = self.decider.clone();
         let handle = tokio::spawn(async move {
-            // Run compaction *before* background note-writing when forced or
-            // urgent so slow local note generation never starves compaction.
+            // Compaction runs *before* the note-writing below, which waits
+            // for the user to leave the machine.
             let outcome = run_compaction(
                 &pool,
                 &session_id,
@@ -2999,14 +2591,6 @@ impl AgentLoop {
                 decider.as_deref(),
             )
             .await;
-            if !force {
-                let n =
-                    crate::agent::exchange_notes::write_pending(&pool, &session_id, &summarizer)
-                        .await;
-                if n > 0 {
-                    tracing::debug!("compaction: wrote {n} exchange note(s) for {session_id}");
-                }
-            }
             // Still fire-and-forget as far as the turn is concerned, but no
             // longer silent. A forced pass runs because a turn just overflowed
             // the window and the user was told the session "is being compacted
@@ -3029,6 +2613,14 @@ impl AgentLoop {
                     "compaction: session {session_id} skipped: {}",
                     skip.message(),
                 ),
+            }
+            if !force {
+                let n =
+                    crate::agent::exchange_notes::write_when_away(&pool, &session_id, &summarizer)
+                        .await;
+                if n > 0 {
+                    tracing::debug!("compaction: wrote {n} exchange note(s) for {session_id}");
+                }
             }
         });
         self.track_background(&tracked_session, handle.abort_handle());
@@ -3724,6 +3316,14 @@ impl AgentLoop {
         // with ours.
         let mut calibrated = false;
         let mut pages_read: u32 = 0;
+        // What this turn's results already showed, and the notes that follow
+        // from it (`agent::repeats`). Not in a cartridge run: its stages were
+        // tuned without them.
+        let chat_notes = metadata.get(crate::cartridges::runner::META_RUN).is_none();
+        let mut repeats = crate::agent::repeats::Repeats::default();
+        // The plan was finished this turn, and the model has not been told
+        // since that it is working beyond it.
+        let mut plan_finished = false;
         // `outputs/` from step to step, and whether the step just granted
         // more steps at a checkpoint (the turn is trimmed on the next one).
         let mut outputs = crate::agent::checkpoint::OutputsWatch::new(session_cwd);
@@ -4331,6 +3931,7 @@ impl AgentLoop {
                                 crate::agent::checkpoint::message_at(
                                     step,
                                     pages_read,
+                                    repeats.searches_line().as_deref(),
                                     &outputs,
                                     gate,
                                 ),
@@ -4607,6 +4208,7 @@ impl AgentLoop {
                 // no longer `Copy` (it can carry a model-specific level string).
                 sampling.effort = effort.clone();
                 sampling.session_key = Some(session_key.clone());
+                sampling.own_reasoning = chat_notes;
                 if let Some(cap) = reasoning_cap {
                     if reasoning_exhausted {
                         // Latched. Drop to the delegate's low level *and* pin an
@@ -5496,7 +5098,7 @@ impl AgentLoop {
                         tool_result: Some(text.clone()),
                         tool_call_id: Some(tc.id.clone()),
                         session_id: Some(session_id.to_string()),
-                        is_error: Some(true),
+                        is_error: Some(self.mark_failed(&tc.id)),
                         ..Default::default()
                     });
                     answered.push(Some(text));
@@ -5518,7 +5120,7 @@ impl AgentLoop {
                         tool_result: Some(text.clone()),
                         tool_call_id: Some(tc.id.clone()),
                         session_id: Some(session_id.to_string()),
-                        is_error: Some(true),
+                        is_error: Some(self.mark_failed(&tc.id)),
                         ..Default::default()
                     });
                     answered.push(Some(text));
@@ -5564,6 +5166,27 @@ impl AgentLoop {
             // reads carried a turn past it before any shrink could run
             // (`compaction::fit_step_results`).
             let mut tool_results = tool_results;
+            // Items this turn already returned, shortened to what changed. An
+            // earlier result of this same step does not count as shown: it
+            // may yet be cut to fit, just below.
+            let calls_before = repeats.total();
+            let mut condensed: Vec<crate::agent::repeats::Condensed> = Vec::new();
+            if chat_notes {
+                let visible = crate::agent::repeats::visible(&messages);
+                for (tc, result) in turn_tool_calls.iter().zip(tool_results.iter_mut()) {
+                    let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut c = repeats.condense(name, result, &visible);
+                    repeats.count(name, &c);
+                    if let Some(text) = c.text.take() {
+                        *result = text;
+                    }
+                    if let Some(note) = c.note(name) {
+                        result.push_str(&note);
+                    }
+                    condensed.push(c);
+                }
+            }
+            let uncut: Vec<usize> = tool_results.iter().map(String::len).collect();
             {
                 let keep: Vec<bool> = turn_tool_calls
                     .iter()
@@ -5622,11 +5245,16 @@ impl AgentLoop {
             let plan_called = real_calls.iter().any(|tc| {
                 tc.function.get("name").and_then(|v| v.as_str()) == Some(crate::plan::PLAN_TOOL)
             });
+            let mut beyond_plan = None;
             if plan_called {
-                task_plan = crate::plan::load(pool, session_id)
-                    .await
-                    .filter(crate::plan::Plan::is_open);
+                let stored = crate::plan::load(pool, session_id).await;
+                plan_finished = stored.as_ref().is_some_and(crate::plan::Plan::is_finished);
+                task_plan = stored.filter(crate::plan::Plan::is_open);
+            } else if plan_finished && !real_calls.is_empty() && chat_notes {
+                plan_finished = false;
+                beyond_plan = Some(crate::plan::BEYOND_PLAN_NOTE);
             }
+            let tally = chat_notes.then(|| repeats.tally(calls_before)).flatten();
             // A change to `outputs/` is progress too: the drift reminder
             // counts calls since the plan or the deliverable last moved.
             let could_write = real_calls.iter().any(|tc| {
@@ -5675,7 +5303,9 @@ impl AgentLoop {
                 None
             };
             let last = turn_tool_calls.len().saturating_sub(1);
+            let mut condensed = condensed.into_iter();
             for (idx, (tc, result)) in turn_tool_calls.iter().zip(tool_results).enumerate() {
+                let intact = uncut.get(idx) == Some(&result.len());
                 let result = match repeated_failure(&mut failed_calls, tc, &result) {
                     Some(note) => format!("{result}{note}"),
                     None => result,
@@ -5692,17 +5322,22 @@ impl AgentLoop {
                 };
                 let content = if idx == last {
                     format!(
-                        "{result}{}{}{}",
+                        "{result}{}{}{}{}{}",
                         office_note.as_deref().unwrap_or(""),
                         nudge.as_deref().unwrap_or(""),
+                        tally.as_deref().unwrap_or(""),
+                        beyond_plan.unwrap_or(""),
                         plan_note.as_deref().unwrap_or("")
                     )
                 } else {
                     result
                 };
+                if let Some(c) = condensed.next() {
+                    repeats.shown(&content, c, intact);
+                }
                 // A figure's markup goes to the user, not back to the model:
                 // the row keeps the whole result (`viz_view`).
-                let msg = match crate::agent::viz_view::model_view(&content) {
+                let mut msg = match crate::agent::viz_view::model_view(&content) {
                     Some(view) => json!({
                         "role": "tool",
                         "content": view,
@@ -5715,6 +5350,7 @@ impl AgentLoop {
                         "tool_call_id": tc.id,
                     }),
                 };
+                msg["_tool_failed"] = json!(self.take_failed(&tc.id));
                 messages.push(msg);
             }
 
@@ -5843,14 +5479,9 @@ impl AgentLoop {
             );
         }
 
-        // Post-turn title derivation (release-fixes item 12) — ONCE, only
-        // for a session that isn't already named (re-checked here, not just
-        // at send time: this deliberately fires after the turn completes,
-        // not when the user sends their first message, so the summarizer
-        // has an actual exchange to work from rather than just the raw
-        // first message). Fire-and-forget like the two passes above — a
-        // slow or failed title call must never hold up the turn's own
-        // completion event.
+        // Name the chat, or give an automatic title its one second look
+        // (`agent::title`). Fire-and-forget like the passes above: a slow or
+        // failed title call must never hold up the turn's completion event.
         {
             let pool = pool.clone();
             let session_id = session_id.to_string();
@@ -5861,7 +5492,7 @@ impl AgentLoop {
             let event_tx = event_tx.clone();
             let app_events = self.app_events.clone();
             let handle = tokio::spawn(async move {
-                derive_and_set_title(
+                crate::agent::title::derive_and_set_title(
                     &pool,
                     &session_id,
                     &summarizer,
@@ -6925,6 +6556,18 @@ impl AgentLoop {
         futures::future::join_all(futures).await
     }
 
+    /// Note that call `id` failed. Returns `true`, the event's `is_error`.
+    fn mark_failed(&self, id: &str) -> bool {
+        self.failed_call_ids.insert(id.to_string());
+        true
+    }
+
+    /// Whether call `id` failed, forgetting it: some local servers use the
+    /// same call ids again on the next step.
+    fn take_failed(&self, id: &str) -> bool {
+        self.failed_call_ids.remove(id).is_some()
+    }
+
     /// Sandbox + HITL + execution for a single tool call. Never panics or
     /// returns an `Err` — every outcome is folded into the returned result
     /// string, since this runs inside a `join_all` alongside sibling calls.
@@ -6991,7 +6634,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7008,7 +6651,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7094,7 +6737,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7115,7 +6758,7 @@ impl AgentLoop {
                     tool_result: Some(err.clone()),
                     tool_call_id: Some(tool_call_id.clone()),
                     session_id: Some(session_id.to_string()),
-                    is_error: Some(true),
+                    is_error: Some(self.mark_failed(&tool_call_id)),
                     ..Default::default()
                 });
                 return err;
@@ -7139,7 +6782,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7165,7 +6808,7 @@ impl AgentLoop {
                     tool_result: Some(err.clone()),
                     tool_call_id: Some(tool_call_id.clone()),
                     session_id: Some(session_id.to_string()),
-                    is_error: Some(true),
+                    is_error: Some(self.mark_failed(&tool_call_id)),
                     ..Default::default()
                 });
                 return err;
@@ -7221,7 +6864,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7257,7 +6900,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7369,7 +7012,7 @@ impl AgentLoop {
                 tool_result: Some(err.clone()),
                 tool_call_id: Some(tool_call_id.clone()),
                 session_id: Some(session_id.to_string()),
-                is_error: Some(true),
+                is_error: Some(self.mark_failed(&tool_call_id)),
                 ..Default::default()
             });
             return err;
@@ -7525,7 +7168,7 @@ impl AgentLoop {
                     tool_result: Some(err.clone()),
                     tool_call_id: Some(tool_call_id.clone()),
                     session_id: Some(session_id.to_string()),
-                    is_error: Some(true),
+                    is_error: Some(self.mark_failed(&tool_call_id)),
                     ..Default::default()
                 });
                 return err;
@@ -7659,7 +7302,7 @@ Revise what you                          proposed accordingly and call {tool_nam
                         tool_result: Some(err.clone()),
                         tool_call_id: Some(tool_call_id.clone()),
                         session_id: Some(session_id.to_string()),
-                        is_error: Some(true),
+                        is_error: Some(self.mark_failed(&tool_call_id)),
                         error_type: Some("approval_timeout".to_string()),
                         ..Default::default()
                     });
@@ -7676,7 +7319,7 @@ Revise what you                          proposed accordingly and call {tool_nam
                         tool_result: Some(err.clone()),
                         tool_call_id: Some(tool_call_id.clone()),
                         session_id: Some(session_id.to_string()),
-                        is_error: Some(true),
+                        is_error: Some(self.mark_failed(&tool_call_id)),
                         ..Default::default()
                     });
                     return err;
@@ -7753,6 +7396,10 @@ Revise what you                          proposed accordingly and call {tool_nam
             image_sink.insert(tool_call_id.clone(), result.images.clone());
         }
 
+        let failed = result.is_error || reports_tool_error(&result.content);
+        if failed {
+            self.mark_failed(&tool_call_id);
+        }
         let _ = event_tx.send(SSEEvent {
             event_type: SSEEventType::ToolFinish,
             tool_name: Some(tool_name.clone()),
@@ -7760,7 +7407,7 @@ Revise what you                          proposed accordingly and call {tool_nam
             duration_ms: Some(result.duration_ms as i64),
             tool_call_id: Some(tool_call_id.clone()),
             session_id: Some(session_id.to_string()),
-            is_error: Some(result.is_error || reports_tool_error(&result.content)),
+            is_error: Some(failed),
             ..Default::default()
         });
 

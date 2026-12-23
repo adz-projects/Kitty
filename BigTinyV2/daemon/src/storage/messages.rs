@@ -84,6 +84,11 @@ pub struct MessageRow {
     #[sqlx(default)]
     #[serde(default, skip_serializing)]
     pub reasoning_blocks: Option<String>,
+    /// On a tool result: whether the call failed. `None` on other rows, and on
+    /// results stored before the engine kept it.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_failed: Option<bool>,
 }
 
 /// SQLITE_BUSY (code 5) surfaces as `database is locked` / `database table
@@ -168,8 +173,9 @@ async fn save_messages_once(
         if msg.role != "system" {
             sqlx::query(
                 r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
-                                        reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
+                                        reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks,
+                                        tool_failed)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
             )
             .bind(&msg.id)
             // Bind the *function parameter*, not `msg.session_id`: the dedupe
@@ -190,6 +196,7 @@ async fn save_messages_once(
             .bind(&msg.memory_block)
             .bind(&msg.memory_trace)
             .bind(&msg.reasoning_blocks)
+            .bind(msg.tool_failed)
             .execute(&mut *tx)
             .await?;
             inserted_this_batch.insert(msg.id.clone());
@@ -205,7 +212,7 @@ pub async fn get_messages_by_session(
 ) -> Result<Vec<MessageRow>, StorageError> {
     let rows = sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks
+                  reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks, tool_failed
            FROM messages WHERE session_id = ? ORDER BY rowid ASC"#
     )
     .bind(session_id)
@@ -233,7 +240,7 @@ pub async fn get_last_messages_by_session(
     let effective_limit = if limit <= 0 { -1 } else { limit };
     let mut rows = sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  reasoning, provider_id, model, memory_block, memory_trace
+                  reasoning, provider_id, model, memory_block, memory_trace, tool_failed
            FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT ?"#
     )
     .bind(session_id)
@@ -252,7 +259,7 @@ pub async fn get_tool_result(
 ) -> Result<Vec<MessageRow>, StorageError> {
     Ok(sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  reasoning, provider_id, model
+                  reasoning, provider_id, model, tool_failed
            FROM messages WHERE session_id = ? AND role = 'tool' AND tool_call_id = ?
            ORDER BY rowid DESC LIMIT 1"#,
     )
@@ -394,6 +401,7 @@ mod tests {
             memory_block: None,
             memory_trace: None,
             reasoning_blocks: None,
+            tool_failed: None,
         }
     }
 

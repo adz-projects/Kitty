@@ -23,9 +23,9 @@
 //!   replaced by a code-built one ([`fallback_note`]), so a failed call leaves
 //!   less detail, never nothing.
 //!
-//! Notes are written after each turn when the summarizer is the local model
-//! ([`write_pending`], a single short exchange, while the user reads the
-//! reply), and stored (`exchange_notes`), so compaction is mostly code
+//! Notes are written between turns when the summarizer is the local model
+//! ([`write_when_away`], one short exchange at a time, once the user has left
+//! the machine), and stored (`exchange_notes`), so compaction is mostly code
 //! merging notes that exist. With a provider summarizer they are written at
 //! compaction instead, several exchanges per call ([`batch_schema`]), so
 //! nothing is billed per turn.
@@ -57,8 +57,17 @@ const TOOL_CALLS_SHOWN: usize = 10;
 const MAX_LOCAL_NOTES_PER_PASS: usize = 8;
 /// Most exchanges in one batch call.
 const BATCH_MAX: usize = 12;
-/// Newest exchanges a post-turn pass writes notes for.
-const POST_TURN_NOTES: usize = 2;
+/// Newest exchanges one pass between turns writes notes for.
+const PENDING_NOTES: usize = 8;
+/// Exchanges a compaction writes notes for on the local model, one call each,
+/// while the user is at the machine. They share its GPU, so the rest go to
+/// the provider in one batch.
+const LOCAL_NOTES_USER_PRESENT: usize = 2;
+/// How often a waiting pass looks whether the user has left.
+#[cfg(not(test))]
+const AWAY_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const AWAY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Timeline lines kept before the oldest are merged into a range.
 pub const TIMELINE_MAX: usize = 16;
@@ -1258,8 +1267,13 @@ pub async fn ensure_notes(
         matches!(choice, SummarizerModel::Local) && summarizer.local_window().is_some();
     let mut for_batch: Vec<usize> = Vec::new();
     if local_first {
+        let local_max = if summarizer.user_present() == Some(true) {
+            LOCAL_NOTES_USER_PRESENT
+        } else {
+            MAX_LOCAL_NOTES_PER_PASS
+        };
         for (n, &i) in missing.iter().enumerate() {
-            if n >= MAX_LOCAL_NOTES_PER_PASS {
+            if n >= local_max {
                 for_batch.push(i);
                 continue;
             }
@@ -1341,26 +1355,82 @@ pub async fn ensure_notes(
     Ok(notes)
 }
 
-/// After a turn, with the local model as the summarizer: write the notes for
-/// the newest exchanges that have none, while the user reads the reply.
-/// Provider summarizers write theirs at compaction instead. Returns how many
-/// were written.
-pub async fn write_pending(
+/// Whether `session_id`'s notes are the local model's to write between turns.
+/// Provider summarizers write theirs at compaction instead.
+async fn writes_locally(pool: &SqlitePool, session_id: &str, summarizer: &SummarizerChain) -> bool {
+    summarizer.local_window().is_some()
+        && matches!(
+            crate::agent::summarizer_model::for_session(pool, session_id).await,
+            SummarizerModel::Local
+        )
+}
+
+/// Chats with a pass waiting in [`write_when_away`].
+static WAITING: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+/// Takes a chat off [`WAITING`], also when the waiting task is aborted.
+struct Waiting(String);
+
+impl Waiting {
+    /// `None` when a pass is already waiting for this chat.
+    fn enter(session_id: &str) -> Option<Self> {
+        let mut set = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(session_id.to_string())
+            .then(|| Self(session_id.to_string()))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// After a turn: wait until the user has left the machine, then write the
+/// notes for the newest exchanges that have none ([`PENDING_NOTES`]). Returns
+/// how many were written. The local model runs on the GPU that draws the screen,
+/// and writing notes while the user read the reply made the whole machine
+/// stutter. A pass the user interrupts by coming back waits again. One pass
+/// waits per chat, and it reads the chat when it starts, so later turns are
+/// covered. Notes not written by the time the chat is compacted are written
+/// then (`ensure_notes`).
+pub async fn write_when_away(
     pool: &SqlitePool,
     session_id: &str,
     summarizer: &SummarizerChain,
 ) -> usize {
-    if summarizer.local_window().is_none() {
+    if !writes_locally(pool, session_id, summarizer).await {
         return 0;
     }
-    if !matches!(
-        crate::agent::summarizer_model::for_session(pool, session_id).await,
-        SummarizerModel::Local
-    ) {
+    let Some(_waiting) = Waiting::enter(session_id) else {
         return 0;
+    };
+    let mut written = 0;
+    loop {
+        while summarizer.user_present() == Some(true) {
+            tokio::time::sleep(AWAY_POLL).await;
+        }
+        let (n, interrupted) = write_newest(pool, session_id, summarizer).await;
+        written += n;
+        if !interrupted {
+            return written;
+        }
     }
+}
+
+/// One pass of [`write_when_away`]: how many notes were written, and whether
+/// it stopped because the user came back.
+async fn write_newest(
+    pool: &SqlitePool,
+    session_id: &str,
+    summarizer: &SummarizerChain,
+) -> (usize, bool) {
     let Ok(Some(session)) = crate::storage::sessions::get_session(pool, session_id).await else {
-        return 0;
+        return (0, false);
     };
     let Ok(rows) = crate::storage::messages::get_messages_after_rowid(
         pool,
@@ -1369,7 +1439,7 @@ pub async fn write_pending(
     )
     .await
     else {
-        return 0;
+        return (0, false);
     };
     let values = crate::agent::compaction::rows_to_values(&rows);
     let exchanges = crate::agent::compaction::group_into_exchanges(&values);
@@ -1379,7 +1449,7 @@ pub async fn write_pending(
         .collect();
     let stored = load_notes(pool, session_id, &starts).await;
     let mut written = 0;
-    for ex in exchanges.iter().rev().take(POST_TURN_NOTES) {
+    for ex in exchanges.iter().rev().take(PENDING_NOTES) {
         let (Some(start), Some(end)) = (ex.first().and_then(rowid), ex.last().and_then(rowid))
         else {
             continue;
@@ -1387,13 +1457,19 @@ pub async fn write_pending(
         if role(&ex[0]) != "user" || stored.get(&start).is_some_and(|(e, _)| *e >= end) {
             continue;
         }
-        let Some(raw) = summarizer.local_only(&note_prompt(ex), &NOTE_SCHEMA).await else {
-            break;
-        };
-        save_note(pool, session_id, start, end, &ground_note(&raw, ex)).await;
-        written += 1;
+        match summarizer
+            .local_only_yielding(&note_prompt(ex), &NOTE_SCHEMA)
+            .await
+        {
+            Ok(Some(raw)) => {
+                save_note(pool, session_id, start, end, &ground_note(&raw, ex)).await;
+                written += 1;
+            }
+            Ok(None) => break,
+            Err(_) => return (written, true),
+        }
     }
-    written
+    (written, false)
 }
 
 #[cfg(test)]
@@ -1673,6 +1749,7 @@ mod tests {
             steps: vec![crate::plan::Step {
                 text: "Write the aims".into(),
                 done: false,
+                finding: None,
             }],
             ..Default::default()
         };
@@ -1838,8 +1915,21 @@ mod tests {
         )
         .with_local_window(Some(32_768));
 
-        // After a turn: the newest exchanges get their notes.
-        assert_eq!(write_pending(&pool, "s", &chain).await, POST_TURN_NOTES);
+        // After a turn: the exchanges get their notes once the user has left
+        // the machine, and the model is not called before that.
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, calls) = (looks.clone(), model.clone());
+        let chain = chain.with_idle_clock(move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            Some(if seen.fetch_add(1, SeqCst) < 3 {
+                assert_eq!(calls.calls.load(SeqCst), 0, "ran with the user present");
+                std::time::Duration::from_secs(1)
+            } else {
+                std::time::Duration::from_secs(3600)
+            })
+        });
+        assert_eq!(write_when_away(&pool, "s", &chain).await, 6);
+        assert!(looks.load(std::sync::atomic::Ordering::SeqCst) > 3);
         let after_turn = model.calls.load(std::sync::atomic::Ordering::SeqCst);
 
         let token_cfg = crate::config::TokenManagementConfig::default();
@@ -1905,6 +1995,16 @@ mod tests {
             total_calls as i64, stored,
             "one call per note, none repeated (after the turn: {after_turn})"
         );
+    }
+
+    #[test]
+    fn one_pass_waits_per_chat() {
+        let first = Waiting::enter("waits-once");
+        assert!(first.is_some());
+        assert!(Waiting::enter("waits-once").is_none());
+        assert!(Waiting::enter("another").is_some());
+        drop(first);
+        assert!(Waiting::enter("waits-once").is_some());
     }
 
     #[test]

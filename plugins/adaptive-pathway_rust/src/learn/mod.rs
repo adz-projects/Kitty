@@ -10,7 +10,16 @@ use crate::store::beliefs::{Belief, BeliefKind, BeliefPatch, Layer, Provenance};
 use crate::store::{Db, encode_embedding};
 use crate::traits::StructuredChat;
 
-/// JSON-schema for the extraction pass. Schema discipline (mirrors the
+/// Observations (or synthesized patterns) one pass may give.
+const MAX_OBSERVATIONS: usize = 5;
+/// Characters in one statement or quote.
+const STATEMENT_MAX: usize = 400;
+/// Characters in a topic label.
+const LABEL_MAX: usize = 60;
+
+/// JSON-schema for the extraction pass. The limits are in the grammar because
+/// a small model decoding without them can run on until its output cap,
+/// minutes of GPU for one usable line. Schema discipline (mirrors the
 /// daemon's `MEMORY_SLOTS_SCHEMA`): every field `required`; empty-string
 /// sentinels rather than nullable unions. `layer` must NOT include
 /// `identity` -- the extractor can never write a permanent fact, only
@@ -21,28 +30,31 @@ pub fn extraction_schema() -> Value {
         "properties": {
             "observations": {
                 "type": "array",
+                "maxItems": MAX_OBSERVATIONS,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "statement": {"type": "string", "description": "One durable fact about the USER that passes all four tests (about the person, durable, transferable, evidenced), third person, present tense. Never a one-off lookup or errand, and never about the topic, code, tools or the assistant."},
+                        "statement": {"type": "string", "maxLength": STATEMENT_MAX, "description": "One durable fact about the USER that passes all four tests (about the person, durable, transferable, evidenced), third person, present tense. Never a one-off lookup or errand, and never about the topic, code, tools or the assistant."},
                         "provenance": {"type": "string", "enum": [
                             "direct_statement", "controlled_test", "inferred_pattern", "single_observation"
                         ]},
                         "layer": {"type": "string", "enum": ["context", "conversation"]},
-                        "domain": {"type": "string", "description": "Short topic label such as 'coding', 'writing', 'research' when it holds only in that area. Empty string only when it plainly holds across every kind of request."},
-                        "evidence": {"type": "string", "description": "A short quote from the exchanges that supports this."},
-                        "contradicts": {"type": "string", "description": "If this conflicts with a line in KNOWN BELIEFS, that line's exact text. Empty string otherwise."},
+                        "domain": {"type": "string", "maxLength": LABEL_MAX, "description": "Short topic label such as 'coding', 'writing', 'research' when it holds only in that area. Empty string only when it plainly holds across every kind of request."},
+                        "evidence": {"type": "string", "maxLength": STATEMENT_MAX, "description": "A short quote from the exchanges that supports this."},
+                        "contradicts": {"type": "string", "maxLength": STATEMENT_MAX, "description": "If this conflicts with a line in KNOWN BELIEFS, that line's exact text. Empty string otherwise."},
                         "kind": {"type": "string", "enum": ["preference", "stance", "context", "trait"], "description": "preference: how they like things done, explained or sourced. stance: a view on a contested question. context: a project, role or situation lasting weeks or more (never a single lookup or errand). trait: an enduring orientation or background."},
                         "relates_to": {
                             "type": "array",
+                            "maxItems": 3,
                             "description": "Lines in KNOWN BELIEFS this one is meaningfully connected to (not mere topic overlap). Empty if none.",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "known_belief": {"type": "string", "description": "That line's exact text, without the [layer] tag."},
-                                    "relation": {"type": "string", "enum": ["explains", "in_tension_with", "specializes"], "description": "explains: this belief explains or motivates that one. in_tension_with: they pull in different directions without flatly contradicting. specializes: this is a special case of that one."}
+                                    "known_belief": {"type": "string", "maxLength": STATEMENT_MAX, "description": "That line's exact text, without the [layer] tag."},
+                                    "relation": {"type": "string", "enum": ["explains", "in_tension_with", "specializes"], "description": "explains: this belief explains or motivates that one. in_tension_with: a view or preference that this one makes hard to act on; never two facts or projects that are both simply true. specializes: this is a special case of that one."},
+                                    "conflict": {"type": "string", "maxLength": STATEMENT_MAX, "description": "For in_tension_with: the kind of request where following both is impossible, and why. Empty string for the other relations, or if both can be followed."}
                                 },
-                                "required": ["known_belief", "relation"]
+                                "required": ["known_belief", "relation", "conflict"]
                             }
                         }
                     },
@@ -60,15 +72,17 @@ pub fn extraction_schema() -> Value {
             },
             "corrections": {
                 "type": "array",
-                "items": {"type": "string", "description": "Exact text of a KNOWN BELIEF the user explicitly denied or overrode."}
+                "maxItems": MAX_OBSERVATIONS,
+                "items": {"type": "string", "maxLength": STATEMENT_MAX, "description": "Exact text of a KNOWN BELIEF the user explicitly denied or overrode."}
             },
             "test_results": {
                 "type": "array",
+                "maxItems": 10,
                 "description": "For each line in TESTS IN FLIGHT: did the exchanges confirm or refute that assumption about the user? Report no_signal when they say nothing about it.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "assumption": {"type": "string", "description": "The TESTS IN FLIGHT line's exact text."},
+                        "assumption": {"type": "string", "maxLength": STATEMENT_MAX, "description": "The TESTS IN FLIGHT line's exact text."},
                         "outcome": {"type": "string", "enum": ["confirmed", "refuted", "no_signal"]}
                     },
                     "required": ["assumption", "outcome"]
@@ -101,6 +115,8 @@ the tools or the assistant.
 3. TRANSFERABLE: knowing it would change how you answer an unrelated future request.
 4. EVIDENCED: you can quote the words that show it. If you would have to guess, leave it out.
 
+Never record what identifies them or opens an account: email addresses, usernames, passwords, phone, account or ID numbers.
+
 Provenance: direct_statement when they say it about themselves; inferred_pattern when the conversation shows it more \
 than once; single_observation when it shows once.
 Kind: preference (how they like things done or explained), stance (a view on a contested question), \
@@ -114,6 +130,7 @@ Examples of the shape only. They are invented; never copy them:
 - Keep: \"Is writing a thesis on medieval trade routes\" (context; mentioned chapters and a deadline months out).
 - Drop: \"Asked how long to boil an egg\" (one task; says nothing about how they work).
 - Drop: \"Is comparing two phone models\" (a one-off lookup).
+- Drop: \"Is working on a task that involves revising a cover letter\" (the task at hand, not the person).
 - Drop: \"The assistant explained recursion\" (about the assistant).
 
 Most exchanges contain nothing that passes all four tests: return an empty observations list then.";
@@ -167,6 +184,13 @@ pub struct LearnOutcome {
     pub observations: usize,
     pub corrections: usize,
 }
+
+/// A guard against a call that hangs, not a time limit for a slow one: the
+/// daemon's chain has its own limits (a wait for the local model, 300 s for
+/// its answer, then 300 s on a provider), and this must outlast them. At
+/// 300 s, the same as one leg, a slow local model used up the whole budget
+/// and the provider was never asked.
+const STRUCTURED_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1200);
 
 /// The single shared extraction+record function. Sequence (from the plan):
 /// paused -> skip; CAS the per-session learn lock; read watermark;
@@ -259,12 +283,6 @@ pub async fn extract_and_record<S: StructuredChat>(
     // against a hung call holding the permit, and therefore every other
     // session's learn pass, forever.
     //
-    // 300s, matching the daemon's summarizer chain wall-clock cap
-    // (`SUMMARIZER_OVERALL_TIMEOUT`), so the chain -- not this budget --
-    // decides when a call has failed. The turn's own provider does this pass
-    // (a remote or reasoning model routinely needs well over the old 30s), and
-    // at 30s every pass on such a provider timed out and nothing was learned.
-    const STRUCTURED_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
     let in_flight = db.tests_in_flight(req.session_id).await.unwrap_or_default();
     let test_lines: Vec<String> = in_flight.iter().map(|(_, _, t)| t.clone()).collect();
     let prompt = build_extraction_prompt_with_tests(&known, &test_lines, &chunk);
@@ -284,7 +302,7 @@ pub async fn extract_and_record<S: StructuredChat>(
         .and_then(|o| o.as_array())
         .cloned()
         .unwrap_or_default();
-    let observations: Vec<Value> = observations.into_iter().take(5).collect();
+    let observations: Vec<Value> = observations.into_iter().take(MAX_OBSERVATIONS).collect();
 
     // Observations are counted as they're actually processed below, not from
     // the raw parsed length -- an empty-statement entry is skipped (never
@@ -502,8 +520,12 @@ async fn record_relations(db: &Db, belief_id: &str, obs: &Value) {
         if other == belief_id {
             continue;
         }
+        let in_tension = relation == crate::store::links::Relation::InTensionWith;
+        if in_tension && !is_tension(db, belief_id, &other, rel).await {
+            continue;
+        }
         let _ = db.insert_link(belief_id, &other, relation).await;
-        if relation == crate::store::links::Relation::InTensionWith
+        if in_tension
             && !db.has_contradiction(belief_id, &other).await.unwrap_or(true)
         {
             let _ = db
@@ -519,6 +541,20 @@ async fn record_relations(db: &Db, belief_id: &str, obs: &Value) {
                 })
                 .await;
         }
+    }
+}
+
+/// Whether a reported `in_tension_with` is one: at least one side is a view or
+/// a preference, and the model could say where both cannot be followed. A small
+/// model reports it for any two beliefs that merely differ.
+async fn is_tension(db: &Db, a: &str, b: &str, rel: &Value) -> bool {
+    let conflict = rel.get("conflict").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if conflict.split_whitespace().count() < 3 {
+        return false;
+    }
+    match (db.get_belief(a).await, db.get_belief(b).await) {
+        (Ok(Some(a)), Ok(Some(b))) => a.kind.can_be_in_tension(b.kind),
+        _ => false,
     }
 }
 
@@ -587,7 +623,8 @@ async fn apply_test_result(
 async fn render_known_beliefs(db: &Db, chunk_vec: &[f32], space: &str) -> Result<String> {
     let now = chrono::Utc::now();
     let suppressed = db.active_suppressed_text_hashes(now).await.unwrap_or_default();
-    let all = crate::belief::filter_suppressed(db.list_beliefs(None).await?, &suppressed);
+    let mut all = crate::belief::filter_suppressed(db.list_beliefs(None).await?, &suppressed);
+    all.retain(|b| !crate::privacy::has_identifier(&b.text));
     let mut scored: Vec<(f64, &Belief)> = all
         .iter()
         .map(|b| {
@@ -641,11 +678,13 @@ pub fn synthesis_schema() -> Value {
         "properties": {
             "patterns": {
                 "type": "array",
+                "maxItems": MAX_OBSERVATIONS,
                 "items": {
                     "type": "object",
                     "properties": {
                         "statement": {
                             "type": "string",
+                            "maxLength": STATEMENT_MAX,
                             "description": "One abstract, durable behavioral or epistemic trait induced across multiple staged observations (not a restatement of one single errand or lookup)."
                         },
                         "kind": {
@@ -654,11 +693,13 @@ pub fn synthesis_schema() -> Value {
                         },
                         "domain": {
                             "type": "string",
+                            "maxLength": LABEL_MAX,
                             "description": "Short topic label if topic-bound, or empty string if cross-cutting."
                         },
                         "evidence_ids": {
                             "type": "array",
-                            "items": {"type": "string"},
+                            "maxItems": 40,
+                            "items": {"type": "string", "maxLength": 64},
                             "description": "Exact [id] values from STAGED OBSERVATIONS that jointly support this generalized pattern (must span >= 2 distinct sessions)."
                         }
                     },
@@ -754,7 +795,6 @@ pub async fn synthesize_staged_evidence<S: StructuredChat>(
 
     let known = render_known_beliefs(db, &[], &engine.cfg.embedding.ollama_model).await?;
     let prompt = build_synthesis_prompt(&known, &pending);
-    const STRUCTURED_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
     let parsed = {
         let _permit = engine
             .chat_semaphore()
@@ -785,7 +825,7 @@ pub async fn synthesize_staged_evidence<S: StructuredChat>(
 
     let mut written = 0usize;
     let mut consumed: Vec<String> = Vec::new();
-    for pat in patterns.into_iter().take(5) {
+    for pat in patterns.into_iter().take(MAX_OBSERVATIONS) {
         let statement = pat
             .get("statement")
             .and_then(|v| v.as_str())

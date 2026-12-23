@@ -164,6 +164,43 @@ impl Db {
         Ok(q.fetch_all(self.read_pool()).await?)
     }
 
+    /// The message (its hash) and exchange this chat was last shown the pair
+    /// `contradiction_id` on.
+    pub async fn tension_shown(
+        &self,
+        session_id: &str,
+        contradiction_id: &str,
+    ) -> Result<Option<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT message_hash, exchange FROM tension_shown \
+             WHERE session_id = ? AND contradiction_id = ?",
+        )
+        .bind(session_id)
+        .bind(contradiction_id)
+        .fetch_optional(self.read_pool())
+        .await?)
+    }
+
+    pub async fn record_tension_shown(
+        &self,
+        session_id: &str,
+        contradiction_id: &str,
+        message_hash: &str,
+        exchange: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO tension_shown \
+             (session_id, contradiction_id, message_hash, exchange) VALUES (?, ?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(contradiction_id)
+        .bind(message_hash)
+        .bind(exchange)
+        .execute(&*self.write().await)
+        .await?;
+        Ok(())
+    }
+
     /// Whether an open or resolved contradiction already records this pair
     /// (either order).
     pub async fn has_contradiction(&self, a: &str, b: &str) -> Result<bool> {

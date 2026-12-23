@@ -161,7 +161,8 @@ pub async fn delete_session_for_app(
     Ok(result.rows_affected())
 }
 
-/// Rename a session only if `app_id` owns it.
+/// Rename a session only if `app_id` owns it. The name is then the user's (or
+/// the app's): an automatic title's record goes, so nothing replaces it.
 pub async fn update_session_name_for_app(
     pool: &SqlitePool,
     session_id: &str,
@@ -169,7 +170,9 @@ pub async fn update_session_name_for_app(
     app_id: &str,
 ) -> Result<u64, StorageError> {
     let result = sqlx::query(
-        r#"UPDATE sessions SET name = ?, updated_at = CURRENT_TIMESTAMP
+        r#"UPDATE sessions SET name = ?, updated_at = CURRENT_TIMESTAMP,
+             metadata = CASE WHEN json_valid(metadata)
+                             THEN json_remove(metadata, '$.auto_title') ELSE metadata END
            WHERE id = ? AND app_id = ?"#,
     )
     .bind(name)
@@ -178,6 +181,37 @@ pub async fn update_session_name_for_app(
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Give a session an automatic title (`agent::title`) and record it as one, if
+/// its name is still `replaces` (empty: it has none). `last` means it is not
+/// looked at again. Returns whether it was still so.
+pub async fn set_auto_title(
+    pool: &SqlitePool,
+    session_id: &str,
+    replaces: &str,
+    title: &str,
+    last: bool,
+) -> Result<bool, StorageError> {
+    let record = serde_json::json!({ "title": title, "final": last }).to_string();
+    // A second look also needs its record still there: a rename to the very
+    // same words removes it.
+    let result = sqlx::query(
+        r#"UPDATE sessions SET name = ?, updated_at = CURRENT_TIMESTAMP,
+             metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                                 '$.auto_title', json(?))
+           WHERE id = ? AND COALESCE(name, '') = ?
+             AND (? = '' OR json_extract(metadata, '$.auto_title.title') = ?)"#,
+    )
+    .bind(title)
+    .bind(&record)
+    .bind(session_id)
+    .bind(replaces)
+    .bind(replaces)
+    .bind(replaces)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// The owning app for a session, if any. Used where an internal subsystem

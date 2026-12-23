@@ -764,8 +764,9 @@ pub async fn fork_session(
         let new_msg_id = uuid::Uuid::new_v4().to_string();
         let res = sqlx::query(
             r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
-                                    reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                                    reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks,
+                                    tool_failed)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&new_msg_id)
         .bind(&new_id)
@@ -783,6 +784,7 @@ pub async fn fork_session(
         .bind(&row.memory_block)
         .bind(&row.memory_trace)
         .bind(&row.reasoning_blocks)
+        .bind(row.tool_failed)
         .execute(&mut *tx)
         .await;
         match res {

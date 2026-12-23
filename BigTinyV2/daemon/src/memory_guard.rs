@@ -20,9 +20,20 @@
 
 /// Default ceiling as a share of physical RAM.
 const DEFAULT_SHARE_OF_RAM: f64 = 0.5;
-/// Never cap below this, whatever the machine: the summarizer model alone
-/// needs a few GB.
+/// Never cap below this, whatever the machine.
 const MIN_CEILING_BYTES: u64 = 4 << 30;
+/// Room for the engine with its summarizer loaded, which peaks at about 8 GiB
+/// of commit (little of it resident). Half the RAM of a 16 GB machine is less
+/// than that, so there the ceiling is this instead, as long as it stays within
+/// [`MAX_SHARE_OF_RAM`].
+const WORKING_CEILING_BYTES: u64 = 10 << 30;
+/// The most of physical RAM the default ceiling may reach.
+const MAX_SHARE_OF_RAM: f64 = 0.75;
+/// Commit left free, system-wide and under the ceiling, after a model load.
+const LOAD_MARGIN_BYTES: u64 = 512 << 20;
+/// Physical memory that must be free for a load: the model's working set is
+/// about 1.3 GiB, and below this the machine is already short.
+const MIN_FREE_RAM_BYTES: u64 = 2 << 30;
 /// First private-memory level the watchdog reports; each later report is at
 /// twice the previous one.
 const FIRST_REPORT_BYTES: u64 = 2 << 30;
@@ -38,9 +49,125 @@ fn ceiling_bytes(env: Option<&str>, physical: u64) -> Option<u64> {
         // disabling the guard: failing open on a safety limit is how the
         // machine gets eaten.
     }
-    let share = (physical as f64 * DEFAULT_SHARE_OF_RAM) as u64;
-    Some(share.max(MIN_CEILING_BYTES))
+    let share = |of: f64| (physical as f64 * of) as u64;
+    Some(
+        share(DEFAULT_SHARE_OF_RAM)
+            .max(WORKING_CEILING_BYTES.min(share(MAX_SHARE_OF_RAM)))
+            .max(MIN_CEILING_BYTES),
+    )
 }
+
+/// What the machine and this process have left.
+#[derive(Debug, Clone, Copy)]
+struct Room {
+    private: u64,
+    ceiling: Option<u64>,
+    free_commit: u64,
+    free_ram: u64,
+}
+
+/// Whether `need` more bytes of commit fit, with a margin.
+fn fits(need: u64, room: Room) -> Result<(), String> {
+    let need = need + LOAD_MARGIN_BYTES;
+    if let Some(ceiling) = room.ceiling {
+        let left = ceiling.saturating_sub(room.private);
+        if left < need {
+            return Err(format!(
+                "not enough memory: the load needs {:.1} GiB and the engine's ceiling leaves {:.1} GiB",
+                gib(need),
+                gib(left)
+            ));
+        }
+    }
+    if room.free_commit < need {
+        return Err(format!(
+            "not enough memory: the load needs {:.1} GiB and the system has {:.1} GiB of commit left",
+            gib(need),
+            gib(room.free_commit)
+        ));
+    }
+    if room.free_ram < MIN_FREE_RAM_BYTES {
+        return Err(format!(
+            "not enough memory: only {:.1} GiB of RAM is free",
+            gib(room.free_ram)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a model whose load adds `need` bytes of commit can be loaded now.
+/// Past the ceiling an allocation fails and takes the engine down with it, and
+/// on a machine that is out of memory the load freezes everything else, so the
+/// caller goes without the model instead. `Ok` where the OS does not say.
+pub fn room_for(need: u64) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let (Some(private), Some((free_ram, free_commit))) =
+            (sys::private_bytes(), sys::free_memory())
+        else {
+            return Ok(());
+        };
+        let ceiling = match APPLIED_CEILING.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            c => Some(c),
+        };
+        fits(need, Room { private, ceiling, free_commit, free_ram })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = need;
+        Ok(())
+    }
+}
+
+/// [`room_for`] a process of its own: the engine's memory and ceiling do not
+/// come into it, only what the computer has left.
+pub fn system_room_for(need: u64) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let Some((free_ram, free_commit)) = sys::free_memory() else {
+            return Ok(());
+        };
+        fits(need, Room { private: 0, ceiling: None, free_commit, free_ram })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = need;
+        Ok(())
+    }
+}
+
+/// A job holding one child process. Closing it, which the OS also does when
+/// the engine dies, ends the child.
+#[cfg(windows)]
+pub struct ChildJob(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for ChildJob {}
+#[cfg(windows)]
+unsafe impl Sync for ChildJob {}
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and closed once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Tie `child` to the engine's life and hold its commit under `ceiling`.
+#[cfg(windows)]
+pub fn contain_child(child: &tokio::process::Child, ceiling: u64) -> Result<ChildJob, String> {
+    let handle = child.raw_handle().ok_or("the process has already ended")?;
+    sys::contain(handle, ceiling).map(ChildJob)
+}
+
+/// The ceiling in force, or 0.
+#[cfg(windows)]
+static APPLIED_CEILING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The next level the watchdog should report at, given the current usage
 /// and the last level it reported.
@@ -61,10 +188,11 @@ fn gib(bytes: u64) -> f64 {
 
 #[cfg(windows)]
 mod sys {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -79,6 +207,17 @@ mod sys {
             let mut status: MEMORYSTATUSEX = std::mem::zeroed();
             status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
             (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys)
+        }
+    }
+
+    /// Free physical memory, and the commit this process could still get.
+    pub fn free_memory() -> Option<(u64, u64)> {
+        // SAFETY: as `physical_memory`.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            (GlobalMemoryStatusEx(&mut status) != 0)
+                .then_some((status.ullAvailPhys, status.ullAvailPageFile))
         }
     }
 
@@ -97,6 +236,16 @@ mod sys {
         }
     }
 
+    /// Put `process` in a fresh job with a per-process commit limit that ends
+    /// it when the returned handle is closed.
+    pub fn contain(process: HANDLE, bytes: u64) -> Result<HANDLE, String> {
+        create_job(
+            process,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            bytes,
+        )
+    }
+
     /// Put this process in a fresh job with a per-process commit limit.
     ///
     /// The job handle is deliberately leaked: closing it would not lift the
@@ -105,35 +254,38 @@ mod sys {
     /// daemon starts (which inherit the job, and get the same per-process
     /// limit) are never taken down with it.
     pub fn limit_process_memory(bytes: u64) -> Result<(), String> {
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        let me = unsafe { GetCurrentProcess() };
+        create_job(me, JOB_OBJECT_LIMIT_PROCESS_MEMORY, bytes).map(|_leaked| ())
+    }
+
+    fn create_job(process: HANDLE, flags: u32, bytes: u64) -> Result<HANDLE, String> {
+        let failed = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
         // SAFETY: plain Win32 calls on handles we own; the info struct is
         // fully initialised before it is passed.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                return Err(format!("CreateJobObjectW: {}", std::io::Error::last_os_error()));
+                return Err(failed("CreateJobObjectW"));
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.BasicLimitInformation.LimitFlags = flags;
             info.ProcessMemoryLimit = bytes as usize;
-            if SetInformationJobObject(
+            let set = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
                 (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
-            {
-                return Err(format!(
-                    "SetInformationJobObject: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
-                return Err(format!(
-                    "AssignProcessToJobObject: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            Ok(())
+            );
+            let error = if set == 0 {
+                failed("SetInformationJobObject")
+            } else if AssignProcessToJobObject(job, process) == 0 {
+                failed("AssignProcessToJobObject")
+            } else {
+                return Ok(job);
+            };
+            CloseHandle(job);
+            Err(error)
         }
     }
 }
@@ -153,11 +305,14 @@ pub fn install_ceiling() {
         return;
     };
     match sys::limit_process_memory(limit) {
-        Ok(()) => tracing::info!(
-            "memory ceiling {:.1} GiB (of {:.1} GiB physical)",
-            gib(limit),
-            gib(physical)
-        ),
+        Ok(()) => {
+            APPLIED_CEILING.store(limit, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                "memory ceiling {:.1} GiB (of {:.1} GiB physical)",
+                gib(limit),
+                gib(physical)
+            );
+        }
         Err(e) => tracing::warn!("memory ceiling not applied: {e}"),
     }
 }
@@ -236,9 +391,32 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn the_default_ceiling_is_half_of_ram_but_never_below_the_floor() {
-        assert_eq!(ceiling_bytes(None, 16 * GIB), Some(8 * GIB));
+    fn the_default_ceiling_is_half_of_ram_with_room_for_the_summarizer() {
+        assert_eq!(ceiling_bytes(None, 32 * GIB), Some(16 * GIB));
+        // Half would be under the summarizer's peak.
+        assert_eq!(ceiling_bytes(None, 16 * GIB), Some(10 * GIB));
+        // Never most of a small machine, nor below the floor.
+        assert_eq!(ceiling_bytes(None, 8 * GIB), Some(6 * GIB));
         assert_eq!(ceiling_bytes(None, 4 * GIB), Some(MIN_CEILING_BYTES));
+    }
+
+    #[test]
+    fn a_load_needs_room_under_the_ceiling_and_in_the_system() {
+        let need = 7 * GIB;
+        let ok = Room {
+            private: GIB,
+            ceiling: Some(10 * GIB),
+            free_commit: 20 * GIB,
+            free_ram: 8 * GIB,
+        };
+        assert!(fits(need, ok).is_ok());
+        assert!(fits(need, Room { ceiling: None, ..ok }).is_ok());
+        let e = fits(need, Room { ceiling: Some(8 * GIB), ..ok }).unwrap_err();
+        assert!(e.contains("ceiling"), "{e}");
+        let e = fits(need, Room { free_commit: 7 * GIB, ..ok }).unwrap_err();
+        assert!(e.contains("commit"), "{e}");
+        let e = fits(need, Room { free_ram: GIB, ..ok }).unwrap_err();
+        assert!(e.contains("RAM"), "{e}");
     }
 
     #[test]
@@ -246,7 +424,7 @@ mod tests {
         assert_eq!(ceiling_bytes(Some("2048"), 16 * GIB), Some(2 * GIB));
         assert_eq!(ceiling_bytes(Some("0"), 16 * GIB), None);
         // Garbage keeps the guard on.
-        assert_eq!(ceiling_bytes(Some("lots"), 16 * GIB), Some(8 * GIB));
+        assert_eq!(ceiling_bytes(Some("lots"), 16 * GIB), Some(10 * GIB));
     }
 
     #[test]

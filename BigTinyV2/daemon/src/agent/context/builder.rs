@@ -680,6 +680,7 @@ impl ContextBuilder {
                 memory_block: private("_memory_block"),
                 memory_trace: private("_memory_trace"),
                 reasoning_blocks: blocks.and_then(|b| serde_json::to_string(b).ok()),
+                tool_failed: msg.get("_tool_failed").and_then(Value::as_bool),
             });
         }
 
@@ -1694,6 +1695,7 @@ mod tests {
             memory_block: None,
             memory_trace: None,
             reasoning_blocks: None,
+            tool_failed: None,
         };
         let msg = row_to_message(&row);
         assert_eq!(msg.get("role").and_then(|r| r.as_str()), Some("user"));

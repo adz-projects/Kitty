@@ -2,10 +2,10 @@
 //! module (see the repo plan "Replace llama.cpp with LiteRT on both platforms").
 //!
 //! Two roles, both proven on Windows + Android during the Phase 0 spike:
-//! - [`embedder`] — EmbeddingGemma `.tflite` semantic embeddings, the
-//!   cross-platform half. Runs everywhere via `edgefirst-tflite` loading the
-//!   real `libLiteRt.{dll,so}` at runtime (`Library::from_path`), tokenizing
-//!   with the pure-Rust `tokenizers` crate. Feature `litert-embed`.
+//! - `lm_embedder` — semantic embeddings from an EmbeddingGemma 2 `.litertlm`
+//!   bundle, on every platform. Feature `litert-embed`. Its predecessor,
+//!   `embedder` (an EmbeddingGemma 1 `.tflite` through `edgefirst-tflite` and
+//!   `libLiteRt.dll`), is desktop only: feature `litert-tflite`.
 //! - `summarizer` — generative compaction, titles and memory learning, via
 //!   LiteRT-LM's conversation API (`lm_generator`), on the same runtime library
 //!   as `lm_embedder`. Kitty configures it on Windows; Android summarizes with
@@ -82,10 +82,10 @@ mod tests {
     }
 }
 
-#[cfg(feature = "litert-embed")]
+#[cfg(feature = "litert-tflite")]
 pub mod embedder;
 
-#[cfg(feature = "litert-embed")]
+#[cfg(feature = "litert-tflite")]
 pub use embedder::LiteRtEmbedder;
 
 // EmbeddingGemma 2 `.litertlm` bundles through LiteRT-LM's embedding API

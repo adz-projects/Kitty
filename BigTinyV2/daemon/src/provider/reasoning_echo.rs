@@ -16,10 +16,12 @@
 //! same provider and model ([`WIRE_KEY`]); another could not read it, and the
 //! signed kinds would be refused.
 //!
-//! Self-hosted servers get none of this by default: the common chat templates
-//! drop the reasoning of every turn before the last user message, so echoing
-//! it would change the prompt's middle on each new message and cost a local
-//! server its cached prefix. `ProviderConfig::echo_reasoning` overrides.
+//! A self-hosted server gets it when the chat template it reports keeps it
+//! ([`template_keeps`]). Many drop the reasoning of every turn before the last
+//! user message, so echoing it would change the prompt's middle on each new
+//! message and cost the server its cached prefix; one whose template is unknown
+//! gets none, and neither does a cartridge run. On a 50-call turn, a server that keeps it thought half as much
+//! (`docs/HARNESS_FOCUS_PLAN.md`). `ProviderConfig::echo_reasoning` overrides.
 
 use serde_json::{json, Value};
 
@@ -58,6 +60,22 @@ pub fn wants_plain(provider_type: &str, model: &str, hosted: bool, setting: Opti
         return on;
     }
     provider_type == "openrouter" || (hosted && model.to_ascii_lowercase().contains("deepseek"))
+}
+
+/// Whether a chat template writes the reasoning of every earlier reply into the
+/// prompt: it reads the field we send, and has none of the markers by which
+/// templates cut reasoning off at the last user message.
+pub fn template_keeps(template: &str) -> bool {
+    const CUTS: [&str; 7] = [
+        "last_query",
+        "last_user",
+        "last_real_user",
+        "clear_thinking",
+        "preserve_thinking",
+        "truncate_history",
+        "</think>')[-1]",
+    ];
+    template.contains("reasoning_content") && !CUTS.iter().any(|c| template.contains(c))
 }
 
 /// Append streamed plain reasoning text to `acc`.
@@ -393,6 +411,22 @@ mod tests {
         assert!(!wants_plain("custom_openai", "qwen4-max", true, None));
         assert!(wants_plain("custom_openai", "local", false, Some(true)));
         assert!(!wants_plain("openrouter", "x/y", true, Some(false)));
+    }
+
+    #[test]
+    fn a_template_that_drops_old_reasoning_is_told_apart() {
+        assert!(template_keeps(
+            "{%- set r = msg['reasoning_content'] if 'reasoning_content' in msg else none %}[THINK]"
+        ));
+        // Qwen's cuts at the last question; the others never read the field,
+        // or strip it from the text.
+        assert!(!template_keeps(
+            "{%- if loop.index0 > ns.last_query_index %}{{ message.reasoning_content }}"
+        ));
+        assert!(!template_keeps(
+            "{% set content = content.split('</think>')[-1] %}{{ m.reasoning_content }}"
+        ));
+        assert!(!template_keeps("{{ message.content }}"));
     }
 
     #[test]

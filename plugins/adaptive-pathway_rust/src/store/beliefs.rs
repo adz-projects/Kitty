@@ -122,6 +122,14 @@ impl BeliefKind {
             _ => BeliefKind::Context,
         }
     }
+
+    /// Whether beliefs of these kinds can pull against each other: only when
+    /// one of them is a view or a preference. Two facts about a person are
+    /// both simply true, and a changed fact is a correction.
+    pub fn can_be_in_tension(self, other: Self) -> bool {
+        let leans = |k| matches!(k, BeliefKind::Preference | BeliefKind::Stance);
+        leans(self) || leans(other)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -460,6 +468,10 @@ impl Db {
             .await?
             .rows_affected();
             sqlx::query("DELETE FROM conversation_state WHERE session_id = ?")
+                .bind(&sid)
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM tension_shown WHERE session_id = ?")
                 .bind(&sid)
                 .execute(&pool)
                 .await?;

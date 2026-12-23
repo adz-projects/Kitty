@@ -76,9 +76,22 @@ pub struct DrainOutcome {
     pub propositions_written: usize,
     /// DISPUTED edge rows actually opened (re-opens excluded).
     pub disputes_opened: usize,
+    /// The host stopped the model call to make way for something else
+    /// (`traits::is_yield`). That chunk is neither attempted nor failed,
+    /// and the rest of the batch was left alone.
+    pub yielded: bool,
 }
 
-/// The extraction output contract. Schema discipline mirrors the
+/// Claims one chunk may give. Of 1,470 real chunks, 99 in 100 gave 19 or
+/// fewer.
+pub const MAX_CLAIMS: usize = 20;
+/// Characters in one claim (99 in 100 real ones are under 254).
+pub const CLAIM_MAX: usize = 400;
+
+/// The extraction output contract. The limits are in the grammar because a
+/// small model decoding without them can run on (one more claim, one more
+/// clause) until its output cap: minutes of GPU for one or two usable claims.
+/// Schema discipline mirrors the
 /// reference's `extraction_schema`: every field `required`, empty-string
 /// sentinels instead of nullable unions — a total grammar is what small
 /// local models decode reliably.
@@ -88,15 +101,16 @@ pub fn extraction_schema() -> Value {
         "properties": {
             "propositions": {
                 "type": "array",
+                "maxItems": MAX_CLAIMS,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "claim": {"type": "string", "description": "One atomic, self-contained factual claim stated or directly implied by the chunk. Third person, present tense. Never PII, never meta-commentary."},
+                        "claim": {"type": "string", "maxLength": CLAIM_MAX, "description": "One atomic, self-contained factual claim stated or directly implied by the chunk. Third person, present tense. Never PII, never meta-commentary."},
                         "importance": {"type": "string", "enum": ["high", "medium", "low", "unknown"]},
                         "urgency": {"type": "string", "enum": ["high", "medium", "low", "unknown"]},
                         "decay_class": {"type": "string", "enum": ["static", "transient", "deadline"]},
-                        "urgency_expires_at": {"type": "string", "description": "UTC ISO-8601 second precision (2026-08-20T23:59:59Z) when decay_class is deadline, else empty string."},
-                        "attribution": {"type": "string", "description": "Who asserts this, when the chunk attributes it to someone (a named author, study, organisation, or the article's own argument). Empty string when the chunk simply states it as fact."},
+                        "urgency_expires_at": {"type": "string", "maxLength": 25, "description": "UTC ISO-8601 second precision (2026-08-20T23:59:59Z) when decay_class is deadline, else empty string."},
+                        "attribution": {"type": "string", "maxLength": 120, "description": "Who asserts this, when the chunk attributes it to someone (a named author, study, organisation, or the article's own argument). Empty string when the chunk simply states it as fact."},
                         "stance": {"type": "string", "enum": ["states", "reports", "argues", "refutes"], "description": "states: presented as established fact. reports: relays someone else's claim. argues: an argument, interpretation or opinion. refutes: denies or debunks a claim."}
                     },
                     "required": ["claim", "importance", "urgency", "decay_class", "urgency_expires_at", "attribution", "stance"]
@@ -104,15 +118,16 @@ pub fn extraction_schema() -> Value {
             },
             "relations": {
                 "type": "array",
+                "maxItems": 5,
                 "description": "How your claims relate to the known propositions listed under POTENTIAL_CONFLICTS (by their [id]). Empty when none do.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "my_claim": {"type": "string", "description": "The exact text of one of your claims above."},
-                        "other_claim_id": {"type": "string", "description": "The [id] of a known proposition under POTENTIAL_CONFLICTS. No other id is valid."},
+                        "my_claim": {"type": "string", "maxLength": CLAIM_MAX, "description": "The exact text of one of your claims above."},
+                        "other_claim_id": {"type": "string", "maxLength": 80, "description": "The [id] of a known proposition under POTENTIAL_CONFLICTS. No other id is valid."},
                         "kind": {"type": "string", "enum": ["disputes", "supersedes"], "description": "disputes: the two cannot both be true. supersedes: yours is a newer state of the same matter that replaces it (a status changed, a figure was updated, a decision reversed), so the old one was true but no longer is."},
                         "strength": {"type": "number", "description": "Confidence in [0, 1]."},
-                        "reason": {"type": "string", "description": "One line."}
+                        "reason": {"type": "string", "maxLength": 200, "description": "One line."}
                     },
                     "required": ["my_claim", "other_claim_id", "kind", "strength", "reason"]
                 }
@@ -372,6 +387,12 @@ impl Engine {
                         outcome.skipped_suppressed += 1;
                     }
                 }
+                Err(e) if crate::traits::is_yield(&e.to_string()) => {
+                    tracing::debug!("drain_extraction: stopped at chunk {} ({e})", chunk.chunk_id);
+                    outcome.attempted -= 1;
+                    outcome.yielded = true;
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!(
                         "drain_extraction: chunk {} failed ({e}); stays pending, backoff started",
@@ -567,7 +588,7 @@ impl Engine {
         // one supports that proposition instead of becoming a second,
         // single-source one -- confirmed by the extraction model, because a
         // near-identical sentence can also be its negation.
-        let claim_vectors = self.consolidate_claims(&mut claims).await;
+        let claim_vectors = self.consolidate_claims(&mut claims).await?;
 
         // Claim-level relations (4.4): only against claims listed in this
         // prompt, and only from one of this chunk's own claims.
@@ -751,8 +772,13 @@ impl Engine {
     /// that stay new: `(node_id, space, vector)`. Candidates are existing
     /// claims at `claim_merge_cosine` or above in the same space; one
     /// extraction-model call confirms which are the same claim (a negation
-    /// can sit just as close). Any failure leaves every claim as it was.
-    async fn consolidate_claims(&self, claims: &mut [ValidClaim]) -> Vec<(String, String, Vec<f32>)> {
+    /// can sit just as close). Any failure leaves every claim as it was, except
+    /// that a call the host stopped (`traits::is_yield`) is an error: the chunk
+    /// waits, and the batch ends instead of starting on the next one.
+    async fn consolidate_claims(
+        &self,
+        claims: &mut [ValidClaim],
+    ) -> Result<Vec<(String, String, Vec<f32>)>> {
         let mut out = Vec::new();
         let mut candidates: Vec<(usize, String, String)> = Vec::new(); // (claim index, node, text)
         let mut known: std::collections::HashMap<String, Vec<(String, Vec<f32>)>> = Default::default();
@@ -781,7 +807,7 @@ impl Engine {
             out.push((c.node_id.clone(), tag, v));
         }
         if candidates.is_empty() {
-            return out;
+            return Ok(out);
         }
         let pairs: Vec<String> = candidates
             .iter()
@@ -794,19 +820,20 @@ impl Engine {
         ];
         let schema = json!({
             "type": "object",
-            "properties": {"same": {"type": "array", "items": {"type": "object",
+            "properties": {"same": {"type": "array", "maxItems": candidates.len(), "items": {"type": "object",
                 "properties": {"pair": {"type": "integer"}, "same": {"type": "boolean"}},
                 "required": ["pair", "same"]}}},
             "required": ["same"]
         });
         let verdict = {
             let Ok(_permit) = self.extraction_semaphore.clone().acquire_owned().await else {
-                return out;
+                return Ok(out);
             };
             let budget = std::time::Duration::from_secs(self.config.extraction.timeout_s);
             match tokio::time::timeout(budget, self.chat.structured_chat(prompt, &schema)).await {
                 Ok(Ok(v)) => v,
-                _ => return out,
+                Ok(Err(e)) if crate::traits::is_yield(&e) => return Err(Error::Chat(e)),
+                _ => return Ok(out),
             }
         };
         let same: HashSet<usize> = verdict
@@ -823,7 +850,7 @@ impl Engine {
                 out.retain(|(n, _, _)| *n != old);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Local Neighborhood Probe (plan §3.5): never a full-DB scan — one

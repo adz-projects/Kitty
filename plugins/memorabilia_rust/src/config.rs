@@ -665,10 +665,13 @@ fn default_extraction_timeout_s() -> u64 {
     // `pending` with zero propositions produced. 60s was still too tight in
     // practice: extraction runs in the background on whichever model the
     // chain picks, and a long chunk on a busy provider or the CPU fallback
-    // timed out at 60s again and again. 300s matches the summarizer chain's
-    // own wall-clock cap (`SUMMARIZER_OVERALL_TIMEOUT`), so the chain, not
-    // this budget, decides when a call has failed.
-    300
+    // timed out at 60s again and again. At 300s, the limit the chain gives
+    // *each* of its legs, a slow local model used up the whole budget: its
+    // answer was thrown away seconds before it was done, and the provider was
+    // never asked. This is only a guard against a call that hangs, so it
+    // outlasts the chain: a wait for the local model, 300s for its answer,
+    // then 300s on a provider.
+    1200
 }
 fn default_extraction_retry_backoff_s() -> u64 {
     60

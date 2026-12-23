@@ -14,13 +14,19 @@ use crate::storage::apps::AppIdentity;
 
 use super::AppState;
 
-/// `GET` → `{summarizer_model | null}` (`null` = `local`).
+/// `GET` → `{summarizer_model | null, local_run | null}`: the choice (`null` =
+/// `local`), and what the local summarizer last ran on (`crate::llama::Status`;
+/// `null` until it has run).
 pub async fn get(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<AppIdentity>,
 ) -> Response {
     match summarizer_model::get_stored(&state.db, &identity.app_id).await {
-        Ok(choice) => Json(json!({ "summarizer_model": choice })).into_response(),
+        Ok(choice) => Json(json!({
+            "summarizer_model": choice,
+            "local_run": crate::llama::status(),
+        }))
+        .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     }
 }

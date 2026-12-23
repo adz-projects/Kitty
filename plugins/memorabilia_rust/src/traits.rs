@@ -26,6 +26,14 @@ pub trait StructuredChat: Send + Sync {
     ) -> Result<Value, String>;
 }
 
+/// Whether an error from [`StructuredChat`] means the host stopped the call to
+/// make way for something else (the user came back to the machine, a chat
+/// needed the model's slot) rather than that it failed. The work is then left
+/// as it was, to be picked up by a later pass, and the pass in hand ends.
+pub fn is_yield(error: &str) -> bool {
+    error.contains("yielded")
+}
+
 /// A mock `StructuredChat` for tests that returns a canned response.
 pub struct MockChat {
     pub response: Value,

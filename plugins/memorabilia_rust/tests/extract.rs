@@ -205,7 +205,8 @@ async fn pending_chunk_is_invisible_until_extraction_succeeds() {
             failed: 0,
             skipped_suppressed: 0,
             propositions_written: 1,
-            disputes_opened: 0
+            disputes_opened: 0,
+            yielded: false
         }
     );
 
@@ -325,6 +326,34 @@ async fn failure_stays_pending_and_retries_after_backoff() {
     assert_eq!(chat.calls.load(Ordering::SeqCst), 2);
     let chunk = engine.db.get_chunk(&chunk_id).await.unwrap().unwrap();
     assert_eq!(chunk.extraction_status, "done");
+    assert_eq!(chunk.extraction_error_at, None);
+}
+
+/// A chat whose host stops every call, counting them.
+struct YieldingChat(AtomicUsize);
+
+#[async_trait]
+impl StructuredChat for YieldingChat {
+    async fn structured_chat(&self, _: Vec<Value>, _: &Value) -> Result<Value, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("the local model yielded to the user, who is back".into())
+    }
+}
+
+#[tokio::test]
+async fn a_yielded_call_ends_the_drain_and_is_not_a_failure() {
+    let chat = Arc::new(YieldingChat(AtomicUsize::new(0)));
+    let engine = build_engine(Config::default(), chat.clone()).await;
+    let text = "rust uses the option type instead of null pointers";
+    engine.ingest(&doc(text, "docs.rust-lang.org")).await;
+    engine.ingest(&doc("the borrow checker rejects aliased mutable references", "blog.example")).await;
+
+    let out = engine.drain_extraction(T0).await;
+    assert_eq!(out, DrainOutcome { yielded: true, ..Default::default() });
+    assert_eq!(chat.0.load(Ordering::SeqCst), 1, "went on to the next chunk");
+    // Ready again at once: no backoff was started.
+    let chunk = engine.db.get_chunk(&chunk_id_of(text)).await.unwrap().unwrap();
+    assert_eq!(chunk.extraction_status, "pending");
     assert_eq!(chunk.extraction_error_at, None);
 }
 

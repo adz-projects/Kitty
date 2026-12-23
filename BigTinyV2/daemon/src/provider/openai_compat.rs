@@ -121,6 +121,9 @@ pub struct OpenAICompatibleProvider {
     direct_probe: Arc<dashmap::DashMap<String, (bool, Instant)>>,
     /// Set once the service has refused reasoning sent back to it.
     reasoning_refused: AtomicBool,
+    /// Whether the server's own chat template keeps earlier reasoning
+    /// (`reasoning_echo::template_keeps`), asked at the first request.
+    template_keeps_reasoning: tokio::sync::OnceCell<bool>,
     /// SSE idle-read timeout — if no bytes arrive for this long, the stream
     /// is terminated with a transient error (see `parse_openai_sse`). Per
     /// provider, from the config blob's `idle_timeout_secs`, default 120s.
@@ -285,6 +288,7 @@ impl OpenAICompatibleProvider {
             tailscale,
             direct_probe: Arc::new(dashmap::DashMap::new()),
             reasoning_refused: AtomicBool::new(false),
+            template_keeps_reasoning: tokio::sync::OnceCell::new(),
             idle_timeout,
         }
     }
@@ -478,18 +482,52 @@ impl OpenAICompatibleProvider {
             .collect()
     }
 
-    /// Whether plain reasoning text is sent back to this service.
-    fn echoes_plain_reasoning(&self, model: &str) -> bool {
+    /// Whether plain reasoning text is sent back to this service. In a chat
+    /// (`SamplingParams::own_reasoning`) a server the user runs is asked once
+    /// for its chat template.
+    async fn echoes_plain_reasoning(&self, model: &str, own_reasoning: bool) -> bool {
         let hosted = self
             .config
             .hosted
             .unwrap_or_else(|| crate::network::is_hosted_endpoint(&self.config.base_url));
-        reasoning_echo::wants_plain(
+        if reasoning_echo::wants_plain(
             &self.config.provider_type,
             model,
             hosted,
             self.config.echo_reasoning,
-        )
+        ) {
+            return true;
+        }
+        if hosted || !own_reasoning || self.config.echo_reasoning.is_some() {
+            return false;
+        }
+        *self
+            .template_keeps_reasoning
+            .get_or_init(|| self.ask_template_keeps_reasoning())
+            .await
+    }
+
+    /// llama.cpp's server, and those that copy it, report the loaded model's
+    /// chat template at `/props`, beside `/v1`. Any other answer means no.
+    async fn ask_template_keeps_reasoning(&self) -> bool {
+        let root = api_root(&self.config.base_url);
+        let root = root.rsplit_once('/').map_or(root.as_str(), |(r, _)| r);
+        let reply = self
+            .client
+            .get(format!("{root}/props"))
+            .header("Authorization", format!("Bearer {}", self.config.api_key))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+        let Ok(reply) = reply.and_then(reqwest::Response::error_for_status) else {
+            return false;
+        };
+        let props: Value = reply.json().await.unwrap_or_default();
+        let keeps = props["chat_template"]
+            .as_str()
+            .is_some_and(reasoning_echo::template_keeps);
+        tracing::info!(provider = %self.provider_id, keeps, "asked the server's chat template");
+        keeps
     }
 
     /// Send, waiting only so long for the response to start (see
@@ -668,7 +706,9 @@ impl Provider for OpenAICompatibleProvider {
         // as JSON strings — normalize before serializing the body.
         let mut messages = Self::stringify_tool_call_arguments(messages);
         let openrouter = self.config.provider_type == "openrouter";
-        let echo = self.echoes_plain_reasoning(&model);
+        let echo = self
+            .echoes_plain_reasoning(&model, sampling.own_reasoning)
+            .await;
         let echoed = reasoning_echo::apply_openai(
             &mut messages,
             openrouter && self.config.echo_reasoning != Some(false),
@@ -2342,6 +2382,85 @@ mod sse_tests {
         let _: Vec<Delta> = stream.collect().await;
 
         mock.assert_async().await;
+    }
+
+    /// The user's own server gets a reply's reasoning back only when the chat
+    /// template it reports keeps it, and is asked once.
+    #[tokio::test]
+    async fn a_server_that_keeps_reasoning_gets_it_back() {
+        for (template, kept) in [
+            ("{{ msg['reasoning_content'] }}", true),
+            (
+                "{% if i > ns.last_query_index %}{{ m.reasoning_content }}",
+                false,
+            ),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let props = server
+                .mock("GET", "/props")
+                .with_body(serde_json::json!({ "chat_template": template }).to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let seen = bodies.clone();
+            server
+                .mock("POST", "/v1/chat/completions")
+                .with_header("content-type", "text/event-stream")
+                .with_body_from_request(move |req| {
+                    let body = serde_json::from_str(&req.utf8_lossy_body().unwrap()).unwrap();
+                    seen.lock().unwrap().push(body);
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"why\"}}]}\n\ndata: [DONE]\n\n".to_vec()
+                })
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            let provider = OpenAICompatibleProvider::new(
+                "test",
+                crate::config::ProviderConfig {
+                    provider_type: "custom_openai".into(),
+                    base_url: format!("{}/v1", server.url()),
+                    ..Default::default()
+                },
+                Arc::new(TailscaleClient::new()),
+            );
+            let chat = SamplingParams {
+                own_reasoning: true,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let messages = vec![
+                    serde_json::json!({"role": "user", "content": "hi"}),
+                    serde_json::json!({"role": "assistant", "content": "yes",
+                        reasoning_echo::WIRE_KEY: [{"type": "plain_reasoning", "field": "reasoning_content", "text": "because"}]}),
+                    serde_json::json!({"role": "user", "content": "go on"}),
+                ];
+                let stream = provider
+                    .chat_completion(
+                        messages,
+                        None,
+                        chat.clone(),
+                        None,
+                        None,
+                        SchemaDirective::None,
+                    )
+                    .await
+                    .unwrap();
+                let _: Vec<Delta> = stream.collect().await;
+            }
+            props.assert_async().await;
+            assert_eq!(
+                provider.echoes_plain_reasoning("m", true).await,
+                kept,
+                "{template}"
+            );
+            let run = provider.echoes_plain_reasoning("m", false).await;
+            assert!(!run, "never in a cartridge run");
+            if kept {
+                let bodies = bodies.lock().unwrap();
+                assert_eq!(bodies[1]["messages"][1]["reasoning_content"], "because");
+            }
+        }
     }
 
     /// The hosted shape goes on the wire verbatim — `provider::schema`

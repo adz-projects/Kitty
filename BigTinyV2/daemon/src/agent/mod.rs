@@ -16,9 +16,11 @@ pub mod memory;
 pub mod office_notes;
 pub mod orchestrator;
 pub mod reasoning_models;
+pub mod repeats;
 pub mod sandbox;
 pub mod subagent_pick;
 pub mod summarizer_chain;
+pub mod title;
 pub mod tokens;
 pub mod tool_gate;
 pub mod types;
@@ -252,7 +254,7 @@ impl Agent {
             // Nobody follows this chat's turn stream: the app stream is the
             // title's only reader.
             let (tx, _unread) = mpsc::unbounded_channel();
-            loop_::derive_and_set_title(
+            title::derive_and_set_title(
                 &pool,
                 &session_id,
                 &summarizer,

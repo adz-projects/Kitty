@@ -127,6 +127,11 @@ impl PathwayServer {
         if obs.is_empty() {
             return json!({"status": "ok", "message": "empty_observation"}).to_string();
         }
+        if crate::privacy::has_identifier(&obs) {
+            return json!({"status": "ok", "message": "not recorded: memory keeps no email \
+                addresses, usernames, passwords or phone, account or ID numbers"})
+            .to_string();
+        }
         let session_id = self.session_scope(req.session_id.as_deref());
         if self.engine.is_paused(session_id).await.unwrap_or(false) {
             return json!({"status": "ok", "message": "memory is paused"}).to_string();

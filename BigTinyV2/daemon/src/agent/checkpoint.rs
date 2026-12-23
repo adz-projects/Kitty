@@ -337,10 +337,21 @@ pub fn pages_in_call(tool: &str, args: &serde_json::Value) -> u32 {
 }
 
 /// The checkpoint message: the turn's facts, advice that follows from them,
-/// and the request to summarize and ask for more steps.
-pub fn message_at(step: i64, pages_read: u32, outputs: &OutputsWatch, gate_pages: u32) -> String {
+/// and the two ways on: answer now, or summarize and ask for more steps.
+///
+/// `searches` is the turn's searches of any server (`Repeats::searches_line`).
+pub fn message_at(
+    step: i64,
+    pages_read: u32,
+    searches: Option<&str>,
+    outputs: &OutputsWatch,
+    gate_pages: u32,
+) -> String {
     let mut lines = vec![format!("[System: Checkpoint after {step} steps.")];
     lines.push(format!("- Web pages read this turn: {pages_read}."));
+    if let Some(s) = searches {
+        lines.push(format!("- {s}"));
+    }
     if outputs.dir.is_some() {
         if outputs.is_empty() {
             lines.push("- Saved in outputs/: nothing yet.".to_string());
@@ -372,7 +383,8 @@ pub fn message_at(step: i64, pages_read: u32, outputs: &OutputsWatch, gate_pages
         }
     }
     lines.push(
-        "Summarize your progress in two or three lines, say what remains, and call \
+        "If you have what you need, give your final answer now. If something is missing, \
+         summarize your progress in two or three lines, say what remains, and call \
          request_more_steps to continue.]"
             .to_string(),
     );
@@ -381,7 +393,7 @@ pub fn message_at(step: i64, pages_read: u32, outputs: &OutputsWatch, gate_pages
 
 /// The checkpoint message using the default `RESEARCH_GATE_PAGES` threshold.
 pub fn message(step: i64, pages_read: u32, outputs: &OutputsWatch) -> String {
-    message_at(step, pages_read, outputs, RESEARCH_GATE_PAGES)
+    message_at(step, pages_read, None, outputs, RESEARCH_GATE_PAGES)
 }
 
 #[cfg(test)]

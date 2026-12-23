@@ -454,7 +454,9 @@ async fn asking_for_a_fact_check_runs_the_tool_variant_under_its_cap() {
         {
             text_sse("Checked memo.")
         } else {
-            tool_calls_sse("lean_web_search", 7)
+            // Past the count at which an ordinary chat gets a line of facts
+            // (`agent::repeats`): a run gets its results as they are.
+            tool_calls_sse("lean_web_search", 45)
         }
     })
     .await;
@@ -485,10 +487,10 @@ async fn asking_for_a_fact_check_runs_the_tool_variant_under_its_cap() {
         .collect();
     let refusal = "Tool lean_web_search was denied by the user: Tool-call budget reached (5/5). \
                    Stop searching and complete your response now using the evidence already retrieved.";
-    assert_eq!(results.len(), 7);
+    assert_eq!(results.len(), 45);
     assert!(results[..5].iter().all(|r| r != refusal), "{results:?}");
     assert!(results[5..].iter().all(|r| r == refusal), "{results:?}");
-    assert_eq!(view["stages"][0]["tool_calls"], 7);
+    assert_eq!(view["stages"][0]["tool_calls"], 45);
 }
 
 #[tokio::test]

@@ -167,4 +167,12 @@ async fn a_cut_off_call_is_explained_and_its_text_is_not_kept() {
         !second.contains("a very long replac"),
         "the half-sent text went back: {second}"
     );
+
+    // The refused call is stored as failed, so a reopened chat shows it so.
+    let failed: Vec<Option<bool>> =
+        sqlx::query_scalar("SELECT tool_failed FROM messages WHERE role = 'tool'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failed, [Some(true)]);
 }

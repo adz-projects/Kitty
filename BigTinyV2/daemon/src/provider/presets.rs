@@ -36,6 +36,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             effort: None,
             no_tool_calls: false,
             session_key: None,
+            own_reasoning: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,
@@ -53,6 +54,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             effort: None,
             no_tool_calls: false,
             session_key: None,
+            own_reasoning: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,
@@ -72,6 +74,7 @@ pub fn resolve(name: &str) -> Option<SamplingParams> {
             effort: None,
             no_tool_calls: false,
             session_key: None,
+            own_reasoning: false,
             // Nor a reasoning budget: that is a per-run bound the agent
             // loop computes from the specialist's cap, not a provider setting.
             reasoning_max_tokens: None,

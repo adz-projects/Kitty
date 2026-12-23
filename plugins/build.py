@@ -6,6 +6,7 @@ name, so `tauri build` bundles it.
 Usage:
     python plugins/build.py                    # build every target
     python plugins/build.py <name>...          # build only the named target(s)
+    python plugins/build.py llama              # stage only the pinned llama.cpp server
     python plugins/build.py --verify-manifest  # check committed binaries match source
 
 Every target is Rust (`cargo build --release --locked`). The PyInstaller path
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -90,6 +92,42 @@ LITERT_LM_EMBED_WHEEL = {
         "litert_lm/dxcompiler.dll": "dxcompiler.dll",
         "litert_lm/dxil.dll": "dxil.dll",
     },
+}
+
+# llama.cpp's server, which the engine starts for the local summarizer
+# (`BigTinyV2/daemon/src/llama/`). The Vulkan build: one build for every maker's
+# graphics card, needing only its ordinary driver, with the CPU code for each
+# processor generation beside it. Pinned by hash; staged into
+# `src-tauri/resources/llama/`, which `tauri.conf.json` bundles.
+LLAMA_TAG = "b13638"
+LLAMA_ZIP = {
+    "url": (
+        f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/"
+        f"llama-{LLAMA_TAG}-bin-win-vulkan-x64.zip"
+    ),
+    "sha256": "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05",
+}
+# Only what the server loads: not the other tools, nor `ggml-rpc.dll`.
+LLAMA_FILES = [
+    "llama-server.exe",
+    "llama-server-impl.dll",
+    "llama-common.dll",
+    "llama.dll",
+    "mtmd.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu-*.dll",
+    "ggml-vulkan.dll",
+    "libomp.dll",
+    "LICENSE-LLVM-OpenMP",
+]
+# Microsoft's C++ runtime, which it is linked against and a clean Windows does
+# not have. Microsoft allows shipping these beside a program.
+LLAMA_CRT = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+# llama.cpp's own licence text, which the zip leaves out.
+LLAMA_LICENSE = {
+    "url": f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{LLAMA_TAG}/LICENSE",
+    "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
 }
 
 # name -> {dir, exe, features}. `exe` is the Cargo [[bin]] name and also the
@@ -211,9 +249,11 @@ def verify_manifest() -> int:
                 f"{name}: its source changed since the committed binary was built; "
                 f"rebuild it with `python plugins/build.py {name}` and commit the result"
             )
-    for res in sorted(RESOURCES_DIR.iterdir()):
+    if not (RESOURCES_DIR / "llama" / "llama-server.exe").exists():
+        problems.append("resources/llama is missing; stage it with `python plugins/build.py llama`")
+    for res in sorted(RESOURCES_DIR.rglob("*")):
         if res.is_file() and is_lfs_pointer(res):
-            problems.append(f"resources/{res.name} is a git-lfs pointer, not the file (run `git lfs pull`)")
+            problems.append(f"{res.relative_to(RESOURCES_DIR.parent).as_posix()} is a git-lfs pointer, not the file (run `git lfs pull`)")
     if problems:
         print("Bundled binaries are not in a shippable state:")
         for p in problems:
@@ -258,6 +298,7 @@ def build_target(name: str) -> None:
             shutil.copy2(src, RESOURCES_DIR / dll)
             print(f"-> {RESOURCES_DIR / dll}")
         stage_litert_lm_embed()
+        stage_llama()
 
     manifest = load_manifest()
     manifest[name] = source_hash(name)
@@ -300,6 +341,71 @@ def stage_litert_lm_embed() -> None:
     print(f"-> {dest}")
 
 
+def stage_llama() -> None:
+    """Fetch the pinned llama.cpp release and stage the server's files in
+    `resources/llama/`, with the C++ runtime they need. Skipped when what is
+    there already came from this release."""
+    import fnmatch
+    import io
+    import zipfile
+
+    dest = RESOURCES_DIR / "llama"
+    stamp = dest / "SOURCE"
+    pinned = f"llama.cpp {LLAMA_TAG} {LLAMA_ZIP['sha256']}"
+    if (
+        stamp.exists()
+        and stamp.read_text().strip() == pinned
+        and all((dest / f).exists() for f in LLAMA_CRT + ["LICENSE-llama.cpp"])
+        and not any(is_lfs_pointer(f) for f in dest.iterdir())
+    ):
+        print(f"-> {dest} (up to date)")
+        return
+    archive = fetch_pinned(LLAMA_ZIP)
+    licence = fetch_pinned(LLAMA_LICENSE)
+    crt = msvc_runtime_dir()
+    dest.mkdir(exist_ok=True)
+    # A file of an earlier release must not stay behind: ggml loads whatever
+    # `ggml-*.dll` it finds beside it.
+    for old in dest.iterdir():
+        old.unlink()
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        for pattern in LLAMA_FILES:
+            names = fnmatch.filter(z.namelist(), pattern)
+            if not names:
+                raise SystemExit(f"{pattern} is not in the llama.cpp {LLAMA_TAG} release")
+            for name in names:
+                (dest / name).write_bytes(z.read(name))
+    for dll in LLAMA_CRT:
+        shutil.copy2(crt / dll, dest / dll)
+    (dest / "LICENSE-llama.cpp").write_bytes(licence)
+    stamp.write_text(pinned + "\n", newline="\n")
+    print(f"-> {dest}")
+
+
+def fetch_pinned(spec: dict[str, str]) -> bytes:
+    import urllib.request
+
+    print(f"fetching {spec['url']}")
+    with urllib.request.urlopen(spec["url"]) as r:
+        data = r.read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != spec["sha256"]:
+        raise SystemExit(f"{spec['url']} hash mismatch: got {got}, pinned {spec['sha256']}")
+    return data
+
+
+def msvc_runtime_dir() -> Path:
+    """The newest redistributable x64 C++ runtime of an installed Visual Studio
+    or its Build Tools, which a Rust build on Windows needs anyway."""
+    found = []
+    for root in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = Path(os.environ.get(root, "")) / "Microsoft Visual Studio"
+        found += base.glob("*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT")
+    if not found:
+        raise SystemExit("no redistributable C++ runtime found; install the Visual Studio Build Tools")
+    return max(found, key=lambda d: [int(n) for n in re.findall(r"\d+", d.parent.parent.name)])
+
+
 def litert_prebuilt_dir(release_dir: Path) -> Path:
     """Where `litert-lm-rust` put the DLLs it downloaded for this build.
 
@@ -324,6 +430,9 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--verify-manifest"]:
         return verify_manifest()
+    if args == ["llama"]:
+        stage_llama()
+        return 0
     for name in args or list(TARGETS):
         build_target(name)
     print(f"\nDone. Binaries are in {BINARIES_DIR}; {MANIFEST.name} updated.")

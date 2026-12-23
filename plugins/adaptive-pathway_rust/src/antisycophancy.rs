@@ -63,24 +63,32 @@ pub fn unsure_due(exchange_count: i64) -> bool {
 /// Minimum exchanges between `[Fresh angle]` nudges in the same chat.
 pub const NOVELTY_COOLDOWN_TURNS: i64 = 3;
 
+/// Minimum exchanges before one chat is shown the same `[In tension]` pair
+/// again.
+pub const TENSION_COOLDOWN_TURNS: i64 = 10;
+
 /// `[In tension]`: two things the user has said or shown that pull in
 /// different directions, both put in front of the model instead of one
 /// quietly winning (contradictions used to just halve a belief's weight).
+/// It asks for a sentence only where the answer turns on it: told to "name the
+/// tension", models worked it into answers it had nothing to do with.
 pub fn tension_line(a: &str, b: &str) -> String {
     format!(
-        "Earlier: \"{a}\". Also: \"{b}\". Where this bears on your answer, name the tension \
-         and ask or test which holds rather than quietly assuming either."
+        "Earlier: \"{a}\". Also: \"{b}\". If this changes your answer, say so in a sentence. \
+         Otherwise do not mention it."
     )
 }
 
 /// `[Worth challenging]`: a view the user holds that bears on this turn.
 /// Not a correction and not a refusal to help: the strongest honest case
-/// against it, offered alongside the answer, so the user is not only ever
-/// shown arguments they already agree with.
+/// against it, where it would change the advice, so the user is not only ever
+/// shown arguments they already agree with. Within the answer: asked for
+/// "plainly labelled" every time, it became a section nobody wanted.
 pub fn challenge_line(stance: &str) -> String {
     format!(
-        "They lean toward: \"{stance}\". Answer their question directly AND present the strongest \
-         honest counter-argument or caveat to that view, plainly labelled."
+        "They lean toward: \"{stance}\". Answer their question directly. Where the strongest \
+         honest counter-argument to that view would change your advice, give it in a sentence or \
+         two within the answer, not as a section of its own; otherwise leave it out."
     )
 }
 

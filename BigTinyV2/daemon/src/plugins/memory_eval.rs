@@ -73,6 +73,13 @@ mod litert_recall {
                 eprintln!("memory_eval: a .tflite model needs KITTY_LITERT_LIB and KITTY_EMBED_TOKENIZER; skipping");
                 return None;
             };
+            #[cfg(not(feature = "litert-tflite"))]
+            {
+                let _ = (lib, tok);
+                eprintln!("memory_eval: a .tflite model needs --features litert-tflite; skipping");
+                return None;
+            }
+            #[cfg(feature = "litert-tflite")]
             Arc::new(crate::litert::LiteRtEmbedder::spawn(lib, model, tok))
         };
         Some((embedder, format!("litert:{stem}")))

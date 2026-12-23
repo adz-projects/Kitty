@@ -487,3 +487,53 @@ async fn worth_testing_is_shown_once_per_chat_and_again_on_a_regenerate() {
     assert!(!shown(engine.recall("s1", "second message").await), "not again in this chat");
     assert!(shown(engine.recall("s2", "another chat").await), "another chat gets its own test");
 }
+
+fn open_tension(id: &str, a: &str, b: &str) -> adaptive_pathway::store::contradictions::Contradiction {
+    adaptive_pathway::store::contradictions::Contradiction {
+        id: id.into(), belief_a: a.into(), belief_b: b.into(), status: "open".into(),
+        resolved_b: None, reason: Some("model_tension".into()), created_at: Utc::now(), resolved_at: None,
+    }
+}
+
+#[tokio::test]
+async fn a_tension_waits_between_showings_and_needs_a_view_or_preference() {
+    use adaptive_pathway::store::beliefs::BeliefKind;
+    let engine = PathwayEngine::open_in_memory(Config::default()).await.unwrap();
+    let mut stance = belief("st", "The user thinks remote work beats the office.", None, vec![1.0, 0.0]);
+    stance.kind = BeliefKind::Stance;
+    let office = belief("ot", "The user misses chatting with colleagues in person.", None, vec![0.7, 0.7]);
+    let bees = belief("be", "The user keeps bees.", None, vec![0.0, 1.0]);
+    for b in [&stance, &office, &bees] {
+        engine.db.insert_belief(b).await.unwrap();
+    }
+    // The older pair is two facts: never shown, and it does not hide the real one.
+    engine.db.insert_contradiction(&open_tension("c0", "ot", "be")).await.unwrap();
+    engine.db.insert_contradiction(&open_tension("c1", "st", "ot")).await.unwrap();
+
+    let mut shown = Vec::new();
+    for turn in 0..12 {
+        let text = engine.recall("s1", &format!("message {turn}")).await.unwrap();
+        let again = engine.recall("s1", &format!("message {turn}")).await.unwrap();
+        assert_eq!(text.contains("[In tension]"), again.contains("[In tension]"), "a regenerate");
+        assert!(!text.contains("name the tension"));
+        if text.contains("[In tension]") {
+            assert!(text.contains("remote work beats"), "{text}");
+            shown.push(turn);
+        }
+        engine.record_turn_end("s1").await;
+        engine.db.bump_exchange("s1").await.unwrap();
+    }
+    assert_eq!(shown, [0, 10]);
+    assert!(engine.recall("s2", "message 0").await.unwrap().contains("[In tension]"), "each chat its own wait");
+}
+
+#[tokio::test]
+async fn a_stored_identifier_stays_in_the_store_and_out_of_the_prompt() {
+    let engine = PathwayEngine::open_in_memory(Config::default()).await.unwrap();
+    engine.db.insert_belief(&belief("id", "The user's address is pat@example.com.", None, vec![1.0, 0.0])).await.unwrap();
+    assert!(engine.recall("s1", "").await.is_none());
+    engine.db.insert_belief(&belief("ok", "The user wants short replies.", None, vec![1.0, 0.0])).await.unwrap();
+    let text = engine.recall("s1", "").await.unwrap();
+    assert!(text.contains("short replies") && !text.contains('@'), "{text}");
+    assert_eq!(engine.db.list_beliefs(None).await.unwrap().len(), 2);
+}

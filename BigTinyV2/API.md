@@ -62,7 +62,7 @@ Never a silently wrong-shaped call.
 | `PATCH /api/chat/{id}` | rename |
 | `DELETE /api/chat/{id}` | 404 if it matched nothing; also forgets what the memory engines kept for that chat alone (2.5.0) |
 | `PATCH /api/chat/{id}/config` | shallow-merges metadata; see "Reasoning effort" below |
-| `GET /api/chat/{id}/history` | bare array; `?tool_call_id=` returns only that call's result row (2.5.0) |
+| `GET /api/chat/{id}/history` | bare array; a tool row stored since 3.1.2 has `tool_failed` (whether the call failed, however its text reads); `?tool_call_id=` returns only that call's result row (2.5.0) |
 | `POST /api/chat/{id}/send` | `{message, images?, debate?}`; SSE stream, below. `debate: {panel: [provider ids]}` arms a debate for this turn (2.7.0, see "Debates") |
 | `GET /api/chat/{id}/stream` | rejoin a turn in progress |
 | `POST /api/chat/{id}/fork` | the fork belongs to the forking app |
@@ -88,7 +88,8 @@ hour. A delegate cannot answer one: it refuses as for any approval.
 
 **Task plans.** An app that registers the in-process `plan` server
 (`transport: "in_process"`, command `plan`) gives its chats the `plan` tool:
-`{action: "set"|"done"|"revise"|"drop", steps?, step?}`. It never pauses for
+`{action: "set"|"done"|"revise"|"drop", steps?, step?, finding?}` (`finding`: what a
+`done` step settled, returned with the later steps). It never pauses for
 approval. The plan is stored in the session's `task_plan` metadata key, and
 the engine adds `[Plan i/n: step]` to a tool result at a turn's first tool
 step and after 4 calls without progress. Compaction stores one note per
@@ -650,7 +651,8 @@ OpenRouter's `usage.cost`), else its tokens at the provider config's `pricing`
 (`"catalog"`), else nothing is claimed.
 
 Two more optional provider config keys: `echo_reasoning` (send plain reasoning
-text back, or never) and `vision: false` (the model takes no images, so it is
+text back, or never; unset, a self-hosted server gets it when the chat template
+at its `/props` keeps it) and `vision: false` (the model takes no images, so it is
 not offered `lean_read_image`).
 
 ## Embeddings

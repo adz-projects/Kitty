@@ -385,7 +385,8 @@ async fn extraction_records_kinds_links_tensions_and_test_results() {
                  "provenance": "inferred_pattern", "layer": "context", "domain": "", "evidence": "",
                  "contradicts": "", "kind": "context",
                  "relates_to": [{"known_belief": "The user believes big tech firms act only for profit.",
-                                 "relation": "in_tension_with"}]}
+                                 "relation": "in_tension_with",
+                                 "conflict": "Advice on where to host: avoiding these firms and using them exclude each other."}]}
             ],
             "corrections": [], "test_results": [], "tone": "", "open_topics": []
         }),
@@ -718,4 +719,42 @@ async fn synthesis_consumes_only_cited_evidence_and_skips_an_unchanged_set() {
         "evidence_ids": ["c", "a"]
     }]}) };
     assert_eq!(learn::synthesize_staged_evidence(&engine, &panic_chat).await.unwrap(), 0);
+}
+
+/// Facts that are both true, a tension with no conflict named, and account
+/// details: none of them is learned as such.
+#[tokio::test]
+async fn two_facts_are_not_a_tension_and_identifiers_are_not_learned() {
+    let engine = PathwayEngine::open_in_memory(Config::default()).await.unwrap();
+    let host = host_pool().await;
+    let r1 = insert_message(&host, "s1", "user", "I keep bees and I also restore clocks.").await;
+    let obs = |statement: &str, kind: &str, relates: serde_json::Value| {
+        json!({"statement": statement, "provenance": "direct_statement", "layer": "context",
+               "domain": "", "evidence": "", "contradicts": "", "kind": kind, "relates_to": relates})
+    };
+    let tension = |known: &str, conflict: &str| {
+        json!([{"known_belief": known, "relation": "in_tension_with", "conflict": conflict}])
+    };
+    let chat = MockChat {
+        response: json!({
+            "observations": [
+                obs("Keeps bees in a rural garden.", "context", json!([])),
+                obs("Restores antique clocks for a living.", "context",
+                    tension("Keeps bees in a rural garden.", "Both take a lot of time on weekends.")),
+                obs("Prefers short answers.", "preference", tension("Keeps bees in a rural garden.", "")),
+                obs("The user's forum username is their address, pat@example.com.", "trait", json!([])),
+            ],
+            "corrections": [], "test_results": []
+        }),
+    };
+    learn::extract_and_record(&engine, &host, &chat,
+        LearnRequest { session_id: "s1", through_rowid: r1, given_chunk: None }, LearnTrigger::TurnEnd)
+        .await
+        .unwrap();
+    let beliefs = engine.db.list_beliefs(None).await.unwrap();
+    assert_eq!(beliefs.len(), 3, "{:?}", beliefs.iter().map(|b| &b.text).collect::<Vec<_>>());
+    assert!(beliefs.iter().all(|b| !b.text.contains('@')));
+    let ids: Vec<String> = beliefs.iter().map(|b| b.id.clone()).collect();
+    assert!(engine.db.open_tensions_for(&ids).await.unwrap().is_empty());
+    assert!(engine.db.links_among(&ids).await.unwrap().is_empty());
 }

@@ -93,6 +93,11 @@ async fn route_observation_inner(
     now: DateTime<Utc>,
     kind: BeliefKind,
 ) -> Result<Option<String>> {
+    // Never learned, whoever proposes it (see `privacy`).
+    if crate::privacy::has_identifier(statement) {
+        return Ok(None);
+    }
+    let evidence = evidence.filter(|e| !crate::privacy::has_identifier(e));
     // Guard against relearning a forgotten/suppressed statement (text-hash).
     let text_hash = text_hash(statement);
     if db.has_permanent_tombstone(&text_hash).await? {

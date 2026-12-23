@@ -67,8 +67,10 @@ change to the prompt has to respect.
 - **Reasoning goes back only to the model that wrote it, in place**
   (`provider/reasoning_echo.rs`, `messages.reasoning_blocks`): Claude's signed
   blocks, OpenRouter's `reasoning_details`, DeepSeek's `reasoning_content`. A
-  self-hosted server gets none unless `echo_reasoning` is set, since common
-  templates drop old reasoning and the prompt would change in its middle.
+  self-hosted server gets it when the chat template it reports at `/props`
+  keeps the reasoning of every earlier reply, asked once; many templates drop
+  it at each new message, which would change the prompt in its middle.
+  `echo_reasoning` overrides.
 - **The folder listing is kept with the session** (`workspace_snapshot`, for a
   day), so the first message after an engine restart starts with the same
   bytes, and a branch starts with its parent's.

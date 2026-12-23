@@ -34,6 +34,8 @@ pub struct BigTinyConfig {
     pub memorabilia: MemorabiliaConfig,
     #[serde(default)]
     pub litert: LiteRtConfig,
+    #[serde(default)]
+    pub llama: LlamaConfig,
 }
 
 /// In-process **LiteRT** engine config — the replacement for the retired
@@ -45,9 +47,9 @@ pub struct BigTinyConfig {
 pub struct LiteRtConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// The LiteRT runtime shared library: `libLiteRt.dll` (bundled beside the
-    /// daemon on Windows) or `libLiteRt.so` (APK `jniLibs` on Android). Loaded
-    /// at runtime via `Library::from_path`; empty = engine off.
+    /// The LiteRT runtime shared library a `.tflite` embedding model runs on
+    /// (feature `litert-tflite`): `libLiteRt.dll`, bundled beside the daemon
+    /// on Windows. Loaded at runtime via `Library::from_path`.
     #[serde(default)]
     pub lib_path: String,
     /// The embedding model (both platforms). A `.litertlm` bundle
@@ -65,10 +67,25 @@ pub struct LiteRtConfig {
     /// older runtime with an incompatible C API (`litert/lm_embedder.rs`).
     #[serde(default)]
     pub embed_lib_path: String,
-    /// Generative summarizer `.litertlm` (Windows only; Android offloads
-    /// compaction to the remote chat model). Empty = no local summarizer.
+    /// The older generative summarizer, a `.litertlm` (Windows only), used
+    /// until its `.gguf` successor is downloaded ([`LlamaConfig`]).
     #[serde(default)]
     pub summarizer_model_path: String,
+}
+
+/// The local summarizer on llama.cpp (`crate::llama`; Windows only). Paths are
+/// resolved by the host. Empty `server_path` or `model_path` = not configured.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LlamaConfig {
+    /// `llama-server.exe`, with its libraries beside it.
+    #[serde(default)]
+    pub server_path: String,
+    /// The model (`.gguf`).
+    #[serde(default)]
+    pub model_path: String,
+    /// The model's DFlash2 drafter; empty = run without one.
+    #[serde(default)]
+    pub draft_path: String,
 }
 
 /// Behavioral-memory engine config (`adaptive_pathway`). Empty/minimal keys

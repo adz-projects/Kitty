@@ -78,6 +78,17 @@ pub(crate) const SUMMARIZER_OVERALL_TIMEOUT: std::time::Duration =
 /// amount of the window for the reply (`compaction::SUMMARIZER_REPLY_RESERVE`).
 pub(crate) const SUMMARIZER_MAX_TOKENS: i32 = 4096;
 
+/// The error of a local call that stopped because the user came back. Both
+/// memory engines take an error saying "yielded" as "not now", not as a
+/// failure of the text they were working on (`traits::is_yield`).
+const YIELDED_TO_USER: &str = "the local model yielded to the user, who is back";
+
+/// How often a yielding call looks for the user.
+const RETURN_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Time since the last keyboard or mouse input, `None` when it is not known.
+type IdleClock = Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>;
+
 pub struct SummarizerChain {
     /// In-process local summarizer, when one is configured — the LiteRT-LM
     /// engine (`litert::LiteRtSummarizer`, Windows only). Implements
@@ -88,6 +99,8 @@ pub struct SummarizerChain {
     cfg: SummarizerConfig,
     /// The local summarizer's context window, when there is one.
     local_window: Option<i32>,
+    /// Whether the user is at the machine. Unknown unless the host set it.
+    idle: IdleClock,
 }
 
 /// Heuristic: did a provider reject our structured-output directive (HTTP 400,
@@ -122,7 +135,24 @@ impl SummarizerChain {
             router,
             cfg,
             local_window: None,
+            idle: Arc::new(|| None),
         }
+    }
+
+    /// Tell the chain how long the user has been away, so background work on
+    /// the local model stops when they return.
+    pub fn with_idle_clock(
+        mut self,
+        idle: impl Fn() -> Option<std::time::Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.idle = Arc::new(idle);
+        self
+    }
+
+    /// `Some(true)` when there was input in the last
+    /// [`USER_BACK`](crate::overnight::USER_BACK), `None` when unknown.
+    pub fn user_present(&self) -> Option<bool> {
+        (self.idle)().map(|i| i < crate::overnight::USER_BACK)
     }
 
     /// Record the local summarizer's context window, so a pass can size its
@@ -157,10 +187,50 @@ impl SummarizerChain {
         }
     }
 
+    /// [`Self::try_local`] for background work: a call begun while the user
+    /// was away is dropped when they return, which stops the generation
+    /// (`litert::summarizer`), and answers [`YIELDED_TO_USER`]. The local
+    /// model shares the GPU with everything on screen, and one call can run
+    /// for minutes. A call begun with the user present (*Process now*, no
+    /// schedule) was asked for as things are, and runs through.
+    async fn try_local_yielding(
+        &self,
+        messages: &[Value],
+        schema: &Value,
+    ) -> Result<Option<Value>, String> {
+        if self.local.is_none() {
+            return Ok(None);
+        }
+        if self.user_present() != Some(false) {
+            return Ok(self.try_local(messages, schema).await);
+        }
+        let back = async {
+            loop {
+                tokio::time::sleep(RETURN_POLL).await;
+                if self.user_present() == Some(true) {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            v = self.try_local(messages, schema) => Ok(v),
+            _ = back => Err(YIELDED_TO_USER.into()),
+        }
+    }
+
+    /// [`Self::local_only`] for work done while the user is away: `Err` when
+    /// it stopped because they came back.
+    pub async fn local_only_yielding(
+        &self,
+        messages: &[Value],
+        schema: &Value,
+    ) -> Result<Option<Value>, String> {
+        self.try_local_yielding(messages, schema).await
+    }
+
     /// The local model alone: `None` when there is none or it failed. For
     /// work that must not be billed to a provider when the local model is
-    /// busy or missing (a note written after every turn,
-    /// `exchange_notes::write_pending`).
+    /// busy or missing.
     pub async fn local_only(&self, messages: &[Value], schema: &Value) -> Option<Value> {
         self.try_local(messages, schema).await
     }
@@ -374,6 +444,24 @@ impl SummarizerChain {
             .await
     }
 
+    /// [`Self::local_then_provider`] for memory learning: the local call
+    /// yields to a returning user, and a yielded call is not sent to the
+    /// provider instead.
+    async fn learn_local_then_provider(
+        &self,
+        provider_id: Option<&str>,
+        model: Option<String>,
+        messages: Vec<Value>,
+        schema: &Value,
+        preemptible: bool,
+    ) -> Result<Value, String> {
+        if let Some(v) = self.try_local_yielding(&messages, schema).await? {
+            return Ok(v);
+        }
+        self.provider_leg(provider_id, model, messages, schema, preemptible)
+            .await
+    }
+
     /// [`Self::structured_chat_for_session_opts`]'s body: local first, then
     /// `provider_id`.
     async fn local_then_provider(
@@ -387,6 +475,19 @@ impl SummarizerChain {
         if let Some(v) = self.try_local(&messages, schema).await {
             return Ok(v);
         }
+        self.provider_leg(provider_id, model, messages, schema, preemptible)
+            .await
+    }
+
+    /// The provider half of [`Self::local_then_provider`].
+    async fn provider_leg(
+        &self,
+        provider_id: Option<&str>,
+        model: Option<String>,
+        messages: Vec<Value>,
+        schema: &Value,
+        preemptible: bool,
+    ) -> Result<Value, String> {
         if self.cfg.fallback == "off" {
             return Err("local summarizer unavailable and fallback is disabled".into());
         }
@@ -466,7 +567,7 @@ impl SummarizerChain {
     ) -> Result<Value, String> {
         match choice {
             LearningModel::Auto => {
-                self.local_then_provider(own_provider, own_model, messages, schema, preemptible)
+                self.learn_local_then_provider(own_provider, own_model, messages, schema, preemptible)
                     .await
             }
             LearningModel::Chat => {
@@ -481,8 +582,8 @@ impl SummarizerChain {
                         ),
                     }
                 }
-                self.try_local(&messages, schema)
-                    .await
+                self.try_local_yielding(&messages, schema)
+                    .await?
                     .ok_or_else(|| "chat provider failed and the helper model is unavailable".into())
             }
             LearningModel::Provider { provider_id, model } => {
@@ -496,7 +597,7 @@ impl SummarizerChain {
                             "memory learning on the chosen model '{provider_id}' failed ({e}); \
                              falling back to the helper model / chat provider"
                         );
-                        self.local_then_provider(own_provider, own_model, messages, schema, preemptible)
+                        self.learn_local_then_provider(own_provider, own_model, messages, schema, preemptible)
                             .await
                     }
                 }
@@ -920,6 +1021,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v, json!({"from": "chat"}));
+    }
+
+    /// A local model that never answers, and notices when its caller goes.
+    struct Endless(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl StructuredChat for Endless {
+        async fn structured_chat(&self, _: Vec<Value>, _: &Value) -> Result<Value, String> {
+            struct OnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for OnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _dropped = OnDrop(self.0.clone());
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn learning_on_the_local_model_stops_when_the_user_returns() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let began = tokio::time::Instant::now();
+        // Away for ten minutes; input arrives five seconds in.
+        let chain = SummarizerChain::new(
+            Some(Arc::new(Endless(dropped.clone()))),
+            Arc::new(ProviderRouter::new(crate::config::CacheConfig::default())),
+            SummarizerConfig::default(),
+        )
+        .with_idle_clock(move || {
+            Some(if began.elapsed() < std::time::Duration::from_secs(5) {
+                std::time::Duration::from_secs(600)
+            } else {
+                std::time::Duration::ZERO
+            })
+        });
+        let err = chain
+            .structured_chat_learning(&LearningModel::Auto, Some("chat"), None, vec![], &json!({}), true)
+            .await
+            .unwrap_err();
+        // Not handed to the provider, and both engines read it as "not now".
+        assert_eq!(err, YIELDED_TO_USER);
+        assert!(memorabilia::traits::is_yield(&err));
+        assert!(adaptive_pathway::traits::is_yield(&err));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "the local call was not dropped");
+        assert!(began.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    /// Work the user is waiting for, or started while they were there, is
+    /// not cut off because they are there.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_call_begun_with_the_user_present_runs_through() {
+        struct Slow;
+        #[async_trait::async_trait]
+        impl StructuredChat for Slow {
+            async fn structured_chat(&self, _: Vec<Value>, _: &Value) -> Result<Value, String> {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(json!({"ok": true}))
+            }
+        }
+        let chain = SummarizerChain::new(
+            Some(Arc::new(Slow)),
+            Arc::new(ProviderRouter::new(crate::config::CacheConfig::default())),
+            SummarizerConfig::default(),
+        )
+        .with_idle_clock(|| Some(std::time::Duration::ZERO));
+        let v = chain
+            .structured_chat_learning(&LearningModel::Auto, None, None, vec![], &json!({}), true)
+            .await;
+        assert_eq!(v, Ok(json!({"ok": true})));
     }
 
     /// #13: a runaway summarizer stream (output far past the 1024-token

@@ -14,6 +14,8 @@ pub mod hitl;
 pub mod import;
 #[cfg(feature = "litert-embed")]
 pub mod litert;
+pub mod llama;
+pub mod local_prompt;
 pub mod mcp;
 pub mod models;
 pub mod network;
@@ -30,6 +32,8 @@ pub mod server;
 pub mod specialists;
 pub mod tidy;
 pub mod storage;
+#[cfg(windows)]
+mod win_counters;
 
 use std::sync::Arc;
 
@@ -143,7 +147,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     };
 
     // Must run before anything below that might decrypt a stored value
-    // (`router.load_providers`, `mcp.connect_all`).
+    // (`router.load_providers`, `mcp.connect_at_start`).
     crypto::init(
         std::path::Path::new(&options.data_dir),
         options.encryption_key.as_deref(),
@@ -193,25 +197,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
             // `reembed_stale_beliefs` / memorabilia's `reembed_stale` migrate
             // the stored vectors into it.
             ap_config.embedding.ollama_model = format!("litert:{stem}");
-            let is_bundle = std::path::Path::new(&config.litert.embed_model_path)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("litertlm"));
-            embedder = Some(if is_bundle {
-                // A LiteRT-LM bundle carries its own tokenizer and pooling.
-                let lib = if config.litert.embed_lib_path.trim().is_empty() {
-                    default_litert_lm_embed_lib().to_string()
-                } else {
-                    config.litert.embed_lib_path.clone()
-                };
-                Arc::new(litert::LiteRtLmEmbedder::spawn(lib, config.litert.embed_model_path.clone()))
-                    as Arc<dyn adaptive_pathway::embed::SemanticEmbedder>
-            } else {
-                Arc::new(litert::LiteRtEmbedder::spawn(
-                    config.litert.lib_path.clone(),
-                    config.litert.embed_model_path.clone(),
-                    config.litert.tokenizer_path.clone(),
-                ))
-            });
+            embedder = Some(spawn_embedder(&config.litert));
             tracing::info!(
                 space = %ap_config.embedding.ollama_model,
                 "adaptive-pathway embeddings served in-process by LiteRT"
@@ -242,24 +228,37 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     // No in-process *chat* engine: local chat is not a product use case (the
     // retired llama.cpp `local` provider is gone). Chat always routes to a
     // configured remote provider; the only local roles are LiteRT embeddings
-    // (above) and, on Windows, LiteRT-LM compaction summarization (below).
+    // (above) and, on Windows, the local summarizer (below).
 
     let hitl = Arc::new(tokio::sync::Mutex::new(HITLManager::new(
         pool.clone(),
         config.hitl.clone(),
     )));
 
-    // §4.3's chain, first leg: the in-process summarizer, when one is
-    // configured. LiteRT-LM (Windows-only generative) is the only local leg;
-    // `None` = the chain goes straight to the session/router model (Android's
-    // path — no generative model on the phone).
-    #[allow(unused_mut)]
+    // §4.3's chain, first leg: the summarizer on this computer, when one is
+    // configured (Windows only): llama.cpp, or LiteRT-LM for an install whose
+    // older model has not been replaced yet. `None` = the chain goes straight
+    // to the session/router model (Android's path — no generative model on the
+    // phone).
     let mut local_summarizer: Option<
         Arc<dyn adaptive_pathway::traits::StructuredChat + Send + Sync>,
     > = None;
 
+    let llama = &config.llama;
+    if !llama.server_path.trim().is_empty() && !llama.model_path.trim().is_empty() {
+        let draft = llama.draft_path.trim();
+        local_summarizer = Some(Arc::new(llama::LlamaSummarizer::new(llama::Files {
+            server: llama.server_path.clone().into(),
+            model: llama.model_path.clone().into(),
+            draft: (!draft.is_empty()).then(|| draft.into()),
+        })));
+    }
+
     #[cfg(feature = "litert-embed")]
-    if config.litert.enabled && !config.litert.summarizer_model_path.trim().is_empty() {
+    if local_summarizer.is_none()
+        && config.litert.enabled
+        && !config.litert.summarizer_model_path.trim().is_empty()
+    {
         // The same LiteRT-LM runtime as the embedding bundle.
         let lib = if config.litert.embed_lib_path.trim().is_empty() {
             default_litert_lm_embed_lib().to_string()
@@ -272,15 +271,13 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
         }
     }
 
-    #[cfg(feature = "litert-embed")]
     let local_window = local_summarizer
         .is_some()
-        .then_some(litert::summarizer::LOCAL_WINDOW_TOKENS);
-    #[cfg(not(feature = "litert-embed"))]
-    let local_window: Option<i32> = None;
+        .then_some(local_prompt::LOCAL_WINDOW_TOKENS);
     let summarizer = Arc::new(
         SummarizerChain::new(local_summarizer, router.clone(), config.summarizer.clone())
-            .with_local_window(local_window),
+            .with_local_window(local_window)
+            .with_idle_clock(overnight::power::idle_for),
     );
 
     // One background sweep per *live* engine, owned by the host. V1 spawned a
@@ -352,7 +349,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     memorabilia.attach_overnight(overnight);
     orchestrator.attach_router(router.clone());
     mcp.attach_orchestrator(orchestrator.clone());
-    // Before `connect_all`, like the orchestrator attach above and for the
+    // Before `connect_at_start`, like the orchestrator attach above and for the
     // same reason: the `pathway` built-in resolves its engine at connect time.
     mcp.attach_plugins(plugins.clone());
     mcp.attach_memorabilia(memorabilia.clone());
@@ -363,11 +360,14 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     // failed at every boot with "no orchestrator is attached" and came back
     // only when the health watcher or a client's sync retried it later. Nothing
     // else connected here needs the agent, so deferring costs nothing.
-    mcp.connect_all().await; // isolated per-server failure, matches Python's connect_all
+    //
+    // Waits for the servers on this machine only: one unreachable remote
+    // server used to keep the engine from answering for 20 seconds or more.
+    let mcp_start = mcp.connect_at_start().await;
     // Supervisor: retires the tools of a server whose transport died and
     // brings enabled-but-down servers back with exponential backoff. Without
-    // it `connect_all` above is the only connect attempt for the whole
-    // process lifetime.
+    // it the start's connect above is the only attempt for the whole process
+    // lifetime.
     let mcp_health_watcher = mcp.clone().spawn_health_watcher();
     // A chat's downloads and saved searches are a cache: cleared once the
     // chat has been idle for a day (`sandbox::CHAT_CACHE_IDLE`).
@@ -616,6 +616,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
             // competing with it.
             scheduler.lock().await.stop().await;
             agent.shutdown().await;
+            mcp_start.abort();
             mcp_health_watcher.abort();
             chat_cache_sweeper.abort();
             mcp.disconnect_all().await;
@@ -646,6 +647,7 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     // signal landed) — the subsystems still need their teardown.
     scheduler.lock().await.stop().await;
     agent.shutdown().await;
+    mcp_start.abort();
     mcp_health_watcher.abort();
     chat_cache_sweeper.abort();
     mcp.disconnect_all().await;
@@ -655,6 +657,33 @@ pub async fn run(config: BigTinyConfig, options: RunOptions) -> Result<(), Daemo
     discovery::withdraw(std::path::Path::new(&options.data_dir), &instance_id).await;
 
     Ok(())
+}
+
+/// The embedder for the configured model: a LiteRT-LM bundle, which carries
+/// its own tokenizer and pooling, or (desktop only) an EmbeddingGemma 1
+/// `.tflite` with its tokenizer.
+#[cfg(feature = "litert-embed")]
+fn spawn_embedder(
+    cfg: &config::LiteRtConfig,
+) -> Arc<dyn adaptive_pathway::embed::SemanticEmbedder> {
+    let model = cfg.embed_model_path.clone();
+    #[cfg(feature = "litert-tflite")]
+    if !std::path::Path::new(&model)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("litertlm"))
+    {
+        return Arc::new(litert::LiteRtEmbedder::spawn(
+            cfg.lib_path.clone(),
+            model,
+            cfg.tokenizer_path.clone(),
+        ));
+    }
+    let lib = if cfg.embed_lib_path.trim().is_empty() {
+        default_litert_lm_embed_lib().to_string()
+    } else {
+        cfg.embed_lib_path.clone()
+    };
+    Arc::new(litert::LiteRtLmEmbedder::spawn(lib, model))
 }
 
 /// The LiteRT-LM embedding runtime's file name when the host gave no path:

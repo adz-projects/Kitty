@@ -7,8 +7,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::error::ProviderError;
-use crate::provider::schema::SchemaDirective;
 pub use crate::models::provider::{HealthStatus, ModelInfo};
+use crate::provider::schema::SchemaDirective;
 
 /// The call's cost as the service itself reported it, in 1e-8 dollars: a
 /// `Delta`'s usage holds whole numbers, and this reaches $21 a call.
@@ -127,6 +127,10 @@ pub struct SamplingParams {
     /// marks the request as one more will follow (worth a cache write). `None`
     /// on one-off calls such as titles.
     pub session_key: Option<String>,
+    /// A step of an ordinary chat, where a self-hosted server whose template
+    /// keeps earlier reasoning may be sent it (`reasoning_echo`). Never set in
+    /// a cartridge run, whose conditions were tested without it.
+    pub own_reasoning: bool,
 }
 
 /// A requested reasoning-effort level, provider-agnostic. Mapped to each
@@ -265,7 +269,10 @@ fn sanitize_body_for_user(body: &str) -> String {
     } else {
         format!(
             "{}…[truncated]",
-            trimmed.chars().take(MAX_USER_BODY_CHARS).collect::<String>()
+            trimmed
+                .chars()
+                .take(MAX_USER_BODY_CHARS)
+                .collect::<String>()
         )
     }
 }
@@ -294,7 +301,9 @@ pub async fn read_bounded_error_body(resp: reqwest::Response) -> String {
     };
     // A timeout here is fine — the partial body read so far is strictly better
     // than a turn hanging on an unresponsive error body.
-    tokio::time::timeout(ERROR_BODY_READ_TIMEOUT, read).await.ok();
+    tokio::time::timeout(ERROR_BODY_READ_TIMEOUT, read)
+        .await
+        .ok();
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -610,7 +619,11 @@ mod tests {
     /// rather than being swept up as a context overflow.
     #[test]
     fn an_unrelated_limit_error_is_not_context_exceeded() {
-        for body in ["rate limit exceeded", "request limit reached", "concurrency limit"] {
+        for body in [
+            "rate limit exceeded",
+            "request limit reached",
+            "concurrency limit",
+        ] {
             let err = classify_provider_error(429, body, None);
             assert!(
                 !matches!(err, ProviderError::ContextExceeded { .. }),
@@ -740,14 +753,12 @@ mod tests {
         assert!(classify_provider_error(500, "boom", None).is_retryable());
         assert!(classify_provider_error(429, "rate limited", None).is_retryable());
         assert!(classify_provider_error(503, "unavailable", None).is_retryable());
-        assert!(
-            ProviderError::Request {
-                user_message: "x".into(),
-                raw_message: "x".into(),
-                http_status: 0,
-            }
-            .is_retryable()
-        );
+        assert!(ProviderError::Request {
+            user_message: "x".into(),
+            raw_message: "x".into(),
+            http_status: 0,
+        }
+        .is_retryable());
     }
 
     #[test]
@@ -784,7 +795,10 @@ mod tests {
             classify_provider_error(401, "unauthorized", None).wire_type_tag(),
             Some("auth_failed")
         );
-        assert_eq!(classify_provider_error(500, "boom", None).wire_type_tag(), None);
+        assert_eq!(
+            classify_provider_error(500, "boom", None).wire_type_tag(),
+            None
+        );
         assert_eq!(
             ProviderError::Request {
                 user_message: "x".into(),
@@ -809,7 +823,10 @@ mod tests {
                 raw_message,
                 ..
             } => {
-                assert!(user_message.len() < 400, "user message must be capped: {user_message:?}");
+                assert!(
+                    user_message.len() < 400,
+                    "user message must be capped: {user_message:?}"
+                );
                 assert!(user_message.contains("truncated"));
                 assert_eq!(raw_message, huge, "raw_message keeps the full body");
             }
@@ -859,7 +876,10 @@ mod tests {
             .send()
             .await
             .expect_err("port 1 on loopback must be refused");
-        assert!(err.is_connect(), "expected a connect-level error, got {err}");
+        assert!(
+            err.is_connect(),
+            "expected a connect-level error, got {err}"
+        );
         match classify_transport_error(&err, "test".into()) {
             ProviderError::ConnectFailed { .. } => {}
             other => panic!("expected ConnectFailed, got {other:?}"),
@@ -891,7 +911,10 @@ mod tests {
             .await
             .expect_err("the stalled peer must time out");
         hold.abort();
-        assert!(err.is_timeout(), "expected a timeout-class error, got {err}");
+        assert!(
+            err.is_timeout(),
+            "expected a timeout-class error, got {err}"
+        );
         match classify_transport_error(&err, "test".into()) {
             ProviderError::Timeout { .. } => {}
             other => panic!("expected Timeout, got {other:?}"),

@@ -293,6 +293,7 @@ impl ProviderRouter {
             effort: None,
             no_tool_calls: false,
             session_key: None,
+            own_reasoning: false,
         };
         let resolved_sampling = sampling::resolve(
             &config.provider_type,

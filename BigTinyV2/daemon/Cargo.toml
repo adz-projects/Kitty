@@ -11,7 +11,7 @@
 
 [package]
 name = "bigtiny2_daemon"
-version = "3.1.0"
+version = "3.1.2"
 edition = "2021"
 
 [lib]
@@ -40,32 +40,31 @@ path = "src/bin/bigtiny_daemon.rs"
 test-support = []
 # In-process LiteRT engine (the sole local-inference runtime; the llama.cpp
 # `local-engine` it replaced is gone). `litert-embed` is the cross-platform
-# embedding half: EmbeddingGemma `.tflite` via `edgefirst-tflite` (pure
-# `libloading`, no native build — the real `libLiteRt.dll`/`.so` is loaded at
-# runtime with `Library::from_path`) + pure-Rust `tokenizers` (canonical Gemma
-# `tokenizer.json`; `default-features=false` keeps the C `onig`/C++ `esaxx`
-# backends out so it cross-compiles clean to Android). `litert-engine` adds the
-# Windows-only generative summarizer (`litert-lm-rust`, `.litertlm`).
-# `libloading` opens the LiteRT-LM embedding runtime for `.litertlm` embedding
-# bundles (EmbeddingGemma 2; `litert/lm_embedder.rs`).
-litert-embed = ["dep:edgefirst-tflite", "dep:tokenizers", "dep:libloading"]
-litert-engine = ["litert-embed", "dep:litert-lm-rust"]
+# embedding half: a `.litertlm` bundle (EmbeddingGemma 2) on the LiteRT-LM
+# runtime, opened at run time with `libloading` (`litert/lm_embedder.rs`); no
+# native build. All Android has. `litert-tflite` adds the EmbeddingGemma 1
+# `.tflite` for desktop installs that still use it: `edgefirst-tflite` on the
+# real `libLiteRt.dll`, and pure-Rust `tokenizers` for the canonical Gemma
+# `tokenizer.json`. `litert-engine` adds the Windows-only pieces on top
+# (`litert-lm-rust`, whose build supplies that DLL).
+litert-embed = ["dep:libloading"]
+litert-tflite = ["litert-embed", "dep:edgefirst-tflite", "dep:tokenizers"]
+litert-engine = ["litert-tflite", "dep:litert-lm-rust"]
 
 [dependencies]
 # LiteRT (TFLite) bindings for the embedding engine. No `vendored` feature: the
-# real runtime lib is loaded at runtime via `Library::from_path` (bundled
-# `libLiteRt.dll` on Windows / `libLiteRt.so` from the Play AAR on Android), so
-# this crate is pure `libloading` and cross-compiles with no native build.
+# real runtime lib is loaded at runtime via `Library::from_path` (the bundled
+# `libLiteRt.dll`), so this crate is pure `libloading`, with no native build.
 edgefirst-tflite = { version = "0.9", optional = true }
 # Pure-Rust tokenizer. `default-features = false` drops the C `onig` and C++
-# `esaxx` backends (both break the clean Android cross-compile); `fancy-regex`
+# `esaxx` backends; `fancy-regex`
 # is the pure-Rust regex backend. Encodes the canonical Gemma `tokenizer.json`
 # identically to the reference (verified against `sentencepiece.model`).
 tokenizers = { version = "0.22", default-features = false, features = [
     "fancy-regex",
 ], optional = true }
 # Opens the LiteRT-LM embedding runtime (`litert-lm-embed.dll` /
-# `liblitert-lm.so`) at run time. Already in the graph via `edgefirst-tflite`.
+# `liblitert-lm.so`) at run time.
 libloading = { version = "0.9", optional = true }
 axum = { version = "0.8", features = ["json", "macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -169,7 +168,7 @@ memorabilia = { path = "../../plugins/memorabilia_rust" }
 [target.'cfg(windows)'.dependencies]
 # DPAPI, to seal the at-rest key file (`crypto.rs`); idle time, AC power and
 # keep-awake for the overnight memory window (`overnight/power.rs`).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Performance", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse"] }
 # LiteRT-LM generative runtime for the local summarizer (`gemma-4-E2B-it.litertlm`).
 # Windows-only: Android offloads compaction to the remote chat model, so no
 # generative model runs on the phone. `download-native` (default) fetches the

@@ -131,8 +131,10 @@ fn defaults_match_plan_section2() {
     assert!(!c.extraction.model.is_empty());
     // Raised from the plan's 12s in 0.11.2 (the local Gemma-E2B extractor
     // timed out on every chunk), then from 60s in 1.0 (still timing out on
-    // long chunks); 300s matches the summarizer chain's own cap.
-    assert_eq!(c.extraction.timeout_s, 300);
+    // long chunks). It must outlast the summarizer chain, which gives the
+    // local model and then a provider 300s each: at 300s a slow local model
+    // used up the budget and the provider was never asked.
+    assert_eq!(c.extraction.timeout_s, 1200);
     assert_eq!(c.extraction.retry_backoff_s, 60);
     assert_eq!(c.extraction.max_concurrent, 1);
     assert_eq!(c.extraction.batch_size, 5);

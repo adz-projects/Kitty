@@ -41,6 +41,8 @@ impl Embedder for TaggedHash {
 /// confirming every pair.
 struct Scripted {
     by_source: HashMap<String, Value>,
+    /// Paraphrase checks still to be stopped by the host.
+    yields: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -53,6 +55,10 @@ impl StructuredChat for Scripted {
             .unwrap_or_default()
             .to_string();
         if user.contains("NEW: ") {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.yields.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err("the local model yielded to the user, who is back".into());
+            }
             let n = user.matches("NEW: ").count();
             let same: Vec<Value> = (0..n).map(|i| json!({"pair": i, "same": true})).collect();
             return Ok(json!({ "same": same }));
@@ -87,6 +93,11 @@ fn doc(content: &str, source: &str) -> IngestInput {
 }
 
 async fn engine(cfg: Config, script: Vec<(&str, Value)>) -> Engine {
+    engine_yielding(cfg, script, 0).await
+}
+
+/// [`engine`] whose first `yields` paraphrase checks are stopped by the host.
+async fn engine_yielding(cfg: Config, script: Vec<(&str, Value)>, yields: usize) -> Engine {
     let mut cfg = cfg;
     cfg.embedding_model = SPACE.into();
     cfg.conflict_probe_similarity_min = -1.0; // every other chunk is a probe neighbor
@@ -95,6 +106,7 @@ async fn engine(cfg: Config, script: Vec<(&str, Value)>) -> Engine {
     let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
     let chat = Arc::new(Scripted {
         by_source: script.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        yields: yields.into(),
     });
     let embedder = Arc::new(TaggedHash(HashEmbedder::new(cfg.embedding_dim)));
     Engine::new(cfg, db, chat, embedder, vectors)
@@ -189,6 +201,32 @@ async fn a_confirmed_paraphrase_supports_the_existing_claim() {
 }
 
 #[tokio::test]
+async fn a_yield_in_the_paraphrase_check_leaves_the_text_for_later() {
+    let a = "Solar panels lose about half a percent of efficiency each year";
+    let b = "Solar panels lose roughly half a percent of their efficiency every year";
+    let mut cfg = Config::default();
+    cfg.claim_merge_cosine = 0.3;
+    let e = engine_yielding(cfg, vec![
+        ("energy-a", json!({"propositions": [claim(a)], "relations": []})),
+        ("energy-b", json!({"propositions": [claim(b)], "relations": []})),
+    ], 1)
+    .await;
+    e.ingest(&doc("Solar panels lose about half a percent of efficiency each year of operation.", "energy-a")).await;
+    drain(&e).await;
+    e.ingest(&doc("Solar panels lose roughly half a percent of their efficiency every year, studies say.", "energy-b")).await;
+
+    let stopped = e.drain_extraction(T0).await;
+    assert!(stopped.yielded, "{stopped:?}");
+    assert_eq!((stopped.attempted, stopped.failed), (0, 0));
+    assert!(e.db.get_proposition(&node(b)).await.unwrap().is_none(), "nothing half-written");
+
+    // The next pass picks it up at once and merges it.
+    drain(&e).await;
+    assert!(e.db.get_proposition(&node(b)).await.unwrap().is_none());
+    assert_eq!(e.db.list_active_supporting_chunks(&node(a)).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn use_is_a_lookup_a_citation_or_the_claim_in_the_answer() {
     let c = "Tern 4.0 replaced its plugin API with a capability-based permission model";
     let e = engine(Config::default(), vec![("devblog", json!({"propositions": [claim(c)], "relations": []}))]).await;
@@ -263,6 +301,7 @@ async fn an_analogy_edge_brings_a_distant_claim_into_recall_with_its_reason() {
     let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
     let chat = Arc::new(AnalogyScript {
         extraction: Scripted {
+            yields: Default::default(),
             by_source: [
                 ("litnotes".to_string(), json!({"propositions": [claim(novel)], "relations": []})),
                 ("edstudy".to_string(), json!({"propositions": [claim(study)], "relations": []})),
@@ -325,6 +364,7 @@ async fn an_embedding_model_change_moves_chunks_and_claims_to_the_new_space() {
     db.init_vectors(cfg.embedding_dim).await.unwrap();
     let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
     let chat = Arc::new(Scripted {
+        yields: Default::default(),
         by_source: [
             ("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []})),
             ("xaistudy".to_string(), json!({"propositions": [claim(b)], "relations": []})),
@@ -369,6 +409,7 @@ async fn a_requested_migration_reports_an_estimate_and_moves_everything() {
     let vectors = Arc::new(SqliteVectorIndex::new(db.pool().clone()));
     let a = "Cognitive forcing functions reduce overreliance on AI advice";
     let chat = Arc::new(Scripted {
+        yields: Default::default(),
         by_source: [("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []}))]
             .into_iter()
             .collect(),
@@ -411,6 +452,7 @@ async fn a_migration_keeps_a_copy_of_the_store_as_it_was() {
     let cfg = Config { embedding_model: SPACE.into(), ..Config::default() };
     let a = "Cognitive forcing functions reduce overreliance on AI advice";
     let chat = Arc::new(Scripted {
+        yields: Default::default(),
         by_source: [("hcistudy".to_string(), json!({"propositions": [claim(a)], "relations": []}))]
             .into_iter()
             .collect(),

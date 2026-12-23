@@ -1391,6 +1391,7 @@ mod tests {
                 memory_block: None,
                 memory_trace: None,
                 reasoning_blocks: None,
+                tool_failed: None,
             },
             messages::MessageRow {
                 rowid: 0,
@@ -1409,6 +1410,7 @@ mod tests {
                 memory_block: None,
                 memory_trace: None,
                 reasoning_blocks: None,
+                tool_failed: None,
             },
         ];
         messages::save_messages(&pool, "msg-session-1", &msgs)

@@ -225,6 +225,15 @@ pub fn apply_env_overrides(config: &mut BigTinyConfig) {
     if let Ok(v) = std::env::var("BIGTINY_LITERT__SUMMARIZER_MODEL_PATH") {
         config.litert.summarizer_model_path = v;
     }
+    if let Ok(v) = std::env::var("BIGTINY_LLAMA__SERVER_PATH") {
+        config.llama.server_path = v;
+    }
+    if let Ok(v) = std::env::var("BIGTINY_LLAMA__MODEL_PATH") {
+        config.llama.model_path = v;
+    }
+    if let Ok(v) = std::env::var("BIGTINY_LLAMA__DRAFT_PATH") {
+        config.llama.draft_path = v;
+    }
 
     // Env overrides write the same fields `BigTinyConfig::load` sanitizes,
     // but bypassed the clamp — e.g. `..._MASK_HEAD_LINES=-5` reached the

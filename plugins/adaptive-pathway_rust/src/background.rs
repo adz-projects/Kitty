@@ -124,6 +124,7 @@ pub async fn idle_sweep_with<C: SessionChat>(
         .unwrap_or_default();
     backoff.retain(|_, failed_at| failed_at.elapsed() < LEARN_FAILURE_BACKOFF);
     let mut taken = 0usize;
+    let mut yielded = false;
     let batch = learn_batch.unwrap_or(IDLE_SWEEP_BATCH).max(1);
     for (session_id, max_rowid) in &ids {
         if taken >= batch {
@@ -163,6 +164,13 @@ pub async fn idle_sweep_with<C: SessionChat>(
             )
             .await
             {
+                if crate::traits::is_yield(&e.to_string()) {
+                    // Nothing is wrong with this session, and the next would
+                    // only take back what was just given up.
+                    tracing::debug!("pathway idle learn stopped at session {session_id}: {e}");
+                    yielded = true;
+                    break;
+                }
                 tracing::warn!("pathway idle learn failed for session {session_id}: {e}");
                 backoff.insert(session_id.clone(), Instant::now());
             }
@@ -171,7 +179,7 @@ pub async fn idle_sweep_with<C: SessionChat>(
             tracing::warn!("pathway consolidate failed for session {session_id}: {e}");
         }
     }
-    if learn_batch.is_some() {
+    if learn_batch.is_some() && !yielded {
         let synth_chat = chat.for_background().await;
         if let Err(e) = learn::synthesize_staged_evidence(engine, &synth_chat).await {
             tracing::warn!("pathway staged synthesis failed: {e}");

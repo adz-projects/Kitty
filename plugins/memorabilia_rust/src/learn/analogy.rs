@@ -29,6 +29,9 @@ use crate::store::{decode_embedding, encode_embedding};
 
 /// Claims abstracted per model call.
 const ABSTRACT_BATCH: usize = 16;
+/// Characters in one abstraction or reason. In the grammar, like the counts
+/// below, so a small model cannot run on until its output cap.
+const SENTENCE_MAX: usize = 400;
 
 /// What one analogy pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,8 +90,8 @@ impl Engine {
             ];
             let schema = json!({
                 "type": "object",
-                "properties": {"abstracts": {"type": "array", "items": {"type": "object",
-                    "properties": {"claim": {"type": "integer"}, "abstract": {"type": "string"}},
+                "properties": {"abstracts": {"type": "array", "maxItems": batch.len(), "items": {"type": "object",
+                    "properties": {"claim": {"type": "integer"}, "abstract": {"type": "string", "maxLength": SENTENCE_MAX}},
                     "required": ["claim", "abstract"]}}},
                 "required": ["abstracts"]
             });
@@ -229,8 +232,8 @@ impl Engine {
         ];
         let schema = json!({
             "type": "object",
-            "properties": {"pairs": {"type": "array", "items": {"type": "object",
-                "properties": {"pair": {"type": "integer"}, "analogous": {"type": "boolean"}, "why": {"type": "string"}},
+            "properties": {"pairs": {"type": "array", "maxItems": pairs.len(), "items": {"type": "object",
+                "properties": {"pair": {"type": "integer"}, "analogous": {"type": "boolean"}, "why": {"type": "string", "maxLength": SENTENCE_MAX}},
                 "required": ["pair", "analogous", "why"]}}},
             "required": ["pairs"]
         });
