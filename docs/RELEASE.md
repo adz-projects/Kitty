@@ -20,7 +20,7 @@ pnpm tauri build                           # release build + NSIS installer
 Every target is Rust (`cargo build --release`): `bigtiny` (the engine,
 `BigTinyV2/daemon`, which links both memory engines), `kitty-tools`,
 `kitty-web` and `kitty-wasm`. `plugins/build.py` owns the target-triple naming
-`externalBin` expects, stages the LiteRT DLLs, and writes a source hash per
+`externalBin` expects, stages the LiteRT and llama.cpp files, and writes a source hash per
 binary into `src-tauri/binaries/manifest.json`; `--verify-manifest` (also run
 in CI) fails when a committed binary is older than its source or is an LFS
 pointer.
@@ -54,9 +54,10 @@ single-instance lock are its own. To start from your settings, copy
 
 ### LiteRT runtime (the Windows daemon's local engine)
 
-The Windows daemon is built with `--features litert-engine` (embeddings +
-generative compaction summarization; there is **no llama.cpp** anymore — that
-whole cmake/Vulkan/glslc build surface is gone). Building and shipping it needs
+The Windows daemon is built with `--features litert-engine` (embeddings, and
+the summarizer of installs that have not downloaded its successor). llama.cpp,
+which runs the current summarizer, is **not built here**: `build.py` stages its
+published release (below), so there is no cmake/Vulkan/glslc toolchain. Building and shipping it needs
 two things beyond the ordinary `cargo build`:
 
 1. **Build the daemon with the feature** (its `build.rs` auto-copies
@@ -92,11 +93,17 @@ two things beyond the ordinary `cargo build`:
    - `libLiteRtWebGpuAccelerator.dll`
    - `libLiteRtTopKWebGpuSampler.dll`
    - `libwebgpu_dawn.dll`
-   - `litert-lm-embed.dll` (LiteRT-LM 0.19: EmbeddingGemma 2 and, since
-     1.3.0, the local summarizer; loaded at run time, nothing links it)
+   - `litert-lm-embed.dll` (LiteRT-LM 0.19: EmbeddingGemma 2, and the
+     previous summarizer models; loaded at run time, nothing links it)
    - `dxcompiler.dll`, `dxil.dll` (DirectX shader compilers its GPU backend
-     loads by bare name; without them the summarizer falls back to the CPU,
-     about five times slower)
+     loads by bare name; only the previous summarizer models use them)
+   - `llama/` (**llama.cpp's server**, 61 MB: the Windows Vulkan release,
+     pinned by tag and sha256 as `LLAMA_ZIP`, with one CPU library per
+     processor generation, Microsoft's C++ runtime copied from the installed
+     Build Tools, and both licence texts). `python plugins/build.py llama`
+     stages it alone. To move to a newer release, change the tag and the two
+     hashes, then run the live tests in `BigTinyV2/daemon/src/llama/live.rs`:
+     its arguments and its device listing are what the engine depends on.
 
    The summarizer's old runtime (`litert-lm.dll`,
    `libGemmaModelConstraintProvider.dll`) is no longer shipped.
@@ -128,9 +135,10 @@ proceed — this is expected, not a build failure.
    itself. The engine (`BigTinyV2/`) keeps its own 3.x versioning; bump it
    only for an engine change, and record a changed API contract in
    `docs/VERSIONS.md`.
-2. Re-verify the curated **LiteRT** repos/filenames in
+2. Re-verify the curated repos/filenames in
    `src/lib/curated_models.ts` still resolve on HuggingFace: EmbeddingGemma 2
-   `.litertlm` on both platforms, and `gemma-4-E2B-it.litertlm` for the Windows summarizer. A
+   `.litertlm` on both platforms, and for the Windows summarizer the LFM3 GGUF
+   and its drafter (`models::PINNED_MODELS`). A
    renamed repo or a moved license gate turns first run into a dead end.
    Android's `versionCode` follows the version automatically (the Tauri CLI
    derives it when it writes `gen/android/app/tauri.properties`); set
@@ -187,11 +195,10 @@ database (it refuses an existing one); Kitty itself no longer needs it.
 
 The Android build is now **much lighter than the llama.cpp era**: the local
 engine is LiteRT (`litert-embed` feature — embeddings only; no generative model
-runs on the phone), which is pure `libloading` + pure-Rust `tokenizers` with
-**no native build at all**. That removes every cmake / Ninja / Vulkan SDK /
+runs on the phone), which is pure `libloading` with **no native build at
+all**. That removes every cmake / Ninja / Vulkan SDK /
 `glslc` / SPIRV-Headers / MSVC-shell requirement the old llama.cpp cross-compile
-carried. The `libLiteRt.so` comes from the Google Maven AAR, not a source build
-(see below). What remains:
+carried. Its runtime is a prebuilt library (see below). What remains:
 
 ```powershell
 $ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.2.12479018"
@@ -204,17 +211,7 @@ $env:CARGO_TARGET_DIR  = "D:\kt-android"   # short path off the repo tree, on th
 cdylib for `aarch64-linux-android`. `cmake`/`ninja`/the Vulkan SDK are **no
 longer needed** for the Kitty build.
 
-**LiteRT `libLiteRt.so` (Android).** `app/build.gradle.kts` consumes the Google
-Maven AAR `com.google.ai.edge.litert:litert:2.1.4` as a **file-only**
-configuration (`litertAar`, `isTransitive = false`) and a `Copy` task
-(`extractLiteRtJni`, wired to `preBuild`) unzips `jni/**/libLiteRt.so` into a
-generated `jniLibs` dir that the `main` source set includes. AGP then merges it
-into the APK like our own `libkitty_lib.so`, and the Rust embedder loads it by
-name at runtime. The AAR is **not** put on the compile classpath
-(`implementation`): its Kotlin API metadata (2.3.0) is incompatible with the
-project's Kotlin 1.9 and breaks the Kotlin compile — we only want the `.so`.
-
-The LiteRT-LM embedding runtime (`liblitert-lm.so`) comes the same way from
+The LiteRT-LM embedding runtime (`liblitert-lm.so`) comes from
 Google's `litert-lm-api` Android wheel on PyPI: `fetchLiteRtLmWheel` downloads
 it pinned by sha256 and `extractLiteRtLmJni` unzips it into its own generated
 `jniLibs` dir. The EmbeddingGemma 2 bundle carries its own tokenizer. Android
@@ -230,11 +227,8 @@ pnpm tauri android build --apk --debug --target aarch64   # debug APK
 ```
 
 **`--target aarch64` is not optional.** Without it the CLI builds a *universal*
-APK — all four ABIs — and `armeabi-v7a` fails: `edgefirst-tflite-sys` does not
-compile for 32-bit (25 × `E0080` const-eval errors on pointer width). That ABI
-is not shipped anyway; D22 in `docs/ANDROID.md` pins `aarch64-linux-android` as
-the only v1 target. Verified 2026-08-21: the bare `--apk` form gets through the
-aarch64 work and then dies on armv7 after ~8 minutes.
+APK, all four ABIs, and D22 in `docs/ANDROID.md` pins `aarch64-linux-android`
+as the only one shipped (the LiteRT-LM runtime exists for no other here).
 
 **`plugins/build.py` is not part of this lane and must not be run for it.**
 There are no Android sidecars: `tauri.android.conf.json` clears

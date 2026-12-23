@@ -154,7 +154,7 @@ jobs:
       - name: clippy (daemon, LiteRT embeddings)
         if: matrix.crate == 'BigTinyV2/daemon'
         working-directory: ${{ matrix.crate }}
-        run: cargo clippy --locked --all-targets --features litert-embed -- -D warnings
+        run: cargo clippy --locked --all-targets --features litert-tflite -- -D warnings
       # Its tests build PDFs and workbooks to read.
       - uses: actions/setup-python@v5
         if: matrix.crate == 'plugins/kitty-tools'
@@ -226,7 +226,6 @@ jobs:
           local-cache: true
       - uses: dtolnay/rust-toolchain@stable
         with:
-          # arm64 only: `edgefirst-tflite-sys` does not compile 32-bit, and
           # arm64-v8a is the only ABI shipped.
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2

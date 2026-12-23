@@ -188,7 +188,7 @@ it has been tried against a live provider yet. How each part works is in
 | 3 | Done | The first message stays where it was sent until compaction folds it. |
 | 4 | Not started | |
 | 5 | Done | Windows come from the catalog for hosted models and from the server for self-hosted ones, for every setup and not only chatted ones. Settings says when a window is unknown. |
-| 6 | Done | Reasoning goes back to the model that wrote it. Off for self-hosted servers, whose cache it could break (`echo_reasoning`). |
+| 6 | Done | Reasoning goes back to the model that wrote it. Self-hosted servers get it since 1.7.2 when their chat template keeps it; for the rest it could break the cache (`echo_reasoning`). |
 | 7 | Done | Thinking works with tools on older Claude models, and the default reply limit is 16,384 tokens. |
 | 8 | Done | The hidden cap is gone; one setting holds for the whole turn. |
 | 9 | Done | At most 8 short passages with positions, rare words first, and only a message on a miss. |

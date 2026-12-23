@@ -12,6 +12,62 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.7.2 ↔ BigTiny 3.1.2: the local summarizer on llama.cpp, shorter turns
+
+API version unchanged (3); the tool plugins are **2.1.2**. 1.7.1 (engine 3.1.1,
+plugins 2.1.1) was a test build, never released. One new field: `GET /api/apps/me/summarizer-model` also
+returns `local_run` (`{mode, device, gpu_found}`, or null before the first run).
+Start-up settings `BIGTINY_LLAMA__SERVER_PATH`, `__MODEL_PATH`, `__DRAFT_PATH`.
+
+- **llama.cpp b13638**, the Windows Vulkan x64 release
+  (`plugins/build.py`, `LLAMA_ZIP`), run as `llama-server`.
+- **Models** (`models::PINNED_MODELS`): `LiquidAI/LFM3-1.7B-GGUF`
+  `LFM3-1.7B-QAD-Q4_0.gguf` (1,049,615,680 bytes) and
+  `LiquidAI/LFM3-1.7B-DFlash2-GGUF` `LFM3-1.7B-DFlash2-Q4_0.gguf` (231,948,000).
+- **Facts relied on.**
+  - `--list-devices -v` prints each device as `Vulkan1: NAME (4152 MiB, 3561 MiB
+    free)` and, in the log, `ggml_vulkan: 1 = NAME (DRIVER) | uma: 0 | …`, where
+    `uma: 1` is a chip that shares the computer's memory. The order is the
+    Vulkan loader's, often the integrated chip first, so a device is always
+    named with `-dev`.
+  - `-fit off` with `-ngl 99`: otherwise part of the model is quietly put on
+    the CPU to make it fit.
+  - Vulkan layers that other programs install can hide a laptop's second GPU:
+    the process runs with `VK_LOADER_LAYERS_DISABLE=~implicit~` and the AMD and
+    NVIDIA switchable-graphics layers disabled by name.
+  - The drafter gains most at `--spec-draft-n-max 4` (97 tok/s on a GTX 1650
+    Ti; 72 without it, 80–83 at Liquid's suggested 15).
+  - GPU memory: 2.3 GB with the drafter, 1.5 GB without.
+  - The free memory llama.cpp reports is Windows' budget for that one process,
+    nearly the whole card whatever else is using it, and a load over it pushes
+    the other program out. What is really unused comes from the `GPU Adapter
+    Memory` counter (`llama/gpu_memory.rs`).
+  - An Intel UHD of 2020 writes 12 tok/s alone and 3–4 with the drafter; the
+    CPU beside it, 21–23. A GPU step under 6 tok/s is passed over.
+- An AMD Radeon card runs it at about 90 tok/s.
+- **Not tested**: Intel Arc cards, and a Windows PC with no GPU driver.
+
+Also engine-side, no API change: tool servers are connected
+together at start-up and the engine is ready after the local ones or 5 s,
+whichever comes first; one that does not answer carries on in the background
+(`MCPManager::connect_at_start`), and a turn sent meanwhile waits for them at
+most until that same moment (`wait_for_start`). `.tflite` embedding moved to its
+own feature, `litert-tflite` (in `litert-engine`, not in Android's
+`litert-embed`): Android ships only `liblitert-lm.so`, from the `litert-lm-api`
+0.19.1 wheel, which needs no other library.
+
+**Its own reasoning back, on self-hosted servers too.** The engine asks a server
+the user runs for `/props` once and sends earlier reasoning back when the
+`chat_template` there keeps it, never in a cartridge run. About half the reasoning on a 50-call turn.
+
+**Less repeated text in long turns** (`docs/HARNESS_FOCUS_PLAN.md`, with the
+measurements), all additive: a tool row in `/history` has `tool_failed` (migration 046); `plan`
+takes `finding`; an automatic title is recorded as `auto_title` in the session's
+metadata and gets one second look; in an ordinary chat (never a cartridge run)
+an item a tool already returned this turn comes back shortened, marked
+`shown_above`. The pathway store gains `tension_shown` and closes recorded
+tensions between two facts (its migration 010).
+
 ## Kitty 1.7.0 ↔ BigTiny 3.1.0
 
 Same API (3), new fields only. The engine is **3.1.0**, the tool plugins
@@ -167,7 +223,7 @@ additive; API version stays 2:
 | jobs wait `pending` past `agent.max_jobs_per_app` (4); pending jobs resume after a restart | Not used by Kitty; Bacon's batch work |
 | `GET /api/admin/stats` | Diagnosis: memory, turns and jobs per app, provider queues, replay and embedding backlog |
 | replay kept 512 events / 4 MiB per turn, 10 minutes after the turn ends | `/stream` rejoin; `/history` is the record beyond it |
-| Windows memory ceiling (half of RAM, ≥ 4 GiB; `BIGTINYV2_MEMORY_LIMIT_MB`, `0` = off) and size-rotated `daemon.log` | A runaway engine exits instead of starving the machine |
+| Windows memory ceiling (half of RAM, or 10 GiB where that is more but within three quarters of RAM, ≥ 4 GiB; `BIGTINYV2_MEMORY_LIMIT_MB`, `0` = off) and size-rotated `daemon.log` | A runaway engine exits instead of starving the machine |
 
 Daemon **2.6.1** (Kitty 1.0.12): the builtin `researcher` specialist's
 `tool_allow` gains `lean_web_find_document`. No route changed; API version
@@ -593,9 +649,16 @@ to conform to. This is a behavioral contract, not styling:
   350-token truncation path.
 - Two sections exist to put views other than the user's in front of the model
   (Phase 3): `[In tension]` shows both sides of an open contradiction between
-  beliefs and asks which holds (contradictions used to just halve a belief's
-  weight, hiding the tension), and `[Worth challenging]` asks for the strongest
-  honest case against the top selected **stance** belief, never a preference.
+  beliefs (contradictions used to just halve a belief's weight, hiding the
+  tension), and `[Worth challenging]` gives the top selected **stance** belief,
+  never a preference, for the strongest honest case against it. Since 3.1.2
+  both ask for a sentence only where it would change the answer: told to "name
+  the tension" and to give the counter-argument "plainly labelled", models
+  added sections on beliefs that had nothing to do with the request. A tension
+  needs a stance or preference on one side, both sides relevant to the message,
+  and ten turns since the chat last saw it.
+- Beliefs holding an email address, username, password or phone, account or ID
+  number are neither learned nor recalled (`privacy.rs`).
   When Memorabilia holds a claim disputing that stance, the engine adds it as
   `[A documented counter-view]` with its citation. Truncation drops, in order:
   `[Check yourself]`, `[Worth testing this turn]`, `[Where I'm unsure]`,

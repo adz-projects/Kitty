@@ -1,5 +1,13 @@
 # Plan: LFM3-1.7B as the local summarizer
 
+> **The runtime below is superseded.** The same model now runs on llama.cpp
+> (`BigTinyV2/daemon/src/llama/`), from Liquid's own 4-bit GGUF with the DFlash2
+> drafter. On 12 real memory texts on the laptop of this document (GTX 1650 Ti):
+> LiteRT 17 tok/s and 957 s; llama.cpp 72 tok/s and 208 s; with the drafter 97
+> tok/s and 140 s; on the CPU 21 tok/s, and 26 with the drafter. A blind reading
+> of 10 of the texts preferred llama.cpp's answers 5 to 2, with 3 ties. Prompts,
+> schemas and limits (parts 1 and 3) are unchanged.
+
 Status: implemented in Kitty 1.3.0 / engine 2.11.0 (2026-11-29). Deviations
 are noted inline as **Done:** lines. Replaces `gemma-4-E2B-it.litertlm` as the
 default local model for compaction (and the other summarizer jobs: chat

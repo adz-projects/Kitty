@@ -25,9 +25,10 @@ is right.
   in-process engine restart (`bigtiny_embedded::stop_current` + `start`), and
   foreground health checks auto-reattach if the embedded daemon goes down.
 - **Memory**: Adaptive Pathway runs when the EmbeddingGemma 2 model is on disk
-  (or, on an install from before it, the EmbeddingGemma 1 `.tflite` and its
-  `tokenizer.json`) and the toggle is on;
-  switched per app without a restart. **Specialists are on, while Memorabilia is
+  and the toggle is on; switched per app without a restart. The app no longer
+  carries the EmbeddingGemma 1 runtime (12.5 MB; the engine's `litert-tflite`
+  feature, desktop only), so an install that only has the old model has memory
+  off until Settings → Helper Models downloads the new one. **Specialists are on, while Memorabilia is
   intentionally off on Android** — Memorabilia's Settings pane stays hidden and
   its MCP row stays disabled. No generative model runs on the phone; compaction
   uses the chat's own provider.
@@ -48,7 +49,23 @@ is right.
   tuned in Android's own Settings. Tapping one opens the chat it is about
   (through the same intent queue). Notification permission is asked before the
   first download or the first chat turn, whichever comes first — there is no
-  wizard permissions step (superseding §8.3).
+  wizard permissions step (superseding §8.3). A finished reply shows the chat's
+  name over the start of the reply (`working.rs::preview`), one notification a
+  chat; a chat named only after its first reply gets the name put on it then.
+  The ongoing "working" notification (`TurnService`) names the chat, or counts
+  several, and has a Stop button (`TurnStopReceiver` → a channel →
+  `turn_service::stop_everything`), which stops a turn, a cartridge run or a
+  scheduled run the way the chat's own Stop does.
+- **Picks up where it was left** (`lib/resume.ts`, `commands/resume.rs`): the
+  open chat and each chat's unsent text are kept in `resume.json`, so an app
+  Android closed reopens on the same chat with the same draft. A share or a
+  tapped notification wins over the last chat, a deliberate new chat stays new,
+  and attachments are not kept. The message box is there from the first frame;
+  only sending waits for the engine.
+- **Long chats** are built from their end: the newest 12 messages first, older
+  ones as they are scrolled to (`messageWindow.ts`), and messages off the
+  screen are not laid out (`content-visibility` on `.msg`). Find in chat
+  renders everything.
 - **Chat & Android integration**: incognito, Find in chat, "Allowed folders",
   chat rename/folders, ChatML/ZIP/backup export, custom CSS theme import,
   in-window specialist spectating, Camera/Photo Picker, voice dictation, and
@@ -58,20 +75,17 @@ is right.
 > **Two things below are superseded by later work and kept only as record.**
 > Read them through these corrections:
 >
-> 1. **There is no llama.cpp anywhere.** D1 and §9 are written against
+> 1. **There is no llama.cpp on Android.** (Windows runs its summarizer on a
+>    prebuilt `llama-server`; nothing links llama.cpp.) D1 and §9 are written against
 >    `llama-cpp-2` and GGUF weights; v0.7.0 replaced that engine wholesale with
 >    **LiteRT** (`BigTinyV2/daemon/src/litert/`). On Android LiteRT does exactly
 >    one job — EmbeddingGemma 2 semantic embeddings for adaptive
 >    pathway, through LiteRT-LM's embedding API (`liblitert-lm.so`, from the
->    `litert-lm-api` wheel; the older EmbeddingGemma 1 `.tflite` path still
->    loads through the Play AAR's `libLiteRt.so`) — and **no generative
+>    `litert-lm-api` wheel) — and **no generative
 >    model runs on the phone at all**; compaction offloads to the session's
->    remote chat model. The Windows-only generative summarizer
->    (`gemma-4-E2B-it.litertlm`) is gated `cfg(all(windows, feature =
->    "litert-engine"))`. Consequence worth stating: the cmake / Ninja / libclang
+>    remote chat model. The local summarizer is Windows-only. Consequence worth stating: the cmake / Ninja / libclang
 >    / Vulkan-SDK toolchain §11 warns about is **gone** — `litert-embed` is pure
->    `libloading` plus the pure-Rust `tokenizers` crate, and cross-compiles with
->    no native build step.
+>    `libloading`, and cross-compiles with no native build step.
 > 2. **The daemon is BigTiny V2, on both targets.** This doc predates the V2
 >    fork and describes `plugins/bigtiny_rust` (V1) throughout. See **D26**.
 

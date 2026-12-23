@@ -22,28 +22,38 @@ MCP servers and schedules. Changes Kitty needs in V2 are therefore additive and
 app-scoped. The one deliberate break is the `bigtinyv3` branch (API version 3:
 cartridges, the research ledger retired), renamed when it is feature-complete.
 
-**Local inference is LiteRT linked into the engine** (`BigTinyV2/daemon/src/litert/`),
-not llama.cpp and not Ollama. There is **no local chat** — chat always goes to
-a remote provider. LiteRT does two local jobs: **semantic embeddings** for the
-memory engines (EmbeddingGemma 2 `.litertlm`, both platforms, run through
-LiteRT-LM's embedding API by `litert/lm_embedder.rs`; the bundle carries its own
-tokenizer) and, **on Windows only**, the optional
-local **summarizer** for compaction and chat titles: LFM3 1.7B
-(`LFM3-1.7B_int8_32k_fp16.litertlm`, a one-person LiteRT conversion pinned by
-revision and SHA-256 in `models::PINNED_MODELS`), run by `litert/summarizer.rs`
-through `litert/lm_generator.rs` with thinking off and schema-constrained JSON
-(`docs/SUMMARIZER_LFM3_PLAN.md`). An install still on Gemma 4 E2B keeps using
-it until LFM3 is downloaded (`models::summarizer_model_ready`). Which model
-summarizes is a per-app choice, both platforms (Settings → Helper Models:
-this computer, the chat's own model, or any provider model;
-`/api/apps/me/summarizer-model`); Android has no local model, so there it is
-the chat's model or a chosen one. Kitty manages no inference process: models
-come from Hugging Face through `src-tauri/src/models/` (EmbeddingGemma 2 is
-Apache 2.0: no token). Both LiteRT-LM jobs run on one runtime, shipped as
-`litert-lm-embed.dll` (with `dxcompiler.dll` / `dxil.dll` for its GPU
-backend) / `liblitert-lm.so` (`plugins/build.py`, the Android Gradle build); an
-install still on EmbeddingGemma 1 (`.tflite` + tokenizer) keeps using it
-until the new model is downloaded (`models::embedding_model_ready`). `provider_type: "ollama"` survives only as a *remote*
+**Local inference has two jobs and two runtimes, both the engine's.** There is
+**no local chat** — chat always goes to a remote provider — and no Ollama.
+- **Semantic embeddings** for the memory engines, both platforms: EmbeddingGemma
+  2 (`.litertlm`, tokenizer included; Apache 2.0, no token) on **LiteRT-LM**,
+  linked into the engine (`BigTinyV2/daemon/src/litert/lm_embedder.rs`) and
+  shipped as `litert-lm-embed.dll` / `liblitert-lm.so`. A desktop install still
+  on EmbeddingGemma 1 (`.tflite` + tokenizer) keeps using it until the new model
+  is downloaded (`models::embedding_model_ready`); Android no longer has the
+  runtime for it.
+- The optional **summarizer** for compaction, chat titles and memory learning,
+  **Windows only**: LFM3 1.7B (Liquid's 4-bit GGUF and its DFlash2 drafter,
+  one download) on **llama.cpp** (`BigTinyV2/daemon/src/llama/`). The engine
+  starts the bundled `llama-server.exe` (`src-tauri/resources/llama/`, the
+  Vulkan build, pinned in `plugins/build.py`) hidden for the first request and
+  ends it after five idle minutes; it also ends with the engine (a
+  kill-on-close job). It is tried on the **GPU with the drafter, then on the
+  GPU without it, then on the CPU**, the dedicated card before an integrated
+  one, chosen by llama.cpp's own device list. Too little memory free on the card
+  (read from Windows' counters: llama.cpp is told nearly all of it is free), a
+  failed start, a wrong or very slow answer to a check question, or two
+  failures within six hours moves on to the next. Settings says what it last ran on.
+  An install still on a previous model (LFM3 or Gemma 4 E2B as `.litertlm`)
+  keeps using it through `litert/summarizer.rs` until the new one is
+  downloaded (`models::summarizer_model_ready`).
+
+Which model summarizes is a per-app choice, both platforms (Settings → Helper
+Models: this computer, the chat's own model, or any provider model;
+`/api/apps/me/summarizer-model`); Android has no local summarizer, so there it
+is the chat's model or a chosen one. Kitty itself manages no inference process:
+it downloads the models from Hugging Face (`src-tauri/src/models/`, the
+summarizer's pinned by revision and SHA-256) and passes their paths to the
+engine. `provider_type: "ollama"` survives only as a *remote*
 endpoint dialect for a server the user runs.
 
 **The two targets differ in hosting, not in code.** Desktop attaches to a
@@ -115,15 +125,19 @@ binaries still match their source (CI runs it). Full detail in
   handful per turn — framed as working assumptions to check the request
   against, never a profile to conform to (see `docs/VERSIONS.md`'s
   recall-framing contract). Beliefs have a kind (preference, stance, context,
-  trait) and typed links; open tensions are shown rather than hidden, the top
-  stance or preference that bears on the turn draws a `[Worth challenging]`
-  contrary option every time (a stance's grounded by Memorabilia when it holds
-  a disputing claim) and a `[Fresh angle]` at most every third turn, and a
+  trait) and typed links; an open tension (a view or preference against
+  another belief, never two facts) is shown when both sides bear on the
+  message, at most every ten turns, the top stance that bears on the turn
+  draws a `[Worth challenging]` line every time (grounded by Memorabilia when
+  it holds a disputing claim; the reply takes it up only where it would change
+  the advice) and a `[Fresh angle]` at most every third turn, and a
   surfaced assumption is judged by the next extraction pass. A chat's beliefs
   move to long-term memory when stated, corrected, tested, seen twice, linked
   to a known belief or confident; one-offs are staged for 30 days and promoted
   when another chat shows the same thing (or cross-session synthesis finds a
-  pattern). Settings → Adaptive Pathway picks the memory learning model. The block is stored on the user message
+  pattern). Settings → Adaptive Pathway picks the memory learning model. Email addresses, usernames, passwords and phone, account or ID numbers
+  are never learned and never sent to a model (`privacy.rs`); one stored earlier
+  stays in the belief browser to be deleted. The block is stored on the user message
   and re-emitted in place, so the prompt prefix stays cached
   (`BigTinyV2/prompt_determinism.md`). Its `record`/`forget` tools reach the model through
   the engine's in-process MCP registry. Settings: belief browser, Graph
@@ -447,10 +461,19 @@ engine-managed) and why mixing them is a bug.
   that follows from them; once the model has answered it and asked for more
   steps, the turn's older tool output is masked (never dropped) down to 40%
   of the window (`compaction::mask_live_turn`), so every later call resends
-  less. Kitty hides the plan's calls
+  less. It offers both ways on: answer now, or ask for more steps. A step's
+  `done` may carry a one-line `finding`, returned with every later step.
+  In an ordinary chat, never in a cartridge run, the engine also keeps count of
+  what the turn's results already showed (`agent/repeats.rs`): an item a list
+  returned before comes back as its id, title and what changed
+  (`shown_above`) while the first copy is still in the conversation, a search
+  that found nothing new says so, every 40 calls bring one line of facts, and
+  the first call after a finished plan is told so. Nothing is refused or
+  capped by it. Kitty hides the plan's calls
   unless Settings → General → "Show task plans" is on. Compaction no longer
   asks the summarizer to rewrite the memory: it writes one small, quoted note
-  per exchange (locally right after a turn, or in batches with a provider
+  per exchange (locally once the user leaves the machine after a turn, since
+  the local model shares the GPU with the screen, or in batches with a provider
   model), code checks the quotes and builds identifiers, files written,
   dedup and the timeline, and the plan supplies the task state. When a
   turn reaches the context reserve, the engine first masks and drops the
@@ -531,7 +554,7 @@ engine-managed) and why mixing them is a bug.
   Each setup is its *card* (`Config::card`) and is synced into the engine as
   its own provider row. Model lists are ranked by intelligence less age and
   marked `$`/`$$`/`$$$` by output price (OpenRouter's catalog). The default
-  setup is chosen at the top of Settings → Setups; the first provider makes
+  setup is the starred one in Settings → Setups; the first provider makes
   one for its suggested model. A chat keeps the prompt and model it started
   with when its setup is edited (both are pinned on the engine session, so
   the prompt cache holds); moving it to another setup is a branch, through
@@ -555,6 +578,17 @@ engine-managed) and why mixing them is a bug.
   compaction ratings; none earned its cost, so Kitty neither offers nor sends
   them. Every use fails open; thresholds are per model and reset when it is
   swapped.
+- **Chat titles** (engine `agent/title.rs`). A chat is titled after its first
+  turn by the helper model, from what was typed, the names of attached files,
+  the opening of a paste (and of the reply when nothing was typed); an automatic title gets one second
+  look after the third user message. It is recorded in the session's metadata
+  (`auto_title`), which a rename removes: a name anyone chose is never
+  replaced.
+- **Picking up where you left off** (`lib/resume.ts`, `commands/resume.rs`,
+  `hooks/useDraftText.ts`). Android only: the open chat and each chat's unsent
+  text are kept in a small file, since Android closes a background app at will.
+  A share or a tapped notification wins over the last chat. Chat history stays
+  in the engine (rule 3).
 - **Folder bookmarks** (`commands/folders.rs`) — app-side session organization
   over the engine's flat session list.
 - **Log capture** (`log_capture.rs`) — an in-memory ring buffer of
@@ -606,7 +640,7 @@ and the sections above. In particular:
   Desktop conflict detection, the wizard's Goose install step, goose's
   `config.yaml`) is **gone**; the backend is BigTiny V2.
 - **Ollama management is gone** (Phases 1, 5, 7): Kitty installs, starts and
-  pulls nothing for Ollama; local models are LiteRT helper models downloaded
+  pulls nothing for Ollama; local models are helper models downloaded
   from Hugging Face.
 - **Approval modes are gone** (Phase 3's mode badge): approvals follow one
   fixed policy, with scoped "Always allow" rules revocable in Settings.

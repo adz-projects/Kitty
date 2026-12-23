@@ -156,14 +156,16 @@ Helper models picks the model memory learns with.
 
 ## Local inference
 
-Kitty runs **no inference process of its own**, and there is no local chat —
-chat always goes to a provider you connect. LiteRT is linked into the engine
-for two local jobs:
+There is no local chat — chat always goes to a provider you connect. The engine
+does two jobs on your computer:
 
-- **Semantic embeddings** for memory (EmbeddingGemma).
-- **Summarizing long chats**, optionally: with the local summarizer model
-  downloaded and chosen in Settings → Helper models, it happens on your
-  computer; otherwise the chat's provider does it.
+- **Semantic embeddings** for memory (EmbeddingGemma, on LiteRT).
+- **Summarizing long chats**, optionally, on Windows: with the local summarizer
+  model downloaded and chosen in Settings → Helper models, it happens on your
+  computer; otherwise the chat's provider does it. It runs on llama.cpp, which
+  comes with Kitty and runs only while there is something to summarize: on your
+  graphics card (any maker's, through Vulkan) when there is one with room, and
+  on the processor when not.
 
 Settings → Helper models can also connect an optional **decision model**: a
 small yes/no classifier you run on a `llama-server`. Kitty uses it, where you
@@ -230,7 +232,7 @@ ever run.
 
 `plugins/build.py` is a script runner only: every target it builds is Rust
 (`cargo build --release`). It owns the target-triple naming Tauri's
-`externalBin` expects, stages the LiteRT runtime DLLs, and records a source
+`externalBin` expects, stages the LiteRT and llama.cpp runtime files, and records a source
 hash per binary in `src-tauri/binaries/manifest.json`.
 
 ### Building a release

@@ -179,8 +179,12 @@ work and runs while Kitty is closed:
   window's end mid-batch; everything left waits for the next night.
 - **Daytime passes** (`idle_micro`, on by default): after 7 minutes idle on
   mains power, a short pass runs outside the window, at most every 30 minutes:
-  two extractions, one pathway session, no analogy pass. It stops between items
-  when the user comes back.
+  two extractions, one pathway session, no analogy pass. It stops when the user
+  comes back.
+- **A model call in progress stops too.** A learning call on the local model
+  that began while the user was away is cancelled within a second or two of
+  their return (`SummarizerChain::try_local_yielding`). It counts as "not now":
+  no failure, no backoff, and nothing is sent to the provider instead.
 - **Not while the machine is busy**: daytime passes (micro and catch-up) wait
   while something else loads the CPU (50% or more) or, on Windows, the GPU's 3D
   engines (40% or more): a build, render, download or game left running.

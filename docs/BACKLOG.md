@@ -138,18 +138,19 @@ Nothing open.
   needs the extract-to-app-storage step described above.
 
 - **`litert-lm-rust` stays only as the source of `libLiteRt.dll`.** The
-  summarizer moved to the LiteRT-LM runtime the embedder uses (1.3.0), so
+  summarizer moved to the LiteRT-LM runtime in 1.3.0 and then to llama.cpp, so
   nothing calls the crate; its build script is still what downloads
   `libLiteRt.dll` and its WebGPU pieces for the `.tflite` embedder
   (EmbeddingGemma 1, kept for installs that have not downloaded
   EmbeddingGemma 2). Drop the crate, its `build.rs` import-library fix and
   those DLLs when the `.tflite` path retires.
 
-- **Gemma 4 E2B is not offered as a choice beside LFM3.** The plan
-  (`docs/SUMMARIZER_LFM3_PLAN.md`, part 5) kept it selectable for a release;
-  the head-to-head showed its compaction replies unusable (0 of 9 parsed), so
-  an install that has it uses it only until LFM3 is downloaded, and Settings
-  offers to remove it once LFM3 is in use.
+- **Retire the LiteRT summarizer.** `litert/summarizer.rs`,
+  `litert/lm_generator.rs`, `dxcompiler.dll` / `dxil.dll` and
+  `models::LEGACY_SUMMARIZERS` only serve an install whose LFM3 or Gemma 4 E2B
+  `.litertlm` has not been replaced by the llama.cpp model yet. Drop them a few
+  releases after the switch; such an install then summarizes with the chat's
+  model until it downloads the new one.
 
 # Backlog
 
@@ -291,18 +292,13 @@ Nothing open.
   needs the extract-to-app-storage step described above.
 
 - **`litert-lm-rust` stays only as the source of `libLiteRt.dll`.** The
-  summarizer moved to the LiteRT-LM runtime the embedder uses (1.3.0), so
+  summarizer moved to the LiteRT-LM runtime in 1.3.0 and then to llama.cpp, so
   nothing calls the crate; its build script is still what downloads
   `libLiteRt.dll` and its WebGPU pieces for the `.tflite` embedder
   (EmbeddingGemma 1, kept for installs that have not downloaded
   EmbeddingGemma 2). Drop the crate, its `build.rs` import-library fix and
   those DLLs when the `.tflite` path retires.
 
-- **Gemma 4 E2B is not offered as a choice beside LFM3.** The plan
-  (`docs/SUMMARIZER_LFM3_PLAN.md`, part 5) kept it selectable for a release;
-  the head-to-head showed its compaction replies unusable (0 of 9 parsed), so
-  an install that has it uses it only until LFM3 is downloaded, and Settings
-  offers to remove it once LFM3 is in use.
 
 - **`lean_read_image` on a non-vision provider (item 5 follow-up, 2026-09-19).**
   The new `lean_read_image` tool is advertised to every session regardless of

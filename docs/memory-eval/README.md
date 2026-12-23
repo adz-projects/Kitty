@@ -23,7 +23,8 @@ KITTY_LITERT_LM_EMBED_LIB="<repo>/src-tauri/resources/litert-lm-embed.dll" \
   cargo test --release --features litert-embed --lib -- --ignored memory_eval --nocapture --test-threads=1
 ```
 
-For the old EmbeddingGemma 1 `.tflite`, pass `KITTY_LITERT_LIB` (`libLiteRt.dll`)
+For the old EmbeddingGemma 1 `.tflite`, build with `--features litert-tflite`
+and pass `KITTY_LITERT_LIB` (`libLiteRt.dll`)
 and `KITTY_EMBED_TOKENIZER` (`tokenizer.json`) instead of
 `KITTY_LITERT_LM_EMBED_LIB`.
 

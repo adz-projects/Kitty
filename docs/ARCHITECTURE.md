@@ -10,7 +10,7 @@ One-page module map with dependency direction. Arrows read "depends on" /
 >   reusable Rust client Kitty links). It is multi-app: several frontends
 >   (Kitty, a research pipeline, an AI notebook) attach to one instance, each
 >   with its own sessions, providers, MCP servers, schedules and plugin
->   instances. It is on the 3.x line (3.1.0, API version 3, as of Kitty 1.7); changes
+>   instances. It is on the 3.x line (3.1.2, API version 3, as of Kitty 1.7.2); changes
 >   made for Kitty are additive and app-scoped, because other apps share it.
 > - **`plugins/bigtiny_rust/` (V1) is frozen and unused.** Nothing builds or
 >   links it; it is kept only as a rollback path. A V1 install's data is
@@ -33,7 +33,8 @@ lib.rs (app setup, window creation, generate_handler! list;
   │       ├─► bigtiny_app_key.rs  register as app `kitty`; verify / reclaim the key
   │       ├─► bigtiny_env.rs      the start-up env both hosts pass (SpawnSnapshot)
   │       ├─► bigtiny_proc.rs     /api/health probe, per-launch registration token
-  │       ├─► health.rs           status loop; re-attaches when the engine moved
+  │       ├─► health.rs           status loop (also run the moment an engine is
+  │       │                        attached); re-attaches when the engine moved
   │       ├─► engine_restart.rs   safe restart (POST /api/admin/restart), queued
   │       │                        while other apps or Kitty's own turns are busy
   │       ├─► memory.rs           per-app memory plugins on/off (embedding model
@@ -125,12 +126,15 @@ lib.rs (app setup, window creation, generate_handler! list;
   ├─► commands/                              #[tauri::command] handlers — thin
   │     session/ provider.rs export.rs scheduled_tasks.rs v1_import.rs
   │     models.rs mcp_servers.rs incoming.rs setup.rs ... (no business logic)
+  │     resume.rs            the last chat and unsent text, kept in a small file
   │
   ├─► android/                               Kotlin bridge [Android only]: secrets,
   │                                           notifications, share/notification
   │                                           intents, foreground services, SAF
   ├─► notifications.rs                       toasts (a channel per event on
   │                                           Android) + tray state
+  ├─► working.rs                             what Android's notifications about a
+  │                                           chat say (pure)
   ├─► uninstall.rs                           purge Kitty's data at uninstall
   ├─► log_capture.rs, wizard.rs, util.rs
   │
@@ -138,10 +142,13 @@ state.rs        AppState (managed Tauri state): config, the engine handle,
                 StackStatus, in-flight sessions, pending approvals, downloads.
 ```
 
-**Local inference is LiteRT, linked into the engine** (`BigTinyV2/daemon/src/litert/`):
-embeddings for memory on both platforms, and on Windows only the local
-summarizer (LFM3, `litert/summarizer.rs` over `litert/lm_generator.rs`, on the
-same LiteRT-LM runtime as the embedder). Which model an app summarizes with is
+**Local inference** is embeddings for memory on both platforms, on LiteRT linked
+into the engine (`BigTinyV2/daemon/src/litert/`), and on Windows only the local
+summarizer, LFM3 on a `llama-server` process the engine starts and stops
+(`BigTinyV2/daemon/src/llama/`: `plan.rs` picks the device and the order of
+fallback, `server.rs` is the process, `mod.rs` the summarizer).
+`litert/summarizer.rs` stays for installs whose older `.litertlm` model has not
+been replaced yet. Which model an app summarizes with is
 its own choice (`agent/summarizer_model.rs`, `/api/apps/me/summarizer-model`;
 Kitty's `config/providers/summarizer.rs` and Settings → Helper Models). There is no local chat, and no Ollama module: `provider_type:
 "ollama"` survives only as a *remote* endpoint dialect.
@@ -201,7 +208,9 @@ windows/{hub,overlay,screenshot-select}/App.tsx  one entry point per window labe
   │                          (a bottom sheet on Android) listing the chat's
   │                          `outputs/` folder; never opens by itself
   ├─► components/shared/     Dialog (focus trap, Escape/Back), ConfirmDialog
-  │                          (confirmDialog(), typed confirmation), Banner,
+  │                          (confirmDialog(), typed confirmation), FormScreen
+  │                          (a Settings form: a dialog on desktop, a screen
+  │                          under the tabs on Android, swiped back), Banner,
   │                          ErrorDetail, StackStatusView, ContextMenu (the
   │                          window's one right-click menu; surfaces register
   │                          with `lib/contextMenu.ts`)
@@ -222,6 +231,7 @@ windows/{hub,overlay,screenshot-select}/App.tsx  one entry point per window labe
         escapeStack.ts / backDismiss.ts   Escape and Android Back close the
                       topmost layer first
         incoming.ts   shares and notification taps from Android
+        resume.ts     Android: reopen the last chat, keep unsent text per chat
         handoff.ts, relativeTime.ts, pasteFiles.ts, platform.ts, ...
 ```
 
@@ -312,6 +322,15 @@ takes effect at once. Adaptive Pathway learns from the dialogue; Memorabilia
 learns only from the documents a turn brings in (pasted text, attached files,
 scraped pages — `agent::memorabilia_harvest`). Each can be erased entirely from
 Settings. Memorabilia and specialists are off on Android.
+Adaptive Pathway's `privacy.rs` keeps email addresses, usernames, passwords and
+phone, account or ID numbers out of both learning and recall.
+
+**What keeps a long turn short** (engine, `BigTinyV2/daemon/src/`; the plan and
+its measurements are `docs/HARNESS_FOCUS_PLAN.md`): `agent/repeats.rs` shortens
+an item a tool already returned this turn and counts what searches brought;
+`agent/checkpoint.rs` is the 20-step message, with those facts in it;
+`plan/mod.rs` carries a step's `finding` forward. None of it applies to a
+cartridge run (`chat_notes` in `agent/loop_.rs`). `agent/title.rs` names chats.
 
 ## Cross-cutting: who is the source of truth
 
@@ -351,4 +370,4 @@ a selection, and otherwise no menu. Android keeps the system's long-press.
 Browser accelerator keys are off, so Ctrl+F is Kitty's: it opens the chat's
 find bar (`FindBar.tsx`, `lib/findInPage.ts`), which paints matches with the
 CSS Custom Highlight API and renders every message while open (no
-virtualization), so every match can be found.
+virtualization, no `content-visibility`), so every match can be found.

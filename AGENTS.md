@@ -76,7 +76,8 @@ the hosting shape differ. Full toolchain env and the trap list live in
 that you need a short `CARGO_TARGET_DIR` and the NDK under
 `ANDROID_NDK`/`ANDROID_NDK_ROOT`. The cmake/ninja/libclang/`CMAKE_GENERATOR`
 requirements are **gone**: they belonged to `llama-cpp-sys-2`, which left the
-tree when LiteRT replaced llama.cpp. Nothing in the Android graph builds native
+tree when LiteRT replaced llama.cpp (Windows now runs a prebuilt `llama-server`
+for its summarizer, which nothing here compiles). Nothing in the Android graph builds native
 code any more.
 
 | Command | Where | What |
