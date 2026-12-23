@@ -56,7 +56,9 @@ impl StructuredChat for Scripted {
             .to_string();
         if user.contains("NEW: ") {
             use std::sync::atomic::Ordering::SeqCst;
-            if self.yields.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+            let left = self.yields.load(SeqCst);
+            if left > 0 {
+                self.yields.store(left - 1, SeqCst);
                 return Err("the local model yielded to the user, who is back".into());
             }
             let n = user.matches("NEW: ").count();

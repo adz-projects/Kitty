@@ -199,7 +199,7 @@ def crate_dirs(root: Path) -> list[Path]:
 def tracked_files(dirs: list[Path]) -> list[Path]:
     rels = [str(d.relative_to(REPO_ROOT)).replace("\\", "/") for d in dirs]
     out = subprocess.run(
-        ["git", "ls-files", "-z", "--", *rels],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *rels],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,
