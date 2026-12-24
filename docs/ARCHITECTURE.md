@@ -10,7 +10,7 @@ One-page module map with dependency direction. Arrows read "depends on" /
 >   reusable Rust client Kitty links). It is multi-app: several frontends
 >   (Kitty, a research pipeline, an AI notebook) attach to one instance, each
 >   with its own sessions, providers, MCP servers, schedules and plugin
->   instances. It is on the 3.x line (3.1.2, API version 3, as of Kitty 1.7.2); changes
+>   instances. It is on the 3.x line (3.1.3, API version 3, as of Kitty 1.7.3); changes
 >   made for Kitty are additive and app-scoped, because other apps share it.
 > - **`plugins/bigtiny_rust/` (V1) is frozen and unused.** Nothing builds or
 >   links it; it is kept only as a rollback path. A V1 install's data is

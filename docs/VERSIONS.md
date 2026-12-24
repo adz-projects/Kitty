@@ -12,9 +12,9 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
-## Unreleased: a search budget for each reply, and files only on request
+## Kitty 1.7.3 ↔ BigTiny 3.1.3: a search budget for each reply, files only on request
 
-API version unchanged (3). `agent/web_budget.rs` counts `lean_web_search` and
+API version unchanged (3); the tool plugins are **2.1.3**. `agent/web_budget.rs` counts `lean_web_search` and
 `lean_web_find_document` across a reply and the specialists it starts: a note at
 6, refused at 10 until a file is saved in `outputs/` during the reply, refused at
 20 for the rest of it. Searches of one step all run. A cartridge run is exempt.
@@ -35,10 +35,6 @@ A reply that resumes after a remark starts a new paragraph in two more cases:
 when the remark, the reasoning after it and the answer all arrive within one
 25 ms batch (`DeltaBatcher` keeps their order), and when a tool shows only its
 result with no call before it.
-
-The bundled engine, `kitty-tools` and `kitty-web` binaries do not have these
-changes yet: rebuild them (`plugins/build.py`) before merging or releasing, or
-CI's manifest check fails.
 
 ## Kitty 1.7.2 ↔ BigTiny 3.1.2: the local summarizer on llama.cpp, shorter turns
 
