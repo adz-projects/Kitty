@@ -181,6 +181,11 @@ impl OutputsWatch {
         changed
     }
 
+    /// Whether the chat has a folder to save files in.
+    pub fn has_folder(&self) -> bool {
+        self.dir.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

@@ -278,7 +278,7 @@ fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> St
 impl KittyWebServer {
     #[tool(
         name = "lean_web_search",
-        description = "Use for: finding pages on the web: results with titles, addresses, snippets and dates.\nNot for: reading a page (lean_web_scrape), a document you know the title of but cannot reach (lean_web_find_document), or a fact already in the chat or its files.\nHow: up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index instead of detail. Every reply has a search_id for lean_web_search_read_chunk. Read promising results with lean_web_scrape."
+        description = "Use for: finding pages on the web: results with titles, addresses, snippets and dates.\nNot for: reading a page (lean_web_scrape), a document you know the title of but cannot reach (lean_web_find_document), or a fact already in the chat or its files. Opinions, suggestions and general knowledge rarely need a search.\nHow: search when the answer depends on something recent, or on a specific fact you are not sure of and that matters to the answer. One well-aimed search is usually enough; search again only for something still missing. Up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index instead of detail. Every reply has a search_id for lean_web_search_read_chunk. Read promising results with lean_web_scrape."
     )]
     pub async fn web_search(&self, Parameters(req): Parameters<WebSearchRequest>) -> String {
         guarded_async(search::web_search(

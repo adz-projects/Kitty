@@ -24,6 +24,7 @@ use crate::agent::summarizer_chain::SummarizerChain;
 use crate::agent::tokens;
 use crate::agent::tool_gate;
 use crate::agent::types::TimingResult;
+use crate::agent::web_budget::WebBudget;
 use crate::config::MemoryConfig;
 use crate::config::{FallbackConfig, PathwayConfig, SummarizerConfig};
 use crate::error::ProviderError;
@@ -1389,9 +1390,12 @@ fn repeated_failure(
 
 /// Counts the pages a web read takes the turn to, and carries the note on the
 /// read that closes research (`agent::checkpoint`): enough pages, nothing
-/// saved in `outputs/` yet.
+/// saved in `outputs/` yet. A search counts towards the reply's search
+/// budget and carries that note instead (`agent::web_budget`). `can_save`:
+/// whether this session could save a file for the user.
 fn research_note_at(
-    pages_read: &mut u32,
+    web: &WebBudget,
+    can_save: bool,
     outputs: &crate::agent::checkpoint::OutputsWatch,
     tc: &ToolCall,
     result: &str,
@@ -1399,32 +1403,36 @@ fn research_note_at(
 ) -> Option<String> {
     let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
     // Only a scrape reads pages: decide that before parsing anything.
-    if name != "lean_web_scrape"
+    let search = crate::agent::web_budget::is_search(name);
+    if !(search || name == "lean_web_scrape")
         || result.starts_with("[Tool '")
-        || result.starts_with("Not run: web reading is closed")
+        || result.starts_with("Not run: ")
         || reports_tool_error(result)
     {
         return None;
+    }
+    if search {
+        return web.note_search(can_save);
     }
     let args = call_args(tc);
     let pages = crate::agent::checkpoint::pages_in_call(name, &args);
     if pages == 0 {
         return None;
     }
-    let before = *pages_read;
-    *pages_read += pages;
-    crate::agent::checkpoint::research_closing_note_at(before, *pages_read, outputs, gate_pages)
+    let (before, after) = web.add_pages(pages);
+    crate::agent::checkpoint::research_closing_note_at(before, after, outputs, gate_pages)
 }
 
 #[cfg(test)]
 fn research_note(
-    pages_read: &mut u32,
+    web: &WebBudget,
     outputs: &crate::agent::checkpoint::OutputsWatch,
     tc: &ToolCall,
     result: &str,
 ) -> Option<String> {
     research_note_at(
-        pages_read,
+        web,
+        true,
         outputs,
         tc,
         result,
@@ -3315,7 +3323,22 @@ impl AgentLoop {
         // Whether this turn has already compared the provider's token count
         // with ours.
         let mut calibrated = false;
-        let mut pages_read: u32 = 0;
+        // The reply's web searches and page reads, shared with the specialists
+        // it starts (`agent::web_budget`).
+        let delegate = is_delegate(metadata);
+        let web_parent = if delegate {
+            crate::storage::sessions::parent_of(pool, session_id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let web = WebBudget::begin(
+            session_id,
+            web_parent.as_deref(),
+            metadata.get(crate::cartridges::runner::META_RUN).is_some(),
+        );
         // What this turn's results already showed, and the notes that follow
         // from it (`agent::repeats`). Not in a cartridge run: its stages were
         // tuned without them.
@@ -3930,7 +3953,7 @@ impl AgentLoop {
                             messages.push(control_message_tagged(
                                 crate::agent::checkpoint::message_at(
                                     step,
-                                    pages_read,
+                                    web.pages(),
                                     repeats.searches_line().as_deref(),
                                     &outputs,
                                     gate,
@@ -5049,6 +5072,9 @@ impl AgentLoop {
                 })
                 .collect();
             let refused = tool_cap_refusals(&counts, max_tool_calls, &mut tool_calls_used);
+            // Judged once for the step: searches sent together all run.
+            let can_save = outputs.has_folder() && !delegate;
+            let search_closed = web.search_refusal(can_save);
             let mut real_calls: Vec<ToolCall> = Vec::with_capacity(turn_tool_calls.len());
             let mut real_notes: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
             // Per call: answered in-process (`request_more_steps`, or refused
@@ -5075,15 +5101,20 @@ impl AgentLoop {
                     }
                     // Filled in below, once every grant this step is counted.
                     answered.push(Some(String::new()));
-                } else if crate::agent::checkpoint::reads_web(name)
-                    && crate::agent::checkpoint::research_closed_at(
-                        pages_read,
-                        &outputs,
-                        crate::agent::checkpoint::gate_pages_for(context_length),
-                    )
-                    && metadata.get(crate::cartridges::runner::META_RUN).is_none()
+                } else if let Some(text) = search_closed
+                    .clone()
+                    .filter(|_| crate::agent::web_budget::is_search(name))
+                    .or_else(|| {
+                        (crate::agent::checkpoint::reads_web(name)
+                            && crate::agent::checkpoint::research_closed_at(
+                                web.pages(),
+                                &outputs,
+                                crate::agent::checkpoint::gate_pages_for(context_length),
+                            )
+                            && metadata.get(crate::cartridges::runner::META_RUN).is_none())
+                        .then(|| crate::agent::checkpoint::research_closed_refusal(web.pages()))
+                    })
                 {
-                    let text = crate::agent::checkpoint::research_closed_refusal(pages_read);
                     let _ = event_tx.send(SSEEvent {
                         event_type: SSEEventType::ToolStart,
                         tool_name: Some(name.to_string()),
@@ -5271,6 +5302,9 @@ impl AgentLoop {
                 }
             }
             let outputs_changed = outputs.after_step_of(could_write);
+            if outputs_changed {
+                web.note_saved();
+            }
             if budget_granted_this_step {
                 trim_after_checkpoint = true;
             }
@@ -5311,7 +5345,8 @@ impl AgentLoop {
                     None => result,
                 };
                 let result = match research_note_at(
-                    &mut pages_read,
+                    &web,
+                    can_save,
                     &outputs,
                     tc,
                     &result,
@@ -7457,7 +7492,7 @@ fn reports_tool_error(content: &str) -> bool {
 
 #[cfg(test)]
 mod research_note_tests {
-    use super::{research_note, ToolCall};
+    use super::{research_note, ToolCall, WebBudget};
     use crate::agent::checkpoint::OutputsWatch;
     use serde_json::json;
 
@@ -7473,24 +7508,24 @@ mod research_note_tests {
     fn closes_research_once_at_30_pages_with_nothing_saved() {
         let tmp = tempfile::tempdir().unwrap();
         let outputs = OutputsWatch::new(Some(tmp.path().to_str().unwrap()));
-        let mut n = 0;
+        let n = WebBudget::begin("research-note-test", None, false);
         let one = scrape(json!({"url": "https://a"}));
         for _ in 0..26 {
-            assert!(research_note(&mut n, &outputs, &one, "{}").is_none());
+            assert!(research_note(&n, &outputs, &one, "{}").is_none());
         }
         let five = scrape(json!({"url": "https://a", "urls": ["b", "c", "d", "e"]}));
-        let note = research_note(&mut n, &outputs, &five, "{}").unwrap();
+        let note = research_note(&n, &outputs, &five, "{}").unwrap();
         assert!(note.contains("31 web pages"), "{note}");
-        assert!(research_note(&mut n, &outputs, &five, "{}").is_none());
+        assert!(research_note(&n, &outputs, &five, "{}").is_none());
         // A refused read is not a page read.
-        let before = n;
+        let before = n.pages();
         research_note(
-            &mut n,
+            &n,
             &outputs,
             &one,
             "Not run: web reading is closed for now.",
         );
-        assert_eq!(n, before);
+        assert_eq!(n.pages(), before);
     }
 }
 

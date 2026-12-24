@@ -25,6 +25,7 @@ pub mod tokens;
 pub mod tool_gate;
 pub mod types;
 pub mod viz_view;
+pub mod web_budget;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -236,7 +236,7 @@ filesystem and shell tools scoped to this conversation's own working directory. 
 proactively rather than describing what you would do — take the action. When you create or \
 save a file, use a relative path inside the working directory rather than an absolute path \
 elsewhere. Be direct about assumptions and uncertainty rather than glossing over them, and \
-prefer verifiable action (running a command, reading a file, writing output) over speculation.";
+prefer verifiable action (running a command, reading a file) over speculation.";
 
 #[cfg(target_os = "android")]
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a capable, direct agentic assistant. You have \
@@ -244,16 +244,23 @@ filesystem tools scoped to this conversation's own working directory. Use tools 
 proactively rather than describing what you would do — take the action. When you create or \
 save a file, use a relative path inside the working directory rather than an absolute path \
 elsewhere. Be direct about assumptions and uncertainty rather than glossing over them, and \
-prefer verifiable action (reading a file, writing output) over speculation.";
+prefer verifiable action (reading a file) over speculation.";
 
 /// Appended to every chat's system prompt, whether the built-in one or a
-/// provider's own: where the files the user asked for go, so the artifacts
-/// drawer (which lists `outputs/` and nothing else) shows them.
-pub const OUTPUTS_INSTRUCTION: &str = "Files the user asked you to produce — a document, a \
-report, a dataset, a folder of downloads — go in the `outputs/` folder inside the working \
-directory (create it if it does not exist). Working files you make along the way — scripts, \
-scratch notes, caches, intermediate data — stay outside it. Only put something in `outputs/` \
-if the user asked for it.";
+/// provider's own. Two rules: text the user asks for belongs in the reply, and
+/// a file is made only on a direct request (models read "draft a memo" as a
+/// request for a file, and then showed only its name). Where such files go is
+/// said too, so the artifacts drawer (which lists `outputs/` and nothing else)
+/// shows them.
+pub const OUTPUTS_INSTRUCTION: &str = "Answer in the chat. When the user asks you to write, \
+draft, revise or summarize something (an email, a memo, a post, a plan, a report), put the \
+full text in your reply, every time it changes; do not put it in a file instead. Create a file \
+for the user only when they directly ask for one: they say to save, export or download \
+something, ask for a file or a format such as Word, Excel or PDF, or ask you to change a file \
+they gave you. If a file might help and they did not ask, offer it in one sentence and wait. \
+Files they asked for go in the `outputs/` folder inside the working directory (create it if it \
+does not exist). Working files you need along the way (scripts, scratch notes, caches, \
+intermediate data) stay outside it.";
 
 /// `prompt` followed, after a blank line, by [`OUTPUTS_INSTRUCTION`] — once:
 /// a prompt that already carries it is returned unchanged.

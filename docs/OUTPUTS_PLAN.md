@@ -114,6 +114,10 @@ as it does now.
   > the way — scripts, scratch notes, caches, intermediate data — stay outside
   > it. Only put something in `outputs/` if the user asked for it.
 
+  (Reworded December 2026: models took "draft a memo" as a request for a file
+  and showed only its name. `OUTPUTS_INSTRUCTION` now says that text the user
+  asks for goes in the reply, and that a file needs a direct request.)
+
   Cover every path that sets a session's system prompt, including the ones
   that use `DEFAULT_SYSTEM_PROMPT` directly. Update the Rust unit tests. Check
   `BigTinyV2/prompt_determinism.md`; do not change the engine.

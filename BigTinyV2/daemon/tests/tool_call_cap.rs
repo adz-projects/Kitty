@@ -215,3 +215,71 @@ async fn calls_past_the_cap_are_refused_in_order_and_across_steps() {
     .unwrap();
     assert_eq!(meta["max_tool_calls"], 2);
 }
+
+/// A specialist counts its searches with its parent's reply
+/// (`agent::web_budget`): once that reply has made ten, the specialist's
+/// search is refused too, and is not told to save a file.
+#[tokio::test]
+async fn a_specialist_is_held_to_its_parents_search_budget() {
+    let pool = test_pool().await;
+    sessions::create_session_for_app(&pool, "budget-parent", "Parent", APP)
+        .await
+        .unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    server
+        .mock("POST", "/v1/chat/completions")
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |req| {
+            let body: Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or(Value::Null);
+            let out = match tool_results(&body).len() {
+                0 => tool_calls_sse(&["s1"]),
+                _ => text_sse("Done with what I have."),
+            };
+            seen.lock().unwrap().push(body);
+            out.into_bytes()
+        })
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    let orchestrator = orchestrator_on(&pool, &server.url());
+
+    let parents = bigtiny2::agent::web_budget::WebBudget::begin("budget-parent", None, false);
+    for _ in 0..10 {
+        parents.note_search(true);
+    }
+    let ran = orchestrator
+        .run(DelegateRun {
+            name: "researcher".into(),
+            parent_session_id: "budget-parent".into(),
+            prompt: "look it up".into(),
+            system_prompt: None,
+            provider: None,
+            model: None,
+            tool_allow: vec![TOOL.into()],
+            response_schema: None,
+            max_steps: 6,
+            reasoning_cap: None,
+            max_concurrent: None,
+            force_host: false,
+            max_tool_calls: None,
+        })
+        .await;
+    assert!(matches!(ran, Ok(Ok(_))), "the delegate reports");
+
+    let bodies = bodies.lock().unwrap().clone();
+    let results = tool_results(&bodies[1]);
+    assert!(
+        results[0]
+            .1
+            .starts_with("Not run: searching is closed after 10 searches"),
+        "{results:?}"
+    );
+    assert!(!results[0].1.contains("outputs/"), "{results:?}");
+}

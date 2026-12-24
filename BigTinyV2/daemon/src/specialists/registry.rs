@@ -152,15 +152,16 @@ shape asks for — no preamble, no restating the request, no commentary around i
 /// 3: the locator searches with the shell's read commands as its
 ///    description lists them for the OS, not `grep`, `find` and `ls`, which
 ///    Windows does not have.
-pub const BUILTIN_VERSION: i64 = 4;
+/// 5: the researcher is for research the user asked for, not for lookups.
+pub const BUILTIN_VERSION: i64 = 5;
 
 pub fn researcher() -> Specialist {
     builtin(
         "researcher",
-        "Answers a factual question that needs sources from the web or from installed retrieval \
-         tools. Use for anything requiring current information, citations, or a survey of what \
-         is out there. Returns findings with evidence and source URLs. Not for reasoning over \
-         documents the user already gave you.",
+        "Researches one broad question across many sources and reports findings with citations. \
+         Use only when the user asked for in-depth or sourced research. Not for checking facts, \
+         looking things up or filling gaps in an answer: search for those yourself. Its searches \
+         count towards this reply's limit.",
         "You research a question and report what you found. Search, read, and corroborate before \
          answering. Every claim you report must be traceable to a source you actually opened — \
          if you could not verify something, put it in `open_questions` rather than asserting it. \

@@ -212,24 +212,25 @@ impl SpecialistServer {
         name = "call_specialist",
         description = "Use for: handing a self-contained task to a specialist agent that runs in \
 the background with its own context and tools. Delegate ONLY when all of these hold:
-- the task needs many tool calls (a search across several sources, reading several files or \
-documents);
+- the task needs many tool calls (reading many files or long documents);
 - it can be done without this conversation's context, from the request and refs you pass;
 - you have other work to do while it runs.
 
 Not for (NEVER delegate):
 - a single lookup, file read or command;
+- web lookups or fact checks, however many there are: search yourself;
 - anything answerable from the conversation so far;
 - anything you could finish yourself in about 3 tool calls;
 - a follow-up question about the user's last message.
 If unsure, do it yourself.
 
-How: specialists are `researcher` (web sources; findings with citations), `summarizer` (long \
+How: specialists are `researcher` (in-depth web research the user asked for; findings with citations), `summarizer` (long \
 documents; notes and anchors; one run per ref), and `locator` (where something is across files; \
 paths only); `list_specialists` shows the others. Pass `specialist` and `request`; put \
 independent pieces in ONE call (several refs, or one request covering them), not one call per \
 small step. Pass document ids and paths in `refs`, never pasted content; more refs than the \
-limit is refused outright. Pass `host` only when you were told to choose one. It returns a \
+limit is refused outright. At most two `researcher`s per reply, started together, each on its own part of the \
+question. Pass `host` only when you were told to choose one. It returns a \
 ticket at once and the report reaches you automatically when it finishes: do not wait idly, \
 carry on, and call `await_specialists` only when nothing else is left. Every report is \
 collected before your answer counts."

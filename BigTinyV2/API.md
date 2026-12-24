@@ -388,6 +388,8 @@ engine's) is refreshed at start-up, keeping its `enabled` flag (2.3.0; before
 it, an install kept its first definitions forever). Since API 3 (version 2)
 the `researcher` can read what `lean_web_scrape` downloads: the PDF, Word,
 Excel and text readers on its `cached_path`, and the extract-once cache.
+Version 5 offers it only for in-depth or sourced research the user asked for,
+not for lookups.
 POSTing one's name creates your own definition that shadows it for you alone;
 deleting that reverts to the built-in.
 

@@ -210,6 +210,30 @@ pub fn extract_text_file(resolved: &std::path::Path) -> Result<String, String> {
     Ok(text)
 }
 
+/// Said when a read or a search leaves part of a data file unseen: models
+/// counted its records from search hits, and took a field's name for its meaning.
+const DATA_FILE_HINT: &str = "This is a data file. To count, total, rank, compare or filter its \
+records, load the whole file with code (execute_math_python) instead of reading or searching it \
+line by line, and look at a few records first to see what each field means.";
+
+/// JSON and delimited files, by extension: the ones Python's standard library loads.
+fn is_data_file(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["json", "jsonl", "ndjson", "csv", "tsv"].contains(&&*e.to_ascii_lowercase())
+    })
+}
+
+/// `message` with the data-file hint after it, when the file calls for one.
+fn with_data_hint(path: &std::path::Path, message: Option<String>) -> Option<String> {
+    if !is_data_file(path) {
+        return message;
+    }
+    Some(match message {
+        Some(m) if !m.is_empty() => format!("{m} {DATA_FILE_HINT}"),
+        _ => DATA_FILE_HINT.to_string(),
+    })
+}
+
 pub fn file_read(
     path: &str,
     start_line: Option<i64>,
@@ -304,10 +328,12 @@ pub fn file_read(
                 json!("query searches the whole file; start_line/end_line apply only to an unfiltered read"),
             );
         }
+        // Without a stored copy there is no document_id to read on by.
+        let message = (persisted || found.items.is_empty()).then(|| found.message.clone());
+        let message = with_data_hint(&resolved, message);
         return success_response(
             json!(found.items.join("\n")),
-            // Without a stored copy there is no document_id to read on by.
-            (persisted || found.items.is_empty()).then_some(found.message.as_str()),
+            message.as_deref(),
             found.next_offset.is_some(),
             Some(serde_json::Value::Object(meta)),
         );
@@ -381,6 +407,11 @@ pub fn file_read(
                  offset {served_end}) or search it with lean_doc_search."
             )
         })
+    };
+    let message = if has_more || fitted.item_capped {
+        with_data_hint(&resolved, message)
+    } else {
+        message
     };
     let mut meta = serde_json::Map::new();
     meta.insert("document_id".into(), json!(doc.document_id));
@@ -1432,6 +1463,41 @@ mod tests {
 
     fn v(s: &str) -> serde_json::Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    /// A data file read or searched in part says to load it with code; one
+    /// shown whole, and any other kind of file, does not.
+    #[test]
+    fn a_partly_seen_data_file_says_to_use_code() {
+        let hinted = |r: &str| {
+            let r = v(r);
+            assert_eq!(r["status"], "success", "{r}");
+            r["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("execute_math_python")
+        };
+        let dir = tmp("data-hint").parent().unwrap().to_path_buf();
+        let rows: String = (0..2_000).map(|i| format!("{i},winner_{i}\n")).collect();
+        for (name, expected) in [("log.csv", true), ("log.JSON", true), ("log.txt", false)] {
+            let f = dir.join(name);
+            fs::write(&f, &rows).unwrap();
+            let p = f.to_string_lossy();
+            assert_eq!(hinted(&file_read(&p, None, None, None)), expected, "{name}");
+            assert_eq!(
+                hinted(&file_read(&p, None, None, Some("winner_7"))),
+                expected,
+                "{name}"
+            );
+        }
+        let small = dir.join("small.json");
+        fs::write(&small, "{\"a\": 1}\n").unwrap();
+        assert!(!hinted(&file_read(
+            &small.to_string_lossy(),
+            None,
+            None,
+            None
+        )));
     }
 
     /// Seven edits to one file sent together, as a model does in one

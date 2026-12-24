@@ -12,6 +12,34 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Unreleased: a search budget for each reply, and files only on request
+
+API version unchanged (3). `agent/web_budget.rs` counts `lean_web_search` and
+`lean_web_find_document` across a reply and the specialists it starts: a note at
+6, refused at 10 until a file is saved in `outputs/` during the reply, refused at
+20 for the rest of it. Searches of one step all run. A cartridge run is exempt.
+The page limit (30, or 80 for a large context) is counted the same way now; each
+specialist used to have its own. `call_specialist`, the `researcher`
+(`BUILTIN_VERSION` 5) and `lean_web_search` say when a search is worth making.
+Applies to every app on the engine.
+
+`lean_file_read`, when it shows or searches only part of a .json, .jsonl, .csv or
+.tsv file, adds a line telling the model to load the file with code
+(`execute_math_python`) to count, total, rank or filter its records.
+
+Kitty's `OUTPUTS_INSTRUCTION`, added to every chat's system prompt, now says that
+text the user asks for goes in the reply and that a file is made only when they
+directly ask for one. A chat already started keeps the prompt it began with.
+
+A reply that resumes after a remark starts a new paragraph in two more cases:
+when the remark, the reasoning after it and the answer all arrive within one
+25 ms batch (`DeltaBatcher` keeps their order), and when a tool shows only its
+result with no call before it.
+
+The bundled engine, `kitty-tools` and `kitty-web` binaries do not have these
+changes yet: rebuild them (`plugins/build.py`) before merging or releasing, or
+CI's manifest check fails.
+
 ## Kitty 1.7.2 ↔ BigTiny 3.1.2: the local summarizer on llama.cpp, shorter turns
 
 API version unchanged (3); the tool plugins are **2.1.2**. 1.7.1 (engine 3.1.1,

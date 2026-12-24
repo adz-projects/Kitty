@@ -260,7 +260,10 @@ binaries still match their source (CI runs it). Full detail in
   `result` is kept to 24 KB. Once a turn has read 30 web pages with nothing
   saved in the chat's `outputs/`, its web reads are refused until something
   is saved there (draft first, then check; `agent/checkpoint.rs`, not in
-  cartridge runs). Before a call is
+  cartridge runs). Searches have a budget for the whole reply, its
+  specialists' included (`agent/web_budget.rs`): a nudge at 6, a stop at 10
+  until a file is saved in `outputs/` during the reply, a stop for good at 20.
+  The page count is shared the same way. Before a call is
   validated, the engine converts a list or object sent as JSON text and a
   record sent where text is wanted (`{"text": …}` for a plan step), as it
   already did numbers sent as text (`mcp::tools::coerce_tool_args`), and a
@@ -284,7 +287,8 @@ binaries still match their source (CI runs it). Full detail in
   (`query_filter.rs`, copied in kitty-web), and only a message on a miss. A
   PDF or Word read without a range stops at about 13 full pages of text
   (`doc_store::READ_TEXT_CHARS`), counted without whitespace; a range reads
-  up to 80 KB.
+  up to 80 KB. A .json, .jsonl, .csv or .tsv file seen only in part comes with
+  a line telling the model to load it with code (`fs::DATA_FILE_HINT`).
 
   The file edits (`plugins/kitty-doc/src/tools/fs.rs`, review in
   `docs/file-tools-review.md`) hold a per-file lock from read to write
