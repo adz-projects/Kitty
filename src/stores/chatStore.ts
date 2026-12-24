@@ -2589,10 +2589,12 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
             last.draftText = last.draftText ? `${last.draftText}\n\n${last.text}` : last.text;
             last.text = '';
           }
-          if (e.phase === 'tool_call' && last.text.trim()) last.textPaused = true;
           const toolCalls = last.toolCalls.slice();
           const existing = toolCalls.findIndex((t) => t.id === id);
           const prev = existing >= 0 ? toolCalls[existing] : undefined;
+          // A call the engine answers itself may show only its result. Either
+          // way a new card means the text before it was a step of its own.
+          if ((e.phase === 'tool_call' || !prev) && last.text.trim()) last.textPaused = true;
           const meta = extractGooseToolMeta(u);
           const merged: ToolCall = {
             id,

@@ -180,11 +180,21 @@ describe('chatStore adoptOverlayRun', () => {
         call('c2', 'tool_call'),
         text('\n'),
         text('\nDone.'),
+        // Only a result, with no call before it.
+        call('c3', 'tool_call_update'),
+        text('**Answer:** '),
+        // A late result of an earlier call does not break a sentence.
+        call('c2', 'tool_call_update'),
+        text('three.'),
+        { event: 'chat://reasoning-delta', payload: { session_id: sid, text: 'more' } },
+        text('One caveat.'),
       ],
     } as OverlayDrainResult);
     await useChatStore.getState().adoptOverlayRun({ session_id: sid, cwd: '/c/chats/ovp' });
     const last = useChatStore.getState().messages.slice(-1)[0];
-    expect(last?.text).toBe('I will check.\n\nTwo of three hold.\n\nDone.');
+    expect(last?.text).toBe(
+      'I will check.\n\nTwo of three hold.\n\nDone.\n\n**Answer:** three.\n\nOne caveat.'
+    );
   });
 
   it('closes an already-completed overlay turn cleanly when drained.busy is false', async () => {

@@ -797,9 +797,10 @@ async fn consume_stream(
         // Time-based release of whatever text accumulated across this chunk's
         // frames, or immediate per-chunk release for an unrevealed overlay
         // run's first visible answer text (without per-token locking).
-        let unrevealed_visible = unrevealed
-            && !deltas.text.is_empty()
-            && (!deltas.text.contains("<think>") || deltas.text.contains("</think>"));
+        let unrevealed_visible = unrevealed && {
+            let text = deltas.text();
+            !text.is_empty() && (!text.contains("<think>") || text.contains("</think>"))
+        };
         if deltas.due() || unrevealed_visible {
             deltas.flush(app, session_id);
             if unrevealed {
@@ -844,23 +845,44 @@ const DELTA_BATCH_MS: u128 = 25;
 /// flushes once more when it ends.
 #[derive(Default)]
 struct DeltaBatcher {
-    text: String,
-    reasoning: String,
+    /// What is waiting, in the order it arrived. Text on either side of a
+    /// stretch of reasoning stays in two pieces: joined, the webview could not
+    /// tell that a new paragraph starts between them (`resumeText` in
+    /// `messageUtils.ts`), and reasoning sent after text it came before would
+    /// start one in the middle of a sentence.
+    pieces: Vec<(DeltaKind, String)>,
     last_flush: Option<std::time::Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltaKind {
+    Text,
+    Reasoning,
+}
+
 impl DeltaBatcher {
-    fn push_text(&mut self, s: &str) {
-        self.text.push_str(s);
+    fn push(&mut self, kind: DeltaKind, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        match self.pieces.last_mut() {
+            Some((last, piece)) if *last == kind => piece.push_str(s),
+            _ => self.pieces.push((kind, s.to_string())),
+        }
     }
 
-    fn push_reasoning(&mut self, s: &str) {
-        self.reasoning.push_str(s);
+    /// The answer text waiting to go out.
+    fn text(&self) -> String {
+        self.pieces
+            .iter()
+            .filter(|(kind, _)| *kind == DeltaKind::Text)
+            .map(|(_, piece)| piece.as_str())
+            .collect()
     }
 
     /// True once enough time has passed that the buffered text should go out.
     fn due(&self) -> bool {
-        if self.text.is_empty() && self.reasoning.is_empty() {
+        if self.pieces.is_empty() {
             return false;
         }
         match self.last_flush {
@@ -870,23 +892,17 @@ impl DeltaBatcher {
     }
 
     fn flush(&mut self, app: &AppHandle, session_id: &str) {
-        if !self.text.is_empty() {
+        for (kind, piece) in self.pieces.drain(..) {
+            let event = match kind {
+                DeltaKind::Text => "chat://message-delta",
+                DeltaKind::Reasoning => "chat://reasoning-delta",
+            };
             crate::overlay_runs::emit_or_buffer(
                 app,
                 session_id,
-                "chat://message-delta",
-                json!({ "session_id": session_id, "text": self.text }),
+                event,
+                json!({ "session_id": session_id, "text": piece }),
             );
-            self.text.clear();
-        }
-        if !self.reasoning.is_empty() {
-            crate::overlay_runs::emit_or_buffer(
-                app,
-                session_id,
-                "chat://reasoning-delta",
-                json!({ "session_id": session_id, "text": self.reasoning }),
-            );
-            self.reasoning.clear();
         }
         self.last_flush = Some(std::time::Instant::now());
     }
@@ -925,12 +941,12 @@ fn handle_event(
         "llm_delta" => {
             if let Some(text) = content {
                 outcome.reply.push_str(text);
-                deltas.push_text(text);
+                deltas.push(DeltaKind::Text, text);
             }
         }
         "reasoning_delta" => {
             if let Some(text) = content {
-                deltas.push_reasoning(text);
+                deltas.push(DeltaKind::Reasoning, text);
             }
         }
         "memory_recall" => {
@@ -1440,6 +1456,40 @@ pub async fn answer_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fast model's remark, reasoning and answer can land in one batch. They
+    /// go out in the order they came, so the answer starts a new paragraph.
+    #[test]
+    fn a_batch_keeps_text_and_reasoning_in_order() {
+        use DeltaKind::{Reasoning, Text};
+        let mut deltas = DeltaBatcher::default();
+        for (kind, s) in [
+            (Reasoning, "Look"),
+            (Reasoning, " first."),
+            (Text, "I'll "),
+            (Text, "check."),
+            (Reasoning, ""),
+            (Reasoning, "Found it."),
+            (Text, "**Answer:** B"),
+        ] {
+            deltas.push(kind, s);
+        }
+        let got: Vec<(DeltaKind, &str)> = deltas
+            .pieces
+            .iter()
+            .map(|(k, s)| (*k, s.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Reasoning, "Look first."),
+                (Text, "I'll check."),
+                (Reasoning, "Found it."),
+                (Text, "**Answer:** B"),
+            ]
+        );
+        assert_eq!(deltas.text(), "I'll check.**Answer:** B");
+    }
 
     /// The failure this pairing replaced: a step's tool calls run concurrently
     /// (`agent::loop_::execute_tools`), so all three starts arrive before any
