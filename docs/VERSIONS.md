@@ -12,9 +12,9 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
-## Not released yet: summaries of the user's own words
+## Kitty 1.7.4 ↔ BigTiny 3.1.4: summaries of the user's own words
 
-API version unchanged (3). One new session key, `user_text_tag` (API.md, "The
+API version unchanged (3); the tool plugins stay at **2.1.3**. One new session key, `user_text_tag` (API.md, "The
 user's own words"; `agent/user_text.rs`), for apps that send the typed text inside
 a larger prompt. Bacon sets it. Kitty does not, and its chats are summarized
 exactly as before.
