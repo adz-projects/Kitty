@@ -338,13 +338,18 @@ async fn texts(pool: &SqlitePool, session_id: &str, role: &str) -> Vec<String> {
 /// What to ask about this chat's title now, if anything.
 async fn prepare(pool: &SqlitePool, session_id: &str, source: Option<&str>) -> Option<Request> {
     let row = sessions::get_session(pool, session_id).await.ok()??;
+    let tag = crate::agent::user_text::tag_of(row.metadata.as_deref());
+    let own = |t: String| match &tag {
+        Some(tag) => crate::agent::user_text::own_words(&t, tag).to_string(),
+        None => t,
+    };
     let name = row.name.unwrap_or_default();
     if name.is_empty() {
         if let Some(s) = source {
             // A cartridge run's: drawn from what the run is about, for good.
             return first_request(s, None, true);
         }
-        let first = texts(pool, session_id, "user").await.into_iter().next()?;
+        let first = own(texts(pool, session_id, "user").await.into_iter().next()?);
         let reply = texts(pool, session_id, "assistant").await.pop();
         return first_request(&first, reply.as_deref(), false);
     }
@@ -359,8 +364,8 @@ async fn prepare(pool: &SqlitePool, session_id: &str, source: Option<&str>) -> O
     }
     let messages: Vec<Message> = texts(pool, session_id, "user")
         .await
-        .iter()
-        .map(|t| take_apart(t))
+        .into_iter()
+        .map(|t| take_apart(&own(t)))
         .collect();
     (SECOND_LOOK_AT..=SECOND_LOOK_UNTIL)
         .contains(&messages.len())

@@ -258,7 +258,12 @@ impl ContextBuilder {
             // whole, a chat that opened with a very large paste carried it in
             // every prompt forever, out of compaction's reach, and on a small
             // window could never fit again.
-            let text = elide_middle(&text, ANCHOR_MAX_CHARS);
+            // Of a prompt an app wrapped the request in, only the request.
+            let text = match crate::agent::user_text::tag_of(session.metadata.as_deref()) {
+                Some(tag) => crate::agent::user_text::own_words(&text, &tag),
+                None => &text,
+            };
+            let text = elide_middle(text, ANCHOR_MAX_CHARS);
             messages.push(json!({
                 "role": "system",
                 "content": format!("[Original request]\n{text}")
@@ -1777,6 +1782,59 @@ mod tests {
         assert!(
             !anchor_text.contains(&base64_payload[..64]),
             "no base64 in the permanent system head"
+        );
+    }
+
+    /// The anchor holds the request, not the prompt an app wrapped it in, when
+    /// the session names the tag; the live message is still sent whole.
+    #[tokio::test]
+    async fn the_anchor_keeps_only_the_users_words_when_the_session_names_the_tag() {
+        let pool = test_pool().await;
+        sessions::create_session(&pool, "sess-1", "Test")
+            .await
+            .unwrap();
+        let builder = ContextBuilder::new(pool.clone(), TokenManagementConfig::default(), 2);
+        let prompt = "Rules.\n<note>A long note.</note>\n<user_message>\nFix the title.\n</user_message>";
+        let mut seed = vec![json!({"role": "user", "content": prompt})];
+        builder.save_messages("sess-1", &mut seed).await.unwrap();
+        let build = || {
+            builder.build_messages(
+                "sess-1", "next", None, None, None, None, None, None, None, None, None,
+            )
+        };
+        let anchor = |messages: &[Value]| {
+            messages
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .find(|c| c.starts_with("[Original request]"))
+                .map(str::to_string)
+        };
+        sessions::update_metadata_with(&pool, "sess-1", |_| {
+            json!({"user_text_tag": "user_message"})
+        })
+        .await
+        .unwrap();
+        let live = build().await.unwrap();
+        assert!(live.iter().any(|m| m["content"] == prompt), "sent whole");
+        assert_eq!(anchor(&live), None);
+
+        sqlx::query(
+            "UPDATE sessions SET compacted_through_rowid = \
+             (SELECT MAX(rowid) FROM messages) WHERE id = 'sess-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            anchor(&build().await.unwrap()).as_deref(),
+            Some("[Original request]\nFix the title.")
+        );
+        sessions::update_metadata_with(&pool, "sess-1", |_| json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            anchor(&build().await.unwrap()),
+            Some(format!("[Original request]\n{prompt}"))
         );
     }
 

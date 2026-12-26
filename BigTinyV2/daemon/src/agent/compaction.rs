@@ -2181,7 +2181,7 @@ async fn run_compaction_inner(
 
     let values = rows_to_values(&rows);
     // Remove system messages
-    let values: Vec<Value> = values
+    let mut values: Vec<Value> = values
         .into_iter()
         .filter(|v| v.get("role").and_then(|r| r.as_str()) != Some("system"))
         .collect();
@@ -2211,6 +2211,11 @@ async fn run_compaction_inner(
                 .unwrap_or(false)
         })
         .count();
+    // Notes are made from what the user wrote, not from the prompt an app
+    // wrapped it in. Only after the reserve floor, which is about real sizes.
+    if let Some(tag) = crate::agent::user_text::tag_of(session.metadata.as_deref()) {
+        crate::agent::user_text::keep_own_words(&mut values[..candidate_len], &tag);
+    }
     let candidate_rows: &[Value] = &values[..candidate_len];
 
     if candidate_rows.is_empty() {

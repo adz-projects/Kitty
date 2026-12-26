@@ -2232,7 +2232,12 @@ impl AgentLoop {
         self.pathway_fired_signals.clear();
         // Strip inlined attachments/file lists so both memory engines embed the
         // user's actual question (and hit `SharedEmbedCache` with identical text).
-        let recall_query = crate::agent::memorabilia_harvest::strip_turn_attachments(user_message);
+        // The same goes for the prompt an app wraps the question in.
+        let own_words = match crate::agent::user_text::tag_in(&metadata) {
+            Some(tag) => crate::agent::user_text::own_words(user_message, &tag),
+            None => user_message,
+        };
+        let recall_query = crate::agent::memorabilia_harvest::strip_turn_attachments(own_words);
         let recall = async {
             match &resolved_provider_id {
                 _ if no_memory => PathwayRecallInfo::disabled(),
@@ -5833,7 +5838,12 @@ impl AgentLoop {
         .flatten();
         let (content, format) = row?;
         let text = crate::agent::compaction::stored_content_as_text(content.as_deref()?, format.as_deref());
-        let cleaned = crate::agent::memorabilia_harvest::strip_turn_attachments(&text);
+        let tag = crate::agent::user_text::tag_for_session(self.context.pool(), session_id).await;
+        let own_words = match &tag {
+            Some(tag) => crate::agent::user_text::own_words(&text, tag),
+            None => &text,
+        };
+        let cleaned = crate::agent::memorabilia_harvest::strip_turn_attachments(own_words);
         (!cleaned.trim().is_empty()).then_some(cleaned)
     }
 

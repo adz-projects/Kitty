@@ -257,6 +257,15 @@ pub async fn preflight_recall(
     if all_rows.is_empty() {
         return Ok(None);
     }
+    // What the user wrote, not the prompt an app wrapped it in: a recalled
+    // message is cut to its first characters, which would be the wrapping.
+    if let Some(tag) = crate::agent::user_text::tag_for_session(pool, session_id).await {
+        for row in all_rows.iter_mut().filter(|r| r.role == "user") {
+            if let Some(content) = &row.content {
+                row.content = Some(crate::agent::user_text::own_words(content, &tag).to_string());
+            }
+        }
+    }
     // Nothing said in the matched exchanges (only tool steps): no block.
     let said = all_rows.iter().any(|r| {
         (r.role == "user" || r.role == "assistant")
@@ -441,6 +450,39 @@ mod tests {
         assert!(block.contains("Aggregation checkpoints"));
         // The later exchange (rowid 3/4 > compacted_through=2) must not leak.
         assert!(!block.contains("Draft done"));
+    }
+
+    #[tokio::test]
+    async fn a_recalled_message_is_the_users_own_words_when_the_session_names_the_tag() {
+        let pool = test_pool().await;
+        crate::storage::sessions::create_session(&pool, "s1", "Test")
+            .await
+            .unwrap();
+        let prompt = format!(
+            "{}\n<user_message>\nSet checkpoints at week 5.\n</user_message>",
+            "Rules about sources. ".repeat(400)
+        );
+        insert(
+            &pool,
+            &[
+                row(1, "s1", "user", &prompt),
+                row(2, "s1", "assistant", "Checkpoints set."),
+            ],
+        )
+        .await;
+        let cfg = MemoryConfig::default();
+        let recall = || preflight_recall(&pool, "s1", "why did we set checkpoints", 2, &cfg);
+        let whole = recall().await.unwrap().unwrap();
+        assert!(whole.contains("Rules about sources"));
+        assert!(!whole.contains("week 5"), "cut before the question");
+        crate::storage::sessions::update_metadata_with(&pool, "s1", |_| {
+            serde_json::json!({"user_text_tag": "user_message"})
+        })
+        .await
+        .unwrap();
+        let own = recall().await.unwrap().unwrap();
+        assert!(own.contains("user: Set checkpoints at week 5."), "{own}");
+        assert!(!own.contains("Rules about sources"), "{own}");
     }
 
     #[tokio::test]

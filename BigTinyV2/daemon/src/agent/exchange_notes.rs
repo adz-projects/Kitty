@@ -1441,7 +1441,10 @@ async fn write_newest(
     else {
         return (0, false);
     };
-    let values = crate::agent::compaction::rows_to_values(&rows);
+    let mut values = crate::agent::compaction::rows_to_values(&rows);
+    if let Some(tag) = crate::agent::user_text::tag_of(session.metadata.as_deref()) {
+        crate::agent::user_text::keep_own_words(&mut values, &tag);
+    }
     let exchanges = crate::agent::compaction::group_into_exchanges(&values);
     let starts: Vec<i64> = exchanges
         .iter()
@@ -1995,6 +1998,97 @@ mod tests {
             total_calls as i64, stored,
             "one call per note, none repeated (after the turn: {after_turn})"
         );
+    }
+
+    /// An app that wraps the typed text in a larger prompt names the tag
+    /// around it (`user_text_tag`); its summaries are then made from the typed
+    /// text alone, and without the key from the whole message, as before.
+    #[tokio::test]
+    async fn a_pass_reads_only_the_users_own_words_when_the_session_names_the_tag() {
+        use std::sync::Arc;
+
+        struct Seen(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl adaptive_pathway::traits::StructuredChat for Seen {
+            async fn structured_chat(
+                &self,
+                messages: Vec<Value>,
+                _schema: &Value,
+            ) -> Result<Value, String> {
+                let prompt = messages[1]["content"].as_str().unwrap_or("").to_string();
+                self.0.lock().unwrap().push(prompt);
+                Err("no model".into())
+            }
+        }
+
+        async fn folded(tag: Option<&str>) -> (String, String) {
+            let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            crate::storage::apps::register_app(&pool, "notes", "Notes", "k1")
+                .await
+                .unwrap();
+            crate::storage::sessions::create_session_for_app(&pool, "s", "s", "notes")
+                .await
+                .unwrap();
+            if let Some(tag) = tag {
+                let tag = tag.to_string();
+                crate::storage::sessions::update_metadata_with(&pool, "s", move |_| {
+                    json!({ "user_text_tag": tag })
+                })
+                .await
+                .unwrap();
+            }
+            for i in 0..6 {
+                let prompt = format!(
+                    "Follow the sourcing rules.\n<note>My name is Captain Nemo and I live in a \
+                     submarine.</note>\n<user_message>\nTighten paragraph {i}. I work as a \
+                     translator.\n</user_message>"
+                );
+                insert(&pool, "user", &prompt, None, None).await;
+                insert(&pool, "assistant", "Tightened.", None, None).await;
+            }
+            let seen = Arc::new(Seen(Default::default()));
+            let chain = SummarizerChain::new(
+                Some(seen.clone()),
+                Arc::new(crate::provider::router::ProviderRouter::default()),
+                Default::default(),
+            )
+            .with_local_window(Some(32_768));
+            crate::agent::compaction::run_compaction(
+                &pool,
+                "s",
+                &chain,
+                None,
+                None,
+                &crate::config::TokenManagementConfig::default(),
+                &Default::default(),
+                &Default::default(),
+                8_000,
+                true,
+                None,
+            )
+            .await
+            .expect("the pass folds");
+            let session = crate::storage::sessions::get_session(&pool, "s")
+                .await
+                .unwrap()
+                .unwrap();
+            let asked = seen.0.lock().unwrap().join("\n");
+            (session.memory_slots.unwrap(), asked)
+        }
+
+        let (slots, asked) = folded(Some("user_message")).await;
+        assert!(slots.contains("Tighten paragraph 0"), "{slots}");
+        assert!(slots.contains("translator"), "{slots}");
+        for text in [&slots, &asked] {
+            assert!(!text.contains("Nemo"), "the note is not the user: {text}");
+            assert!(!text.contains("sourcing rules"), "{text}");
+        }
+        assert!(asked.contains("Tighten paragraph 0"), "{asked}");
+
+        let (slots, asked) = folded(None).await;
+        assert!(slots.contains("Nemo"), "unchanged without the key: {slots}");
+        assert!(asked.contains("sourcing rules"), "{asked}");
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod title;
 pub mod tokens;
 pub mod tool_gate;
 pub mod types;
+pub mod user_text;
 pub mod viz_view;
 pub mod web_budget;
 

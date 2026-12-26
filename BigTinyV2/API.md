@@ -155,6 +155,20 @@ interactive turns at once across all its sessions (default 16; `0` is no
 limit). Past it `POST /send` is **429** with `Retry-After: 5` and
 `{"error", "reason": "app_turn_limit"}`. Other apps are unaffected.
 
+### The user's own words
+
+An app that wraps what someone typed in a larger prompt (instructions, a
+document, search results) can say which part they wrote: `user_text_tag`, set
+through `PATCH /api/chat/{id}/config`, names the tag around it. With
+`{"user_text_tag": "user_message"}`, the text inside the **last**
+`<user_message>…</user_message>` of a user message is what compaction and its
+notes, the `[Original request]` anchor, history recall and automatic titles
+read. The model is still sent the whole message, on its own turn and while it
+stays in the live tail. A message without the tag is read whole. The name is up
+to 64 letters, digits, `_` or `-`; absent, or anything else, nothing changes. It
+applies to summaries made from then on, and a fork inherits it. An engine that
+does not know the key ignores it.
+
 ## Streaming
 
 `data: {json}` terminated by a blank line, optionally preceded by `id: <n>`.
