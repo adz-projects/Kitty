@@ -261,11 +261,11 @@ binaries still match their source (CI runs it). Full detail in
   saved in the chat's `outputs/`, its web reads are refused until something
   is saved there (draft first, then check; `agent/checkpoint.rs`, not in
   cartridge runs). Searches have a budget for the whole reply, its
-  specialists' included (`agent/web_budget.rs`): a nudge at 6, a stop at 10
+  specialists' included (`agent/web_budget.rs`): a nudge at 5, a stop at 10
   until a file is saved in `outputs/` during the reply, a stop for good at 20.
-  The notes at 6 and 10 say how many distinct results the searches returned and
-  how many of them were read, and ask for the 3 - 5 most relevant ones
-  before another search or the answer. When the plan's last step is
+  The notes at 5 and 10 say how many distinct results the searches returned and
+  how many of them were read, and ask for the most relevant ones (one or two,
+  then 3 - 5) before another search or the answer. When the plan's last step is
   done in a reply that searched, one more note asks for an answer to every
   question, for each option the user named, and names the results that never
   loaded (not to be cited as read).

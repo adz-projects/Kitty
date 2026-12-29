@@ -28,7 +28,7 @@ use dashmap::DashMap;
 use serde_json::Value;
 
 /// Searches after which the reply is asked whether it needs more.
-pub const NUDGE_AT: u32 = 6;
+pub const NUDGE_AT: u32 = 5;
 /// Searches after which searching closes until a file is saved.
 pub const PAUSE_AT: u32 = 10;
 /// Searches after which searching closes for the rest of the reply.
@@ -256,8 +256,8 @@ impl WebBudget {
             format!(
                 "Before you search again, check the results you already have.{have} If you \
                  already have enough information, answer now. If you need more, start by reading \
-                 the 3 - 5 most relevant of these results. Search again only for something they \
-                 don't cover. Skip results that look irrelevant."
+                 the one or two most relevant of these results. Search again only if absolutely \
+                 necessary. Skip results that look irrelevant."
             )
         } else {
             return None;
@@ -338,7 +338,7 @@ mod tests {
         let b = WebBudget::begin("wb-counts", None, false);
         let page = json!({"status": "success", "data": "text"}).to_string();
         let error = json!({"status": "error", "error_code": "X"}).to_string();
-        for i in 0..5 {
+        for i in 0..4 {
             b.count_search(&results(&[
                 "https://www.same.org/a/",
                 &format!("https://{i}.org"),
@@ -351,13 +351,13 @@ mod tests {
         let n = b.count_search(&results(&["https://6.org"]));
         let note = b.search_note(&[n], true).unwrap();
         assert!(
-            note.contains("returned 7 results so far and you have read 1."),
+            note.contains("returned 6 results so far and you have read 1."),
             "{note}"
         );
-        assert!(note.contains("3 - 5 most relevant of these"), "{note}");
+        assert!(note.contains("one or two most relevant of these"), "{note}");
 
-        // Four at once reach 10: one note, over all of them.
-        let counts: Vec<u32> = (0..4)
+        // Five at once reach 10: one note, over all of them.
+        let counts: Vec<u32> = (0..5)
             .map(|i| b.count_search(&results(&[&format!("https://n{i}.org")])))
             .collect();
         let note = b.search_note(&counts, false).unwrap();
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_passes_6_and_10_gets_the_closing_note_alone() {
+    fn a_step_that_passes_5_and_10_gets_the_closing_note_alone() {
         let b = WebBudget::begin("wb-both", None, false);
         let counts: Vec<u32> = (0..12).map(|_| b.count_search("not json")).collect();
         let note = b.search_note(&counts, true).unwrap();
@@ -401,13 +401,13 @@ mod tests {
     }
 
     #[test]
-    fn nudges_at_6_and_closes_at_10_until_a_file_is_saved() {
+    fn nudges_at_5_and_closes_at_10_until_a_file_is_saved() {
         let b = WebBudget::begin("wb-lines", None, false);
-        assert!(search(&b, 5).is_empty());
+        assert!(search(&b, 4).is_empty());
         let nudge = search(&b, 1);
         assert!(nudge[0].contains("Before you search again"), "{nudge:?}");
         assert!(b.search_refusal(true).is_none());
-        let closing = search(&b, 4);
+        let closing = search(&b, 5);
         assert_eq!(closing.len(), 1);
         assert!(closing[0].contains("now closed"), "{closing:?}");
         assert!(b.search_refusal(true).unwrap().contains("outputs/"));
@@ -425,7 +425,7 @@ mod tests {
     fn a_file_saved_early_skips_the_stop_at_10() {
         let b = WebBudget::begin("wb-early", None, false);
         b.note_saved();
-        assert_eq!(search(&b, 10).len(), 1, "the nudge at 6 alone");
+        assert_eq!(search(&b, 10).len(), 1, "the nudge at 5 alone");
         assert!(b.search_refusal(true).is_none());
     }
 
