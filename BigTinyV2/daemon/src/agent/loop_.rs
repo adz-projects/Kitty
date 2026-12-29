@@ -1390,12 +1390,9 @@ fn repeated_failure(
 
 /// Counts the pages a web read takes the turn to, and carries the note on the
 /// read that closes research (`agent::checkpoint`): enough pages, nothing
-/// saved in `outputs/` yet. A search counts towards the reply's search
-/// budget and carries that note instead (`agent::web_budget`). `can_save`:
-/// whether this session could save a file for the user.
+/// saved in `outputs/` yet.
 fn research_note_at(
     web: &WebBudget,
-    can_save: bool,
     outputs: &crate::agent::checkpoint::OutputsWatch,
     tc: &ToolCall,
     result: &str,
@@ -1403,16 +1400,12 @@ fn research_note_at(
 ) -> Option<String> {
     let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
     // Only a scrape reads pages: decide that before parsing anything.
-    let search = crate::agent::web_budget::is_search(name);
-    if !(search || name == "lean_web_scrape")
+    if name != "lean_web_scrape"
         || result.starts_with("[Tool '")
         || result.starts_with("Not run: ")
         || reports_tool_error(result)
     {
         return None;
-    }
-    if search {
-        return web.note_search(can_save);
     }
     let args = call_args(tc);
     let pages = crate::agent::checkpoint::pages_in_call(name, &args);
@@ -1421,6 +1414,23 @@ fn research_note_at(
     }
     let (before, after) = web.add_pages(pages);
     crate::agent::checkpoint::research_closing_note_at(before, after, outputs, gate_pages)
+}
+
+/// Tells the reply's web budget what one call's whole result held, before it
+/// is shortened for the conversation: what a search found, which pages a read
+/// loaded. Returns the count a search that ran brings the reply to.
+fn count_web_call(web: &WebBudget, tc: &ToolCall, result: &str) -> Option<u32> {
+    let name = tc.function.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if result.starts_with("[Tool '") || result.starts_with("Not run: ") {
+        return None;
+    }
+    if crate::agent::web_budget::is_search(name) {
+        return (!reports_tool_error(result)).then(|| web.count_search(result));
+    }
+    if name == "lean_web_scrape" {
+        web.note_read(&crate::agent::checkpoint::urls_in_call(&call_args(tc)), result);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1432,7 +1442,6 @@ fn research_note(
 ) -> Option<String> {
     research_note_at(
         web,
-        true,
         outputs,
         tc,
         result,
@@ -3352,6 +3361,8 @@ impl AgentLoop {
         // The plan was finished this turn, and the model has not been told
         // since that it is working beyond it.
         let mut plan_finished = false;
+        // Said once a turn (`WebBudget::answer_note`).
+        let mut answer_note_given = false;
         // `outputs/` from step to step, and whether the step just granted
         // more steps at a checkpoint (the turn is trimmed on the next one).
         let mut outputs = crate::agent::checkpoint::OutputsWatch::new(session_cwd);
@@ -5202,6 +5213,12 @@ impl AgentLoop {
             // reads carried a turn past it before any shrink could run
             // (`compaction::fit_step_results`).
             let mut tool_results = tool_results;
+            let search_counts: Vec<u32> = turn_tool_calls
+                .iter()
+                .zip(&tool_results)
+                .filter_map(|(tc, result)| count_web_call(&web, tc, result))
+                .collect();
+            let search_note = web.search_note(&search_counts, can_save);
             // Items this turn already returned, shortened to what changed. An
             // earlier result of this same step does not count as shown: it
             // may yet be cut to fit, just below.
@@ -5282,9 +5299,15 @@ impl AgentLoop {
                 tc.function.get("name").and_then(|v| v.as_str()) == Some(crate::plan::PLAN_TOOL)
             });
             let mut beyond_plan = None;
+            let mut answer_note = None;
             if plan_called {
                 let stored = crate::plan::load(pool, session_id).await;
                 plan_finished = stored.as_ref().is_some_and(crate::plan::Plan::is_finished);
+                // The model answers next.
+                if plan_finished && !answer_note_given && !delegate {
+                    answer_note = web.answer_note();
+                    answer_note_given = answer_note.is_some();
+                }
                 task_plan = stored.filter(crate::plan::Plan::is_open);
             } else if plan_finished && !real_calls.is_empty() && chat_notes {
                 plan_finished = false;
@@ -5351,7 +5374,6 @@ impl AgentLoop {
                 };
                 let result = match research_note_at(
                     &web,
-                    can_save,
                     &outputs,
                     tc,
                     &result,
@@ -5362,10 +5384,12 @@ impl AgentLoop {
                 };
                 let content = if idx == last {
                     format!(
-                        "{result}{}{}{}{}{}",
+                        "{result}{}{}{}{}{}{}{}",
                         office_note.as_deref().unwrap_or(""),
                         nudge.as_deref().unwrap_or(""),
                         tally.as_deref().unwrap_or(""),
+                        search_note.as_deref().unwrap_or(""),
+                        answer_note.as_deref().unwrap_or(""),
                         beyond_plan.unwrap_or(""),
                         plan_note.as_deref().unwrap_or("")
                     )

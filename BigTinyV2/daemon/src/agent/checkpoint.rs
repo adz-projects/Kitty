@@ -315,30 +315,32 @@ pub fn research_closing_note(before: u32, after: u32, outputs: &OutputsWatch) ->
 /// Most pages one `lean_web_scrape` call actually fetches (mirrors kitty-web).
 const MAX_PAGES_PER_CALL: usize = 6;
 
-/// Pages a web call reads: unique non-empty URLs across `url` and `urls`,
-/// capped at `MAX_PAGES_PER_CALL`.
+/// Pages a web call reads: the addresses it gives, at most
+/// `MAX_PAGES_PER_CALL`.
 pub fn pages_in_call(tool: &str, args: &serde_json::Value) -> u32 {
     if tool != "lean_web_scrape" {
         return 0;
     }
-    let mut seen: Vec<&str> = Vec::new();
-    if let Some(u) = args.get("url").and_then(serde_json::Value::as_str) {
+    urls_in_call(args).len() as u32
+}
+
+/// The addresses a `lean_web_scrape` call fetches: unique and non-empty across
+/// `url` and `urls`, capped at `MAX_PAGES_PER_CALL`.
+pub fn urls_in_call(args: &serde_json::Value) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let one = args.get("url").into_iter();
+    let many = args.get("urls").and_then(serde_json::Value::as_array);
+    for u in one
+        .chain(many.into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+    {
         let u = u.trim();
-        if !u.is_empty() {
-            seen.push(u);
+        if !u.is_empty() && !seen.iter().any(|s| s == u) {
+            seen.push(u.to_string());
         }
     }
-    if let Some(arr) = args.get("urls").and_then(serde_json::Value::as_array) {
-        for item in arr {
-            if let Some(u) = item.as_str() {
-                let u = u.trim();
-                if !u.is_empty() && !seen.contains(&u) {
-                    seen.push(u);
-                }
-            }
-        }
-    }
-    seen.len().min(MAX_PAGES_PER_CALL) as u32
+    seen.truncate(MAX_PAGES_PER_CALL);
+    seen
 }
 
 /// The checkpoint message: the turn's facts, advice that follows from them,

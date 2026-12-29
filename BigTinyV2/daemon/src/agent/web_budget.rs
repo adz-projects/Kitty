@@ -9,15 +9,23 @@
 //! Searches: a nudge at [`NUDGE_AT`], a stop at [`PAUSE_AT`] that is lifted
 //! once a file is saved in `outputs/` during the reply, and a stop for the
 //! rest of the reply at [`STOP_AT`]. Calls of one step run together, so a
-//! step that crosses a line finishes. Page reads keep their own limit
-//! (`agent::checkpoint`), over the shared count.
+//! step that crosses a line finishes, and one note follows its last result.
+//! Page reads keep their own limit (`agent::checkpoint`), over the shared
+//! count.
+//!
+//! The budget also remembers what the searches found and which of it was read
+//! ([`Sources`]), so the notes state facts: how many results there are and how
+//! many were read, and, just before the answer ([`WebBudget::answer_note`]),
+//! which pages never loaded.
 //!
 //! A cartridge run is exempt: its stages were tuned with limits of their own.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use dashmap::DashMap;
+use serde_json::Value;
 
 /// Searches after which the reply is asked whether it needs more.
 pub const NUDGE_AT: u32 = 6;
@@ -38,6 +46,58 @@ pub struct WebBudget {
     searches: AtomicU32,
     pages: AtomicU32,
     saved: AtomicBool,
+    sources: Mutex<Sources>,
+}
+
+/// A page the searches returned.
+#[derive(Debug)]
+struct Found {
+    url: String,
+    /// Its place in the order results came.
+    order: usize,
+}
+
+/// What the reply's searches found, and what became of it. Keyed by
+/// [`page_key`].
+#[derive(Debug, Default)]
+struct Sources {
+    found: HashMap<String, Found>,
+    read: HashSet<String>,
+    failed: HashSet<String>,
+}
+
+/// Most pages that did not load that [`WebBudget::answer_note`] names.
+const MAX_FAILED_NAMED: usize = 3;
+
+/// An address without what does not change the page: scheme, `www.`, fragment,
+/// closing slash.
+fn page_key(url: &str) -> String {
+    let u = url.trim().to_ascii_lowercase();
+    let u = u.split('#').next().unwrap_or_default();
+    let u = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .unwrap_or(u);
+    u.strip_prefix("www.")
+        .unwrap_or(u)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The addresses in a search's reply: every listed object's `url`.
+fn collect_results(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(list) => {
+            for v in list {
+                match v.get("url").and_then(Value::as_str) {
+                    Some(url) => out.push(url.to_string()),
+                    None => collect_results(v, out),
+                }
+            }
+        }
+        Value::Object(map) => map.values().for_each(|v| collect_results(v, out)),
+        _ => {}
+    }
 }
 
 /// Whether a tool searches the web.
@@ -60,6 +120,7 @@ impl WebBudget {
             searches: AtomicU32::new(0),
             pages: AtomicU32::new(0),
             saved: AtomicBool::new(false),
+            sources: Mutex::default(),
         });
         OPEN.insert(session_id.to_string(), Arc::downgrade(&own));
         own
@@ -106,33 +167,140 @@ impl WebBudget {
         })
     }
 
-    /// Counts a search that ran. Returns the note its result carries when it
-    /// reaches one of the lines.
-    pub fn note_search(&self, can_save: bool) -> Option<String> {
-        let n = self.searches.fetch_add(1, Ordering::Relaxed) + 1;
+    fn sources(&self) -> MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a search that ran and remembers what `result` lists. Returns the
+    /// count, for [`Self::search_note`].
+    pub fn count_search(&self, result: &str) -> u32 {
+        let mut listed = Vec::new();
+        if let Ok(v) = serde_json::from_str::<Value>(result) {
+            collect_results(&v["data"], &mut listed);
+        }
+        let mut s = self.sources();
+        for url in listed {
+            let key = page_key(&url);
+            if !key.is_empty() {
+                let order = s.found.len();
+                s.found.entry(key).or_insert(Found { url, order });
+            }
+        }
+        drop(s);
+        self.searches.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Remembers which of `urls`, asked for in one read, loaded.
+    pub fn note_read(&self, urls: &[String], result: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(result) else {
+            return;
+        };
+        let loaded = |v: &Value| v.get("status").and_then(Value::as_str) == Some("success");
+        let pages = [&v["data"]["pages"], &v["data"], &v["pages"]]
+            .into_iter()
+            .find_map(Value::as_array);
+        let outcomes: Vec<(String, bool)> = match pages {
+            // Read together, each page has its own status.
+            Some(pages) if urls.len() > 1 => pages
+                .iter()
+                .filter_map(|p| {
+                    let one = p.get("result").unwrap_or(p);
+                    Some((page_key(p.get("url")?.as_str()?), loaded(one)))
+                })
+                .collect(),
+            _ => urls.iter().map(|u| (page_key(u), loaded(&v))).collect(),
+        };
+        let mut s = self.sources();
+        for (key, ok) in outcomes {
+            if ok {
+                s.failed.remove(&key);
+                s.read.insert(key);
+            } else if !s.read.contains(&key) {
+                s.failed.insert(key);
+            }
+        }
+    }
+
+    /// `35 results so far and you have read 2`: distinct pages the searches
+    /// returned, and how many of those loaded when opened.
+    fn results_line(&self) -> Option<(usize, usize)> {
+        let s = self.sources();
+        let read = s.found.keys().filter(|k| s.read.contains(*k)).count();
+        (!s.found.is_empty()).then_some((s.found.len(), read))
+    }
+
+    /// The note after a step whose searches brought the counts `counts`, when
+    /// one of them reached a line. The furthest line speaks for the step.
+    pub fn search_note(&self, counts: &[u32], can_save: bool) -> Option<String> {
         if self.exempt {
             return None;
         }
-        let note = match n {
-            NUDGE_AT => format!(
-                "That makes {n} searches for this reply. If what you have answers the question, \
-                 answer now and say what you could not confirm. Search again only for something \
-                 that would change the answer."
-            ),
-            PAUSE_AT if self.paused(n) => format!(
-                "That makes {n} searches for this reply, and searching is now closed. \
-                 {ANSWER_NOW}{}",
+        let found = self.results_line();
+        let note = if counts.contains(&STOP_AT) {
+            format!("That makes {STOP_AT} searches, the most one reply may make. {ANSWER_NOW}")
+        } else if counts.contains(&PAUSE_AT) && self.paused(PAUSE_AT) {
+            let have = found.map_or(String::new(), |(n, read)| {
+                format!(" Your searches have returned {n} results and you have read {read}.")
+            });
+            format!(
+                "Searching is now closed.{have} If you already have enough information, answer \
+                 now. If you need more, read the 3 - 5 most relevant results you have not yet \
+                 read, then answer. Skip results that look irrelevant. In your answer, say what \
+                 you could not confirm.{}",
                 if can_save { REOPENS } else { "" }
-            ),
-            STOP_AT => {
-                format!("That makes {n} searches, the most one reply may make. {ANSWER_NOW}")
-            }
-            _ => return None,
+            )
+        } else if counts.contains(&NUDGE_AT) {
+            let have = found.map_or(String::new(), |(n, read)| {
+                format!(" Your searches have returned {n} results so far and you have read {read}.")
+            });
+            format!(
+                "Before you search again, check the results you already have.{have} If you \
+                 already have enough information, answer now. If you need more, start by reading \
+                 the 3 - 5 most relevant of these results. Search again only for something they \
+                 don't cover. Skip results that look irrelevant."
+            )
+        } else {
+            return None;
         };
         Some(format!("\n\n[note] {note}"))
     }
+
+    /// The note just before the answer, when the plan's last step is done, for
+    /// a reply that searched: a check that the answer covers the whole
+    /// question, and the results that never loaded.
+    pub fn answer_note(&self) -> Option<String> {
+        if self.exempt || self.searches.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let s = self.sources();
+        let mut failed: Vec<&Found> = s
+            .found
+            .iter()
+            .filter(|(k, _)| s.failed.contains(*k))
+            .map(|(_, f)| f)
+            .collect();
+        failed.sort_by_key(|f| f.order);
+        let mut note = format!("\n\n[note] {COVER_ALL}");
+        if !failed.is_empty() {
+            let urls: Vec<&str> = failed
+                .iter()
+                .take(MAX_FAILED_NAMED)
+                .map(|f| f.url.as_str())
+                .collect();
+            note.push_str(&format!(
+                "\nSeen only as excerpts, because the page did not load: {}. Don't cite these as \
+                 pages you read.",
+                urls.join(", ")
+            ));
+        }
+        Some(note)
+    }
 }
 
+/// Half the answers in the trial skipped one of two options the user named.
+const COVER_ALL: &str = "Before you answer, reread the user's message. Answer every question in \
+                         it, for each option the user named. Where you found no figure, give an \
+                         estimate and say what it rests on, or say what you could not confirm.";
 const ANSWER_NOW: &str = "Answer now from what you have, and say what you could not confirm.";
 /// Only for a reply that is to end in a file, so it does not invite one
 /// nobody asked for.
@@ -149,9 +317,87 @@ impl Drop for WebBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn search(b: &WebBudget, times: u32) -> Vec<String> {
-        (0..times).filter_map(|_| b.note_search(true)).collect()
+        (0..times)
+            .filter_map(|_| b.search_note(&[b.count_search("{}")], true))
+            .collect()
+    }
+
+    fn results(urls: &[&str]) -> String {
+        let data: Vec<Value> = urls
+            .iter()
+            .map(|u| json!({"url": u, "title": "t", "snippet": "s"}))
+            .collect();
+        json!({"status": "success", "data": data}).to_string()
+    }
+
+    #[test]
+    fn the_notes_count_distinct_results_and_pages_that_loaded() {
+        let b = WebBudget::begin("wb-counts", None, false);
+        let page = json!({"status": "success", "data": "text"}).to_string();
+        let error = json!({"status": "error", "error_code": "X"}).to_string();
+        for i in 0..5 {
+            b.count_search(&results(&[
+                "https://www.same.org/a/",
+                &format!("https://{i}.org"),
+            ]));
+        }
+        b.note_read(&["http://same.org/a#top".into()], &page);
+        b.note_read(&["https://1.org".into()], &error);
+        // Read, but no search returned it.
+        b.note_read(&["https://elsewhere.org".into()], &page);
+        let n = b.count_search(&results(&["https://6.org"]));
+        let note = b.search_note(&[n], true).unwrap();
+        assert!(
+            note.contains("returned 7 results so far and you have read 1."),
+            "{note}"
+        );
+        assert!(note.contains("3 - 5 most relevant of these"), "{note}");
+
+        // Four at once reach 10: one note, over all of them.
+        let counts: Vec<u32> = (0..4)
+            .map(|i| b.count_search(&results(&[&format!("https://n{i}.org")])))
+            .collect();
+        let note = b.search_note(&counts, false).unwrap();
+        assert!(note.contains("Searching is now closed. Your searches have returned 11 results and you have read 1."), "{note}");
+        assert!(!note.contains("outputs/"));
+    }
+
+    #[test]
+    fn a_step_that_passes_6_and_10_gets_the_closing_note_alone() {
+        let b = WebBudget::begin("wb-both", None, false);
+        let counts: Vec<u32> = (0..12).map(|_| b.count_search("not json")).collect();
+        let note = b.search_note(&counts, true).unwrap();
+        assert!(note.contains("now closed. If you already have"), "{note}");
+        assert!(!note.contains("Before you search again"));
+    }
+
+    #[test]
+    fn before_the_answer_it_asks_for_every_part_and_names_what_did_not_load() {
+        let b = WebBudget::begin("wb-answer", None, false);
+        assert!(b.answer_note().is_none(), "a reply that never searched");
+        b.count_search(&results(&["https://down.org", "https://read.org"]));
+        let note = b.answer_note().unwrap();
+        assert!(note.contains("each option the user named"), "{note}");
+        assert!(!note.contains("did not load"), "{note}");
+        let urls = [
+            "https://read.org".to_string(),
+            "https://down.org".to_string(),
+        ];
+        // Several pages at once, one of which failed.
+        let reply = json!({"status": "success", "data": {"pages": [
+            {"url": urls[0], "status": "success", "data": "x"},
+            {"url": urls[1], "status": "error"}
+        ]}});
+        b.note_read(&urls, &reply.to_string());
+        let note = b.answer_note().unwrap();
+        assert!(note.contains("https://down.org. Don't cite"), "{note}");
+        assert!(!note.contains("read.org"), "{note}");
+        // A page that loads on a second try is read.
+        b.note_read(&urls[1..], r#"{"status": "success", "data": "x"}"#);
+        assert!(!b.answer_note().unwrap().contains("did not load"));
     }
 
     #[test]
@@ -159,7 +405,7 @@ mod tests {
         let b = WebBudget::begin("wb-lines", None, false);
         assert!(search(&b, 5).is_empty());
         let nudge = search(&b, 1);
-        assert!(nudge[0].contains("6 searches"), "{nudge:?}");
+        assert!(nudge[0].contains("Before you search again"), "{nudge:?}");
         assert!(b.search_refusal(true).is_none());
         let closing = search(&b, 4);
         assert_eq!(closing.len(), 1);

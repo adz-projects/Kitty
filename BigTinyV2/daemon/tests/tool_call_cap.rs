@@ -252,7 +252,7 @@ async fn a_specialist_is_held_to_its_parents_search_budget() {
 
     let parents = bigtiny2::agent::web_budget::WebBudget::begin("budget-parent", None, false);
     for _ in 0..10 {
-        parents.note_search(true);
+        parents.count_search("{}");
     }
     let ran = orchestrator
         .run(DelegateRun {

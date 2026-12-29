@@ -263,6 +263,12 @@ binaries still match their source (CI runs it). Full detail in
   cartridge runs). Searches have a budget for the whole reply, its
   specialists' included (`agent/web_budget.rs`): a nudge at 6, a stop at 10
   until a file is saved in `outputs/` during the reply, a stop for good at 20.
+  The notes at 6 and 10 say how many distinct results the searches returned and
+  how many of them were read, and ask for the 3 - 5 most relevant ones
+  before another search or the answer. When the plan's last step is
+  done in a reply that searched, one more note asks for an answer to every
+  question, for each option the user named, and names the results that never
+  loaded (not to be cited as read).
   The page count is shared the same way. Before a call is
   validated, the engine converts a list or object sent as JSON text and a
   record sent where text is wanted (`{"text": …}` for a plan step), as it
