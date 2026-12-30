@@ -3,7 +3,7 @@ import tseslint from 'typescript-eslint';
 import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
-  { ignores: ['dist', '**/target*/**', 'node_modules', 'plugins'] },
+  { ignores: ['dist', '**/target*/**', 'node_modules', 'plugins', 'evals'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

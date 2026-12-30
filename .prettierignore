@@ -7,4 +7,5 @@ docs
 *.md
 plugins
 BigTinyV2
+evals
 src-tauri/resources
