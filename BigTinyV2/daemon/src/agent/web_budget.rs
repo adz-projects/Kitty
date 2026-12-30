@@ -6,12 +6,14 @@
 //! twelve `researcher` specialists, each with a page limit of its own. So one
 //! count covers the whole reply. A specialist joins its parent's.
 //!
-//! Searches: a nudge at [`NUDGE_AT`], a stop at [`PAUSE_AT`] that is lifted
-//! once a file is saved in `outputs/` during the reply, and a stop for the
-//! rest of the reply at [`STOP_AT`]. Calls of one step run together, so a
-//! step that crosses a line finishes, and one note follows its last result.
-//! Page reads keep their own limit (`agent::checkpoint`), over the shared
-//! count.
+//! Searches: up to [`FIRST_STEP_MAX_SEARCHES`] in the first search step and
+//! [`NEXT_STEP_MAX_SEARCHES`] per step thereafter, with a nudge after the
+//! first search step, a nudge at [`NUDGE_AT`], a stop at [`PAUSE_AT`] that is
+//! lifted once a file is saved in `outputs/` during the reply, and a stop for
+//! the rest of the reply at [`STOP_AT`]. Admitted calls of one step run
+//! together, so a step that crosses a line finishes, and one note follows its
+//! last result. Page reads keep their own limit (`agent::checkpoint`), over
+//! the shared count.
 //!
 //! The budget also remembers what the searches found and which of it was read
 //! ([`Sources`]), so the notes state facts: how many results there are and how
@@ -27,6 +29,10 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use dashmap::DashMap;
 use serde_json::Value;
 
+/// Most parallel searches admitted in the reply's first search step.
+pub const FIRST_STEP_MAX_SEARCHES: usize = 3;
+/// Most parallel searches admitted in each search step after the first.
+pub const NEXT_STEP_MAX_SEARCHES: usize = 2;
 /// Searches after which the reply is asked whether it needs more.
 pub const NUDGE_AT: u32 = 5;
 /// Searches after which searching closes until a file is saved.
@@ -124,6 +130,37 @@ impl WebBudget {
         });
         OPEN.insert(session_id.to_string(), Arc::downgrade(&own));
         own
+    }
+
+    pub fn searches(&self) -> u32 {
+        self.searches.load(Ordering::Relaxed)
+    }
+
+    /// Snapshots whether this is the reply's first search step and the max
+    /// parallel searches the step may run (`None` when exempt). One atomic
+    /// load keeps both decisions consistent if a specialist shares the budget.
+    pub fn begin_search_step(&self) -> (bool, Option<usize>) {
+        let first_step = self.searches() == 0;
+        let limit = (!self.exempt).then_some(if first_step {
+            FIRST_STEP_MAX_SEARCHES
+        } else {
+            NEXT_STEP_MAX_SEARCHES
+        });
+        (first_step, limit)
+    }
+
+    /// The refusal returned for extra searches in a step that already reached
+    /// its per-step limit from [`Self::begin_search_step`].
+    pub fn step_limit_refusal(first_step: bool, limit: usize) -> String {
+        let when = if first_step {
+            ""
+        } else {
+            " after the first search step"
+        };
+        format!(
+            "Not run: at most {limit} web searches at a time{when}. Read the results that ran, \
+             then shape your next queries from what you learned."
+        )
     }
 
     pub fn pages(&self) -> u32 {
@@ -230,16 +267,16 @@ impl WebBudget {
     }
 
     /// The note after a step whose searches brought the counts `counts`, when
-    /// one of them reached a line. The furthest line speaks for the step.
-    pub fn search_note(&self, counts: &[u32], can_save: bool) -> Option<String> {
+    /// one of them reached a line (or on the reply's first search step). The
+    /// furthest line speaks for the step.
+    pub fn search_note(&self, counts: &[u32], first_step: bool, can_save: bool) -> Option<String> {
         if self.exempt {
             return None;
         }
-        let found = self.results_line();
         let note = if counts.contains(&STOP_AT) {
             format!("That makes {STOP_AT} searches, the most one reply may make. {ANSWER_NOW}")
         } else if counts.contains(&PAUSE_AT) && self.paused(PAUSE_AT) {
-            let have = found.map_or(String::new(), |(n, read)| {
+            let have = self.results_line().map_or(String::new(), |(n, read)| {
                 format!(" Your searches have returned {n} results and you have read {read}.")
             });
             format!(
@@ -250,7 +287,7 @@ impl WebBudget {
                 if can_save { REOPENS } else { "" }
             )
         } else if counts.contains(&NUDGE_AT) {
-            let have = found.map_or(String::new(), |(n, read)| {
+            let have = self.results_line().map_or(String::new(), |(n, read)| {
                 format!(" Your searches have returned {n} results so far and you have read {read}.")
             });
             format!(
@@ -259,6 +296,8 @@ impl WebBudget {
                  the one or two most relevant of these results. Search again only if absolutely \
                  necessary. Skip results that look irrelevant."
             )
+        } else if first_step && !counts.is_empty() {
+            FIRST_STEP_NUDGE.to_string()
         } else {
             return None;
         };
@@ -297,6 +336,11 @@ impl WebBudget {
     }
 }
 
+const FIRST_STEP_NUDGE: &str = "Read your results (and open the best 3-4 pages if snippets \
+                                aren't enough). If they give you enough information to respond to \
+                                the prompt, answer now. If not, use what you learned from this \
+                                search to shape your next queries — at most 2 searches at a time. \
+                                Do not search blindly.";
 /// Half the answers in the trial skipped one of two options the user named.
 const COVER_ALL: &str = "Before you answer, reread the user's message. Answer every question in \
                          it, for each option the user named. Where you found no figure, give an \
@@ -321,7 +365,10 @@ mod tests {
 
     fn search(b: &WebBudget, times: u32) -> Vec<String> {
         (0..times)
-            .filter_map(|_| b.search_note(&[b.count_search("{}")], true))
+            .filter_map(|_| {
+                let first_step = b.searches() == 0;
+                b.search_note(&[b.count_search("{}")], first_step, true)
+            })
             .collect()
     }
 
@@ -349,7 +396,7 @@ mod tests {
         // Read, but no search returned it.
         b.note_read(&["https://elsewhere.org".into()], &page);
         let n = b.count_search(&results(&["https://6.org"]));
-        let note = b.search_note(&[n], true).unwrap();
+        let note = b.search_note(&[n], false, true).unwrap();
         assert!(
             note.contains("returned 6 results so far and you have read 1."),
             "{note}"
@@ -360,7 +407,7 @@ mod tests {
         let counts: Vec<u32> = (0..5)
             .map(|i| b.count_search(&results(&[&format!("https://n{i}.org")])))
             .collect();
-        let note = b.search_note(&counts, false).unwrap();
+        let note = b.search_note(&counts, false, false).unwrap();
         assert!(note.contains("Searching is now closed. Your searches have returned 11 results and you have read 1."), "{note}");
         assert!(!note.contains("outputs/"));
     }
@@ -369,9 +416,18 @@ mod tests {
     fn a_step_that_passes_5_and_10_gets_the_closing_note_alone() {
         let b = WebBudget::begin("wb-both", None, false);
         let counts: Vec<u32> = (0..12).map(|_| b.count_search("not json")).collect();
-        let note = b.search_note(&counts, true).unwrap();
+        let note = b.search_note(&counts, true, true).unwrap();
         assert!(note.contains("now closed. If you already have"), "{note}");
         assert!(!note.contains("Before you search again"));
+        assert!(!note.contains("best 3-4 pages"));
+    }
+
+    #[test]
+    fn first_step_crossing_nudge_at_prefers_nudge_at() {
+        let b = WebBudget::begin("wb-first-nudge", None, false);
+        let note = b.search_note(&[3, 4, 5], true, true).unwrap();
+        assert!(note.contains("Before you search again"), "{note}");
+        assert!(!note.contains("best 3-4 pages"), "{note}");
     }
 
     #[test]
@@ -401,9 +457,28 @@ mod tests {
     }
 
     #[test]
-    fn nudges_at_5_and_closes_at_10_until_a_file_is_saved() {
+    fn nudges_at_first_step_and_5_and_closes_at_10_until_a_file_is_saved() {
         let b = WebBudget::begin("wb-lines", None, false);
-        assert!(search(&b, 4).is_empty());
+        assert_eq!(b.begin_search_step(), (true, Some(FIRST_STEP_MAX_SEARCHES)));
+        assert!(b.search_note(&[], true, true).is_none());
+        let early = search(&b, 4);
+        assert_eq!(early.len(), 1);
+        assert!(early[0].contains("best 3-4 pages"), "{early:?}");
+        assert_eq!(b.begin_search_step(), (false, Some(NEXT_STEP_MAX_SEARCHES)));
+        let first_refusal = WebBudget::step_limit_refusal(true, FIRST_STEP_MAX_SEARCHES);
+        assert!(
+            first_refusal.contains("at most 3 web searches at a time."),
+            "{first_refusal}"
+        );
+        assert!(
+            !first_refusal.contains("after the first"),
+            "{first_refusal}"
+        );
+        let next_refusal = WebBudget::step_limit_refusal(false, NEXT_STEP_MAX_SEARCHES);
+        assert!(
+            next_refusal.contains("at most 2 web searches at a time after the first search step."),
+            "{next_refusal}"
+        );
         let nudge = search(&b, 1);
         assert!(nudge[0].contains("Before you search again"), "{nudge:?}");
         assert!(b.search_refusal(true).is_none());
@@ -425,7 +500,11 @@ mod tests {
     fn a_file_saved_early_skips_the_stop_at_10() {
         let b = WebBudget::begin("wb-early", None, false);
         b.note_saved();
-        assert_eq!(search(&b, 10).len(), 1, "the nudge at 5 alone");
+        assert_eq!(
+            search(&b, 10).len(),
+            2,
+            "the first-step nudge and the nudge at 5"
+        );
         assert!(b.search_refusal(true).is_none());
     }
 
@@ -464,6 +543,8 @@ mod tests {
     fn a_cartridge_run_and_its_specialists_are_exempt() {
         let run = WebBudget::begin("wb-run", None, true);
         let child = WebBudget::begin("wb-run-child", Some("wb-run"), false);
+        assert_eq!(run.begin_search_step().1, None);
+        assert_eq!(child.begin_search_step().1, None);
         assert!(search(&run, 30).is_empty());
         assert!(search(&child, 30).is_empty());
         assert!(run.search_refusal(true).is_none());

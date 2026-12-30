@@ -263,6 +263,9 @@ binaries still match their source (CI runs it). Full detail in
   cartridge runs). Searches have a budget for the whole reply, its
   specialists' included (`agent/web_budget.rs`): a nudge at 5, a stop at 10
   until a file is saved in `outputs/` during the reply, a stop for good at 20.
+  At most 3 run in the reply's first search step and 2 in each later one (the
+  rest are refused), and a note after the first step says to read the results
+  before searching again.
   The notes at 5 and 10 say how many distinct results the searches returned and
   how many of them were read, and ask for the most relevant ones (one or two,
   then 3 - 5) before another search or the answer. When the plan's last step is

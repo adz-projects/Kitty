@@ -37,7 +37,9 @@ pub struct WebSearchRequest {
     // query's own language.
     pub search_lang: Option<String>,
     /// Only results from the past day "pd", week "pw", month "pm" or year
-    /// "py", or from a date range "YYYY-MM-DDtoYYYY-MM-DD".
+    /// "py", or from a date range "YYYY-MM-DDtoYYYY-MM-DD". Use this whenever
+    /// the prompt asks for up-to-the-minute, current, or recent information
+    /// (breaking news, latest releases, current prices, recent benchmarks).
     // Applied by Brave and Firecrawl; Wikipedia is skipped for a filtered
     // search.
     pub freshness: Option<String>,
@@ -278,7 +280,7 @@ fn multi_page_reply(urls: &[String], replies: Vec<String>, skipped: usize) -> St
 impl KittyWebServer {
     #[tool(
         name = "lean_web_search",
-        description = "Use for: finding pages on the web: results with titles, addresses, snippets and dates.\nNot for: reading a page (lean_web_scrape), a document you know the title of but cannot reach (lean_web_find_document), or a fact already in the chat or its files. Opinions, suggestions and general knowledge rarely need a search.\nHow: search when the answer depends on something recent, or on a specific fact you are not sure of and that matters to the answer. One well-aimed search is usually enough; search again only for something still missing. Up to 5 results (the default) suits most questions; 6-10 searches more widely; more than 10 returns a compact index instead of detail. Every reply has a search_id for lean_web_search_read_chunk. Read promising results with lean_web_scrape."
+        description = "Use for: finding pages on the web: results with titles, addresses, snippets and dates.\nNot for: reading a page (lean_web_scrape), a document you know the title of but cannot reach (lean_web_find_document), or a fact already in the chat or its files. Opinions, suggestions and general knowledge rarely need a search.\nHow: search when the answer depends on something recent, or on a specific fact you are not sure of and that matters to the answer. Start with 1-3 focused queries aimed at distinct decision facts (specs, benchmarks, pricing, licensing, limits) rather than generic \"what is X\" lookups; combine the entity with the specific metric or constraint you need. Use `freshness` (\"pd\", \"pw\", \"pm\", \"py\", or a date range) whenever the prompt asks for up-to-the-minute or recent information. Up to 5 results (the default) suits simple lookups; prefer one wider search (`count`: 6-10, which queries multiple engines together) over several narrow `count`: 5 variants; more than 10 returns a compact index instead of detail. At most 3 searches run in the first step and 2 per step after that — read results and open the best 3-4 pages with lean_web_scrape before searching again for anything still missing. Every reply has a search_id for lean_web_search_read_chunk."
     )]
     pub async fn web_search(&self, Parameters(req): Parameters<WebSearchRequest>) -> String {
         guarded_async(search::web_search(

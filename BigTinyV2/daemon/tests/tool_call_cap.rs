@@ -216,6 +216,60 @@ async fn calls_past_the_cap_are_refused_in_order_and_across_steps() {
     assert_eq!(meta["max_tool_calls"], 2);
 }
 
+/// A search past both the tool-call budget and the step's own search limit is
+/// told only that the budget is spent, never to plan its next queries.
+#[tokio::test]
+async fn a_spent_budget_speaks_before_the_search_step_limit() {
+    let pool = test_pool().await;
+    let mut server = mockito::Server::new_async().await;
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    server
+        .mock("POST", "/v1/chat/completions")
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |req| {
+            let body: Value = req
+                .utf8_lossy_body()
+                .ok()
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or(Value::Null);
+            let out = if tool_results(&body).is_empty() {
+                tool_calls_sse(&["c1", "c2", "c3", "c4"])
+            } else {
+                text_sse("Done with what I have.")
+            };
+            seen.lock().unwrap().push(body);
+            out.into_bytes()
+        })
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    let run = orchestrator_on(&pool, &server.url())
+        .run(DelegateRun {
+            name: "researcher".into(),
+            parent_session_id: "parent".into(),
+            prompt: "look it up".into(),
+            system_prompt: None,
+            provider: None,
+            model: None,
+            tool_allow: vec![TOOL.into()],
+            response_schema: None,
+            max_steps: 6,
+            reasoning_cap: None,
+            max_concurrent: None,
+            force_host: false,
+            max_tool_calls: Some(3),
+        })
+        .await;
+    assert!(matches!(run, Ok(Ok(_))), "the delegate reports");
+
+    let bodies = bodies.lock().unwrap().clone();
+    let results = tool_results(&bodies[1]);
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[3], ("c4".into(), refusal(3)));
+}
+
 /// A specialist counts its searches with its parent's reply
 /// (`agent::web_budget`): once that reply has made ten, the specialist's
 /// search is refused too, and is not told to save a file.

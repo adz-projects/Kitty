@@ -5088,20 +5088,29 @@ impl AgentLoop {
                 })
                 .collect();
             let refused = tool_cap_refusals(&counts, max_tool_calls, &mut tool_calls_used);
-            // Judged once for the step: searches sent together all run.
+            // Judged once for the step: searches sent together run up to the
+            // per-step cap (3 on the first search step, 2 thereafter).
             let can_save = outputs.has_folder() && !delegate;
             let search_closed = web.search_refusal(can_save);
+            let (first_search_step, step_search_limit) = web.begin_search_step();
+            let mut step_searches_admitted: usize = 0;
             let mut real_calls: Vec<ToolCall> = Vec::with_capacity(turn_tool_calls.len());
             let mut real_notes: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
             // Per call: answered in-process (`request_more_steps`, or refused
             // by the tool-call cap) with this text, or `None` to run it.
             let mut answered: Vec<Option<String>> = Vec::with_capacity(turn_tool_calls.len());
-            for ((tc, &refuse), note) in turn_tool_calls.iter().zip(&refused).zip(cut_off_notes) {
+            for (((tc, &refuse), &valid_args), note) in turn_tool_calls
+                .iter()
+                .zip(&refused)
+                .zip(&counts)
+                .zip(cut_off_notes)
+            {
                 let name = tc
                     .function
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
+                let is_search = crate::agent::web_budget::is_search(name);
                 if name == BUDGET_TOOL {
                     if !(in_budget_check || budget_granted_this_step) {
                         // Offered between checkpoints only to keep the tool
@@ -5117,20 +5126,28 @@ impl AgentLoop {
                     }
                     // Filled in below, once every grant this step is counted.
                     answered.push(Some(String::new()));
-                } else if let Some(text) = search_closed
-                    .clone()
-                    .filter(|_| crate::agent::web_budget::is_search(name))
-                    .or_else(|| {
-                        (crate::agent::checkpoint::reads_web(name)
-                            && crate::agent::checkpoint::research_closed_at(
-                                web.pages(),
-                                &outputs,
-                                crate::agent::checkpoint::gate_pages_for(context_length),
-                            )
-                            && metadata.get(crate::cartridges::runner::META_RUN).is_none())
-                        .then(|| crate::agent::checkpoint::research_closed_refusal(web.pages()))
+                } else if let Some(text) = (if is_search {
+                    search_closed.clone().or_else(|| {
+                        // Past the tool-call budget, that refusal speaks alone.
+                        (valid_args && !refuse)
+                            .then_some(step_search_limit)
+                            .flatten()
+                            .filter(|&limit| step_searches_admitted >= limit)
+                            .map(|limit| WebBudget::step_limit_refusal(first_search_step, limit))
                     })
-                {
+                } else {
+                    None
+                })
+                .or_else(|| {
+                    (crate::agent::checkpoint::reads_web(name)
+                        && crate::agent::checkpoint::research_closed_at(
+                            web.pages(),
+                            &outputs,
+                            crate::agent::checkpoint::gate_pages_for(context_length),
+                        )
+                        && metadata.get(crate::cartridges::runner::META_RUN).is_none())
+                    .then(|| crate::agent::checkpoint::research_closed_refusal(web.pages()))
+                }) {
                     let _ = event_tx.send(SSEEvent {
                         event_type: SSEEventType::ToolStart,
                         tool_name: Some(name.to_string()),
@@ -5172,6 +5189,9 @@ impl AgentLoop {
                     });
                     answered.push(Some(text));
                 } else {
+                    if is_search && valid_args {
+                        step_searches_admitted += 1;
+                    }
                     answered.push(None);
                     real_calls.push(tc.clone());
                     real_notes.push(note);
@@ -5218,7 +5238,11 @@ impl AgentLoop {
                 .zip(&tool_results)
                 .filter_map(|(tc, result)| count_web_call(&web, tc, result))
                 .collect();
-            let search_note = web.search_note(&search_counts, can_save);
+            // The first step's note plans further searches, so it is left out
+            // once the tool-call budget is spent.
+            let calls_left = max_tool_calls.is_none_or(|cap| tool_calls_used < cap);
+            let search_note =
+                web.search_note(&search_counts, first_search_step && calls_left, can_save);
             // Items this turn already returned, shortened to what changed. An
             // earlier result of this same step does not count as shown: it
             // may yet be cut to fit, just below.
