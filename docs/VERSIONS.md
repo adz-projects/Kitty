@@ -12,6 +12,21 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.7.5 ↔ BigTiny 3.1.5: fewer searches, more reading
+
+API version unchanged (3); the tool plugins are **2.1.4**. In `agent/web_budget.rs`, at most 3 searches run in a
+reply's first search step and 2 in each later one, a note after the first step says to read the results, and the
+search note now comes at 5 (was 6). The notes say how many results the searches returned and how many were read. When
+a plan's last step is done in a reply that searched, one more note asks for an answer to every question. Cartridge runs
+stay exempt.
+
+Memorabilia's harvest now learns from pages read several at a time (`urls`) and from a page whose reply carries an
+engine note after its JSON; it skipped both.
+
+`doc_open`, `doc_find` and `doc_read` are in kitty-tools behind `KITTY_DOCINDEX_ENABLED`, which nothing sets
+(`DOCUMENT_INDEX.md`, "Fourth round"). The engine sends kitty-web a hidden `_kitty_docs` argument only to a session
+offered them, so tool lists and scrape replies are as in 2.1.3.
+
 ## Kitty 1.7.4 ↔ BigTiny 3.1.4: summaries of the user's own words
 
 API version unchanged (3); the tool plugins stay at **2.1.3**. One new session key, `user_text_tag` (API.md, "The
