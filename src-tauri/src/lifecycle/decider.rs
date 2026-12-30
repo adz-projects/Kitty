@@ -27,7 +27,7 @@ pub fn tool_groups() -> Value {
             "name": "core",
             "description": "working with files, the workspace, notes or shell commands",
             "tools": ["lean_analyze_workspace", "lean_file_*", "lean_scratchpad_*",
-                      "lean_doc_*", "lean_shell*"],
+                      "lean_doc_*", "doc_*", "lean_shell*"],
             "always": true,
         },
         {

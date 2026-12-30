@@ -6,8 +6,8 @@ publish = false
 description = "Prototype: a deterministic document index (map, term and object indexes, numbered passages) read through three MCP tools, and Markdown drafts written by section and exported to Word through two more. See docs/DOCUMENT_INDEX.md and docs/DOCUMENT_WRITING.md."
 
 # Standalone package, not a workspace member, for the same reasons as
-# kitty-tools (MSRV, profile and feature isolation). A prototype: not built by
-# build.py, not bundled, not registered with the engine.
+# kitty-tools (MSRV, profile and feature isolation). kitty-tools links the
+# library; the server binary here is not built by build.py or bundled.
 
 [lib]
 name = "kitty_docindex"
@@ -16,16 +16,23 @@ path = "src/lib.rs"
 [[bin]]
 name = "kitty-docindex"
 path = "src/main.rs"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+# The stdio server, its writing tools and the CLI. kitty-tools links the
+# library without it.
+server = ["dep:anyhow", "dep:tokio", "dep:rmcp", "dep:schemars", "dep:serde"]
 
 [dependencies]
 # Readers (PDF text and layout, Word, OpenDocument, PowerPoint) and the path
 # boundary. No PDF renderer.
 kitty-doc = { path = "../kitty-doc", default-features = false }
-anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
-rmcp = { version = "=2.2.0", features = ["server", "transport-io", "macros"] }
-schemars = "1"
-serde = { version = "1", features = ["derive"] }
+anyhow = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"], optional = true }
+rmcp = { version = "=2.2.0", features = ["server", "transport-io", "macros"], optional = true }
+schemars = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 # The PDF converter rejoins words split at line ends against an en-US

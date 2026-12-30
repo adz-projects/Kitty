@@ -74,7 +74,7 @@ pub fn search_store_dir() -> PathBuf {
 }
 
 /// Where a chat's downloads are logged with the URL each came from: one JSON
-/// line per download, `{"file", "url", "at"}`, beside `downloads/` rather
+/// line per download, `{"file", "url", "at"}` and a saved page's `title`, beside `downloads/` rather
 /// than in it, so it outlives the engine's sweep of an idle chat's downloads
 /// and a reader can say what to fetch again. kitty-doc reads it
 /// (`envelope::DOWNLOAD_SOURCES_FILE`); keep the name in step. `None` for a
@@ -89,7 +89,12 @@ pub fn download_sources_file() -> Option<PathBuf> {
 
 /// Log a download's source (see [`DOWNLOAD_SOURCES_FILE`]). Best-effort: a
 /// download that cannot be logged is still a download.
-pub fn log_download_source(sources: &std::path::Path, file: &std::path::Path, url: &str) {
+pub fn log_download_source(
+    sources: &std::path::Path,
+    file: &std::path::Path,
+    url: &str,
+    title: Option<&str>,
+) {
     use std::io::Write;
     let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
         return;
@@ -97,7 +102,10 @@ pub fn log_download_source(sources: &std::path::Path, file: &std::path::Path, ur
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let line = serde_json::json!({"file": name, "url": url, "at": at}).to_string();
+    let mut line = serde_json::json!({"file": name, "url": url, "at": at});
+    if let Some(title) = title {
+        line["title"] = title.into();
+    }
     // One `write` of one line, appended: two downloads at once cannot tear
     // each other's lines.
     let written = std::fs::OpenOptions::new()
@@ -282,11 +290,13 @@ mod tests {
             &log,
             &dir.join("downloads").join("a1-report.pdf"),
             "https://x.test/r.pdf",
+            None,
         );
         log_download_source(
             &log,
             &dir.join("downloads").join("b2-data.csv"),
             "https://y.test/d.csv",
+            None,
         );
         let text = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<serde_json::Value> = text

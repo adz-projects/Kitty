@@ -552,6 +552,16 @@ mod tests {
         json!({"command": command, "cwd": cwd})
     }
 
+    /// `doc_read`'s `target` is a section or passage, not a path.
+    #[test]
+    fn a_document_section_is_not_a_path_outside_the_chat() {
+        let dirs = [std::env::temp_dir().to_string_lossy().into_owned()];
+        for target in ["s2.1", "p12-p15", "next"] {
+            let args = json!({"document": "d1a2b3", "target": target});
+            assert_eq!(decide(&args, Some(&dirs)), Decision::Allow, "{target}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_shell_read_in_the_chat_runs_and_one_outside_follows_the_setting() {

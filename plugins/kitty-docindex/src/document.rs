@@ -63,6 +63,8 @@ pub struct Document {
     pub id: String,
     pub path: PathBuf,
     pub title: String,
+    /// The web address the file was saved from, when the caller knows it.
+    pub url: Option<String>,
     pub format: &'static str,
     pub paged: bool,
     pub page_count: usize,
@@ -348,6 +350,12 @@ fn size(node: &mut Node) {
 // ---------------------------------------------------------------- build
 
 pub fn build(path: &Path) -> Result<Document, String> {
+    build_as(path, None, None)
+}
+
+/// `build`, with the title to show when the text itself has none (else the
+/// file's name) and the address it came from.
+pub fn build_as(path: &Path, title: Option<&str>, url: Option<&str>) -> Result<Document, String> {
     let id = document_id(path)?;
     let conv = convert::convert(path)?;
     let page_count = conv.pages.len();
@@ -356,9 +364,11 @@ pub fn build(path: &Path) -> Result<Document, String> {
     if blocks.is_empty() {
         return Err(format!("{} has no readable text", path.display()));
     }
-    let stem_title = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+    let stem_title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "Untitled".to_string());
 
     let mut root = tree(blocks);
@@ -441,6 +451,7 @@ pub fn build(path: &Path) -> Result<Document, String> {
         id,
         path: path.to_path_buf(),
         title,
+        url: url.map(str::to_string),
         format: conv.format,
         paged: conv.paged,
         page_count,

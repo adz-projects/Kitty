@@ -3,6 +3,7 @@
 //! tests possible (call the plain functions in-process, no MCP transport).
 
 pub mod cache;
+pub mod docs;
 pub mod office;
 pub mod scratchpad;
 pub mod search;

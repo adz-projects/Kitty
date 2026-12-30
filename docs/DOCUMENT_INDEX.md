@@ -1,7 +1,7 @@
 # Document index: one way to read any long document
 
-Status: **design, with a prototype** (`plugins/kitty-docindex/`, a standalone
-MCP server not yet bundled or registered). Written 2026-12-14 for BigTinyV3.
+Status: **design, with a prototype** (`plugins/kitty-docindex/`), also built into
+kitty-tools behind a switch that is off (see "Fourth round"). Written 2026-12-14 for BigTinyV3.
 Replaces the "quick and deep modes" idea in `tools-todo.md` ("Reading budgets").
 Writing (drafts by section, Word export, Office files in place) is
 `docs/DOCUMENT_WRITING.md`, on the same map and ids.
@@ -396,6 +396,49 @@ report's Box 1). The baseline arm had today's readers (`lean_pdf_read_text`,
   tokens. Where the index should matter more is a document past the context
   window read in full, or a question that needs the outline; three questions
   are too few to show that.
+
+### Fourth round: in Kitty's own tools (2026-12-29)
+
+`doc_open`, `doc_find` and `doc_read` were built into kitty-tools, and a long scraped page is saved whole for
+them (`DOCUMENT_INDEX_PLAN.md`, phases 1 and 2). Mistral 5 Nano, thinking high, six questions that give their own
+web addresses, three runs each with the tools off and on, answers graded blind by Sonnet
+(`evals/harness_tune/doc_index_*.py`, `runs/doc_index/`).
+
+| Mean of 18 runs | Off | On |
+|---|---|---|
+| Required facts right | 94.3% | 95.7% |
+| Grade, out of 10 | 8.1 | 8.3 |
+| Claims the page does not support, all runs | 7 | 12 |
+| Input tokens | 628K | 962K |
+| Tool calls | 26 | 38 |
+| Seconds | 46 | 53 |
+| Cost | 0.9 cents | 1.1 cents |
+
+Input tokens by question:
+
+| Question | Off | On | Change |
+|---|---|---|---|
+| Whole essay, 27k tokens | 425K | 254K | -40% |
+| PostgreSQL release notes, seven facts | 172K | 120K | -30% |
+| NIST PDF, exact limits | 256K | 294K | +15% |
+| curl manual, options by version | 403K | 482K | +20% |
+| restic and Borg compared | 297K | 421K | +42% |
+| Three EU laws compared | 2,216K | 4,201K | +90% |
+
+**Left off** (`KITTY_DOCINDEX_ENABLED`). The rule was answers at least as correct and 15% less input, or clearly
+better answers at a similar cost. The answers were about equal and the input rose. Most of the rise is the EU
+question, whose runs vary widely, and one of its three "on" runs never read with the new tools; without it the two
+versions are level (311K and 314K). Three runs a question cannot settle a small difference, but the 15% saving is
+not there.
+
+- 10 of 18 runs read with the new tools, though every run was told of them. The restic and Borg runs never did.
+- They were used beside the older readers, not instead of them: NIST runs opened the map and also read the PDF's own
+  outline and pages. More, smaller calls mean more steps, and each step sends the conversation again.
+- They helped where one document had to be read through: the map, then `next` to the end, in fewer steps.
+- Repeat scrapes of one page fell from 89 to 49.
+
+Phase 3 (the outline in the scrape reply) is not built: it needed the tools to be used well. A next try would be to
+replace the older readers' overlapping parts for long documents, not add to them.
 
 ## Later, if it holds up
 

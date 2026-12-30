@@ -766,8 +766,8 @@ impl KittyToolsServer {
     /// never offered); `lean_shell`, included on every platform except
     /// Android (see `shell_tool_router`'s doc comment), its description
     /// written for this system (`tools::shell::description`); and the 4
-    /// visualization tools,
-    /// included only when the configuration enables them. Web search lives in
+    /// visualization tools and the 3 document-index tools,
+    /// each included only when the configuration enables them. Web search lives in
     /// `kitty-web`.
     /// Per the base plan: "remove tools from the router at startup rather
     /// than registering them and failing at call time" — env/platform is
@@ -795,6 +795,9 @@ impl KittyToolsServer {
         }
         if config.viz_enabled {
             router += Self::viz_tool_router();
+        }
+        if config.docindex_enabled {
+            router += Self::doc_tool_router();
         }
         if !config.scratchpad_enabled {
             for name in SCRATCHPAD_TOOLS {
@@ -1672,6 +1675,82 @@ impl KittyToolsServer {
             req.timeout_secs,
             req.dry_run.unwrap_or(false),
         )
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocOpenRequest {
+    /// Path to the document: PDF, Word (.docx), OpenDocument (.odt), PowerPoint (.pptx), Markdown or text.
+    pub path: String,
+    /// A section id from the map (such as "s3") to see its subsections in detail. Omit for the whole map.
+    pub section: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocFindRequest {
+    /// The document id doc_open returned, or the file's path.
+    pub document: String,
+    /// Words to find. Put an exact phrase in double quotes. Optional when kind lists an index.
+    pub query: Option<String>,
+    /// Which index: text (default), terms, numbers, dates, names, tables, figures, footnotes, references, xrefs.
+    pub kind: Option<String>,
+    /// Most results to list (default 8 for text, 15 otherwise; at most 40).
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DocReadRequest {
+    /// The document id doc_open returned, or the file's path.
+    pub document: String,
+    /// A section ("s2.1"), a run of sections ("s2-s5"), passages ("p12,p40" or "p12-p15"), or "next" to continue after the last read.
+    pub target: String,
+    /// Passages to add either side of each passage asked for (default 1; 0 for none). Not applied to sections.
+    pub context: Option<u32>,
+    /// Most tokens to return (default 3000, at most 8000).
+    pub max_tokens: Option<u32>,
+}
+
+/// Its own router block, so the tools join only when the configuration asks
+/// for them (`InProcessConfig::docindex_enabled`).
+#[tool_router(router = doc_tool_router)]
+impl KittyToolsServer {
+    #[tool(
+        name = "doc_open",
+        description = "Use for: a long document (PDF, Word, OpenDocument, PowerPoint, Markdown, text, or a web page saved to a file): returns its map, the numbered sections with their size and key terms, and what is indexed (tables, numbers, dates, names, defined terms).\nNot for: code, JSON or CSV (lean_file_read), spreadsheets (lean_excel_inspect), or a page range you already know (lean_pdf_read_text).\nHow: open it once, then doc_find to locate something or doc_read to read a section, instead of reading the whole file."
+    )]
+    pub async fn doc_open(&self, Parameters(req): Parameters<DocOpenRequest>) -> String {
+        offload(move || guarded(move || tools::docs::open(&req.path, req.section.as_deref()))).await
+    }
+
+    #[tool(
+        name = "doc_find",
+        description = "Use for: finding where something is in a document doc_open opened: passage ids, each with its section and a one-line snippet.\nNot for: reading (doc_read), or searching many files (lean_file_search).\nHow: give words or an exact \"phrase\"; it matches words, not meanings. `kind` picks an index instead of the text (numbers, dates, names, tables, terms...), and with no query lists it. Read the useful passages with doc_read."
+    )]
+    pub async fn doc_find(&self, Parameters(req): Parameters<DocFindRequest>) -> String {
+        offload(move || {
+            guarded(move || {
+                tools::docs::find(
+                    &req.document,
+                    req.query.as_deref(),
+                    req.kind.as_deref(),
+                    req.limit,
+                )
+            })
+        })
+        .await
+    }
+
+    #[tool(
+        name = "doc_read",
+        description = "Use for: reading part of a document doc_open opened, by section or passage id. Each passage is labelled with its id, page and section, for citing.\nNot for: a file you have not opened (doc_open), or line numbers for an edit (lean_file_read).\nHow: ask for several passages or sections in one call. To read a whole document, read \"s1\", then \"next\" until it says the end."
+    )]
+    pub async fn doc_read(&self, Parameters(req): Parameters<DocReadRequest>) -> String {
+        offload(move || {
+            guarded(move || {
+                tools::docs::read(&req.document, &req.target, req.context, req.max_tokens)
+            })
+        })
         .await
     }
 }

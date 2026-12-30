@@ -405,7 +405,16 @@ impl DocIndexServer {
     pub async fn doc_open(&self, Parameters(req): Parameters<OpenRequest>) -> String {
         let store = self.store.clone();
         offload(move || match open_path(&store, &req.path) {
-            Ok(doc) => render::open(&doc, req.section.as_deref(), render::MAP_BUDGET),
+            Ok(doc) => {
+                let mut card = render::open(&doc, req.section.as_deref(), render::MAP_BUDGET);
+                if matches!(doc.format, "markdown" | "text") {
+                    card.push_str(&format!(
+                        "\nTo edit it: doc_write with document \"{}\" (this id, not the file name).",
+                        doc.id
+                    ));
+                }
+                card
+            }
             Err(e) => e,
         })
         .await

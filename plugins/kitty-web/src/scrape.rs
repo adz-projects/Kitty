@@ -943,7 +943,96 @@ pub async fn web_scrape(
         favor_precision,
     )
     .await;
+    let out = keep_whole_page(out, url, include_links, favor_precision).await;
     with_leads(out, url)
+}
+
+/// Where [`render_scrape_result`] leaves the whole text of a page its reply
+/// cuts short, for [`keep_whole_page`] to take out again.
+const WHOLE_PAGE: &str = "_whole_page";
+
+/// Save the whole text of a page the reply only begins, in the chat's
+/// downloads, and say where: a session with `doc_open` can then find and read
+/// the rest without fetching the page again. Done here, once the reply to
+/// give is settled, rather than for every version of the page tried on the
+/// way. A page that cannot be saved is answered as it always was.
+async fn keep_whole_page(
+    envelope: String,
+    url: &str,
+    include_links: bool,
+    favor_precision: bool,
+) -> String {
+    if !crate::config::current().docs {
+        return envelope;
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(&envelope) else {
+        return envelope;
+    };
+    let Some(Value::String(whole)) = v
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.shift_remove(WHOLE_PAGE))
+    else {
+        return envelope;
+    };
+    let source = v["metadata"]["final_url"]
+        .as_str()
+        .unwrap_or(url)
+        .to_string();
+    let title = v["metadata"]["title"].as_str().map(str::to_string);
+    let saved = crate::config::spawn_blocking(move || {
+        let dir = cache_dir();
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(page_filename_for(&source, include_links, favor_precision));
+        // Only when it differs: a document's id comes from its file's time,
+        // so writing the same text again would break an id already given.
+        if std::fs::read(&file).is_ok_and(|old| old == whole.as_bytes()) {
+            return Ok(file);
+        }
+        write_bytes_atomic(&file, whole.as_bytes())?;
+        if let Some(sources) = crate::paths::download_sources_file() {
+            crate::paths::log_download_source(&sources, &file, &source, title.as_deref());
+        }
+        Ok::<_, std::io::Error>(file)
+    })
+    .await;
+    if let Ok(Ok(file)) = saved {
+        v["metadata"]["saved_path"] = json!(file.to_string_lossy());
+        let note = "This is the start of the page. All of it is saved at metadata.saved_path: \
+                    doc_open there maps its sections, then doc_find finds something in it and \
+                    doc_read reads a part.";
+        let message = match v["message"].as_str() {
+            Some(m) if !m.is_empty() => format!("{m} {note}"),
+            _ => note.to_string(),
+        };
+        v["message"] = json!(message);
+    }
+    serde_json::to_string(&v).unwrap_or(envelope)
+}
+
+/// What a downloaded document's reply adds when `doc_open` is offered and can
+/// read the file.
+fn doc_open_hint(ext: &str) -> &'static str {
+    if crate::config::current().docs && matches!(ext, "pdf" | "docx" | "md" | "txt") {
+        " Or doc_open on it, for a map of its sections."
+    } else {
+        ""
+    }
+}
+
+/// A saved page's file name: a digest of its address and of the options that
+/// change its text, then the address's own last part.
+fn page_filename_for(url: &str, include_links: bool, favor_precision: bool) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let key = url.split('#').next().unwrap_or(url);
+    let mut hasher = DefaultHasher::new();
+    (key, include_links, favor_precision).hash(&mut hasher);
+    let bare = key.split('?').next().unwrap_or(key).trim_end_matches('/');
+    format!(
+        "page-{:016x}-{}",
+        hasher.finish(),
+        download_filename_for(bare, "md")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1502,7 +1591,7 @@ async fn save_download(
         );
     }
     if let Some(sources) = crate::paths::download_sources_file() {
-        crate::paths::log_download_source(&sources, &file_path, url);
+        crate::paths::log_download_source(&sources, &file_path, url, None);
     }
     success_response(
         json!({
@@ -1519,8 +1608,10 @@ async fn save_download(
         // real transcript shows one concluding, wrongly, that the second
         // download had overwritten the first.)
         Some(&format!(
-            "{url} is a {} file, not an HTML page; downloaded to cache. {}",
-            kind.ext, kind.hint
+            "{url} is a {} file, not an HTML page; downloaded to cache. {}{}",
+            kind.ext,
+            kind.hint,
+            doc_open_hint(kind.ext)
         )),
         false,
         None,
@@ -2088,6 +2179,9 @@ pub fn render_scrape_result(
     }
     if has_more {
         meta.insert("next_offset".into(), json!(end_idx));
+        if offset == 0 && crate::config::current().docs {
+            meta.insert(WHOLE_PAGE.into(), json!(body_md));
+        }
     }
 
     success_response(
@@ -2269,7 +2363,8 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
                 }),
                 Some(&with_outputs_note(
                     format!(
-                        "Downloaded {url} and saved it to {shown}. Open it with the reader for its type."
+                        "Downloaded {url} and saved it to {shown}. Open it with the reader for its type.{}",
+                        doc_open_hint(v["data"]["file_type"].as_str().unwrap_or(""))
                     ),
                     target,
                 )),
@@ -2319,9 +2414,19 @@ fn save_scrape_result(out: &str, target: &std::path::Path) -> String {
     if let Some(title) = v["metadata"]["title"].as_str().filter(|t| !t.is_empty()) {
         data["title"] = json!(title);
     }
-    let mut message = format!(
-        "Saved the page's text to {shown} ({body_chars} characters). Read it with lean_file_read."
-    );
+    // `doc_open` goes by the extension, and a model may save a page as .html.
+    let opens = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "md" | "markdown" | "txt" | "text"));
+    let reader = if crate::config::current().docs && opens && body_chars > SCRAPE_MAX_CHARS_DEFAULT
+    {
+        "doc_open there maps its sections, then doc_find finds something in it and doc_read reads a part."
+    } else {
+        "Read it with lean_file_read."
+    };
+    let mut message =
+        format!("Saved the page's text to {shown} ({body_chars} characters). {reader}");
     // Say so when the text came from an archived copy, or another stand-in.
     if let Some(m) = v["message"].as_str().filter(|m| !m.is_empty()) {
         message = format!("{m} {message}");
@@ -2355,6 +2460,34 @@ mod tests {
         ] {
             assert!(saved_in_outputs_note(Path::new(p)).is_none(), "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_page_saved_to_a_path_names_the_document_tools_when_offered() {
+        let dir = std::env::temp_dir().join(format!("kw-save-docs-{}", std::process::id()));
+        let saved = |docs: bool, page: String| {
+            let (cfg, target) = (chat_config(&dir, docs), dir.join("page.md"));
+            crate::config::scope(cfg, async move { save_scrape_result(&page, &target) })
+        };
+        let page =
+            |chars: usize| success_response(json!("word ".repeat(chars / 5)), None, false, None);
+        let (short, long) = (page(2_000), page(SCRAPE_MAX_CHARS_DEFAULT * 2));
+        assert!(saved(true, long.clone()).await.contains("doc_open"));
+        // A page one reply would have held needs no map.
+        assert!(!saved(true, short).await.contains("doc_open"));
+        assert!(!saved(false, long).await.contains("doc_open"));
+
+        let pdf = dir.join("in.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7 x").unwrap();
+        let doc = success_response(
+            json!({"cached_path": pdf.to_string_lossy(), "url": "https://x.test/r.pdf", "file_type": "pdf"}),
+            None,
+            false,
+            None,
+        );
+        assert!(saved(true, doc.clone()).await.contains("doc_open"));
+        assert!(!saved(false, doc).await.contains("doc_open"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2408,6 +2541,140 @@ mod tests {
         let out =
             web_scrape_to_file("https://x.test", "notes/a.md", "markdown", false, false).await;
         assert!(out.contains("INVALID_ARGUMENT"), "{out}");
+    }
+
+    /// A chat's configuration in a temporary home, with or without the tools
+    /// that open a saved page.
+    fn chat_config(
+        home: &std::path::Path,
+        docs: bool,
+    ) -> std::sync::Arc<crate::config::InProcessConfig> {
+        std::sync::Arc::new(crate::config::InProcessConfig {
+            chat: Some("c1".into()),
+            plugin_home: Some(home.to_path_buf()),
+            docs,
+            ..Default::default()
+        })
+    }
+
+    async fn rendered(url: &str, html: &str, query: Option<&str>, offset: usize) -> String {
+        let out = render_scrape_result(
+            html,
+            url,
+            url,
+            "text/html",
+            query,
+            "markdown",
+            offset,
+            Some(1500),
+            false,
+            false,
+        );
+        keep_whole_page(out, url, false, false).await
+    }
+
+    fn long_html(title: &str, sections: usize) -> String {
+        let body: String = (0..sections)
+            .map(|i| {
+                format!(
+                    "<h2>Part {i}</h2><p>{}</p>",
+                    format!("Sentence {i} of the {title} page says something real. ").repeat(12)
+                )
+            })
+            .collect();
+        format!("<html><head><title>{title}</title></head><body><article>{body}</article></body></html>")
+    }
+
+    #[tokio::test]
+    async fn a_page_cut_short_is_saved_whole_only_for_a_session_that_can_open_it() {
+        use crate::config::scope;
+        let home = std::env::temp_dir().join(format!("kw-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (on, off) = (chat_config(&home, true), chat_config(&home, false));
+        let (long, short) = (long_html("Tides", 9), long_html("Tides", 1));
+        let url = "https://a.org/docs/index.html?v=2#top";
+
+        let plain = scope(off.clone(), rendered(url, &long, None, 0)).await;
+        assert!(
+            !plain.contains("saved_path") && !plain.contains(WHOLE_PAGE),
+            "{plain}"
+        );
+        assert!(
+            !home.exists(),
+            "nothing is written for a session without the tools"
+        );
+
+        let kept = scope(on.clone(), rendered(url, &long, None, 0)).await;
+        let (p, k): (Value, Value) = (
+            serde_json::from_str(&plain).unwrap(),
+            serde_json::from_str(&kept).unwrap(),
+        );
+        assert_eq!(p["data"], k["data"], "the text itself is the same");
+        assert_eq!(p["metadata"]["next_offset"], k["metadata"]["next_offset"]);
+        assert!(k["message"].as_str().unwrap().contains("doc_open"));
+        let file = std::path::PathBuf::from(k["metadata"]["saved_path"].as_str().unwrap());
+        let whole = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            whole.contains("## Part 0") && whole.contains("Sentence 8"),
+            "{whole}"
+        );
+        let log =
+            std::fs::read_to_string(home.join(".cache/kitty-chats/c1/download-sources.jsonl"))
+                .unwrap();
+        let line: Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(line["title"], "Tides");
+        assert_eq!(line["file"], file.file_name().unwrap().to_str().unwrap());
+
+        // The same page again leaves the file alone, so its id still holds.
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let again = scope(on.clone(), rendered(url, &long, None, 0)).await;
+        assert_eq!(again, kept);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+
+        // Another site's page of the same name has a file of its own.
+        let other = scope(
+            on.clone(),
+            rendered("https://b.org/index.html", &long, None, 0),
+        )
+        .await;
+        let other: Value = serde_json::from_str(&other).unwrap();
+        assert_ne!(other["metadata"]["saved_path"], k["metadata"]["saved_path"]);
+
+        // A page that fits, a search in the page and a later part: as before.
+        for (html, q, offset) in [
+            (&short, None, 0),
+            (&long, Some("Sentence 3"), 0),
+            (&long, None, 4),
+        ] {
+            let with = scope(on.clone(), rendered(url, html, q, offset)).await;
+            let without = scope(off.clone(), rendered(url, html, q, offset)).await;
+            assert_eq!(with, without);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_be_saved_is_answered_as_always() {
+        use crate::config::scope;
+        let home = std::env::temp_dir().join(format!("kw-blocked-{}", std::process::id()));
+        std::fs::write(&home, "a file where the folder should be").unwrap();
+        let html = long_html("Tides", 9);
+        let kept = scope(
+            chat_config(&home, true),
+            rendered("https://a.org/x", &html, None, 0),
+        )
+        .await;
+        let plain = scope(
+            chat_config(&home, false),
+            rendered("https://a.org/x", &html, None, 0),
+        )
+        .await;
+        let _ = std::fs::remove_file(&home);
+        assert_eq!(kept, plain);
     }
 
     #[test]

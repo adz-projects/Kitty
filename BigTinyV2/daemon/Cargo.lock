@@ -2695,6 +2695,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitty-docindex"
+version = "0.1.0"
+dependencies = [
+ "kitty-doc",
+ "regex",
+ "rust-stemmers",
+ "serde_json",
+ "spellbook",
+]
+
+[[package]]
 name = "kitty-tools"
 version = "2.1.3"
 dependencies = [
@@ -2703,6 +2714,7 @@ dependencies = [
  "calamine",
  "dirs",
  "kitty-doc",
+ "kitty-docindex",
  "libc",
  "lopdf",
  "merman",
@@ -4431,6 +4443,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-stemmers"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ebbb7e2644c6ec3e28d6817153bd55edf0cc69e2d9d8c806a5b2b4a731338b8"
+dependencies = [
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4853,6 +4875,16 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spellbook"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
+dependencies = [
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]

@@ -39,6 +39,10 @@ pub const VIZ_ENABLED_ENV: &str = "KITTY_VIZ_ENABLED";
 /// task plan (`plan`) does their one useful job, and four tools cost every
 /// prompt ~400 tokens for a store models rarely used.
 pub const SCRATCHPAD_ENABLED_ENV: &str = "KITTY_SCRATCHPAD_ENABLED";
+/// `1` advertises `doc_open`, `doc_find` and `doc_read`. Off by default until
+/// a trial shows they earn the ~3,000 characters they add to every prompt
+/// (`docs/DOCUMENT_INDEX_PLAN.md`).
+pub const DOCINDEX_ENABLED_ENV: &str = "KITTY_DOCINDEX_ENABLED";
 
 /// Everything this server reads from its host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +63,8 @@ pub struct InProcessConfig {
     pub viz_enabled: bool,
     /// Whether the four scratchpad tools are advertised.
     pub scratchpad_enabled: bool,
+    /// Whether the three document-index tools are advertised.
+    pub docindex_enabled: bool,
 }
 
 /// The hidden argument the engine names a call's chat with (the engine's
@@ -138,6 +144,7 @@ impl InProcessConfig {
             allowed_dirs_file: non_empty(ALLOWED_DIRS_FILE_ENV).map(PathBuf::from),
             viz_enabled: get(VIZ_ENABLED_ENV).as_deref() == Some("1"),
             scratchpad_enabled: get(SCRATCHPAD_ENABLED_ENV).as_deref() == Some("1"),
+            docindex_enabled: get(DOCINDEX_ENABLED_ENV).as_deref() == Some("1"),
         }
     }
 
@@ -263,6 +270,7 @@ mod tests {
             (ALLOWED_DIRS_FILE_ENV, "grants.json"),
             (VIZ_ENABLED_ENV, "1"),
             (SCRATCHPAD_ENABLED_ENV, "1"),
+            (DOCINDEX_ENABLED_ENV, "1"),
         ]));
         assert_eq!(
             config,
@@ -272,6 +280,7 @@ mod tests {
                 allowed_dirs_file: Some(PathBuf::from("grants.json")),
                 viz_enabled: true,
                 scratchpad_enabled: true,
+                docindex_enabled: true,
                 chat: None,
             }
         );
@@ -285,6 +294,7 @@ mod tests {
         assert!(config.allowed_dirs_file.is_none());
         assert!(!config.viz_enabled);
         assert!(!config.scratchpad_enabled);
+        assert!(!config.docindex_enabled);
     }
 
     #[tokio::test]

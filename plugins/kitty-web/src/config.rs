@@ -59,6 +59,9 @@ pub struct InProcessConfig {
     /// under, when the engine named one ([`take_chat`]). Set per call, never
     /// from the environment.
     pub chat: Option<String>,
+    /// This call's session can open a saved page with `doc_open` and
+    /// `doc_read` ([`take_docs`]). Set per call, never from the environment.
+    pub docs: bool,
     /// This server's storage root (the download cache, search offloads).
     pub plugin_home: Option<PathBuf>,
     /// A Brave Search API key; empty when Brave is not configured.
@@ -104,6 +107,17 @@ pub fn take_chat(
     ok.then(|| s.to_string())
 }
 
+/// The hidden argument the engine sets when the session offers `doc_open` and
+/// `doc_read` (the engine's `agent::sandbox::DOCS_ARG`): a page too long for
+/// the reply is then saved whole as well. Without it a scrape's reply is the
+/// one every other session gets.
+pub const DOCS_ARG: &str = "_kitty_docs";
+
+/// Remove the docs argument from a call's arguments, returning its value.
+pub fn take_docs(arguments: &mut Option<serde_json::Map<String, serde_json::Value>>) -> bool {
+    arguments.as_mut().and_then(|a| a.remove(DOCS_ARG)) == Some(serde_json::Value::Bool(true))
+}
+
 impl InProcessConfig {
     /// This call's chat folder, when the engine named a chat.
     pub fn chat_dir(&self) -> Option<PathBuf> {
@@ -126,6 +140,18 @@ impl InProcessConfig {
             None => Arc::clone(self),
         }
     }
+
+    /// This configuration for a call whose session can (or cannot) open a
+    /// saved page.
+    pub fn with_docs(self: Arc<Self>, docs: bool) -> Arc<Self> {
+        if docs == self.docs {
+            return self;
+        }
+        Arc::new(Self {
+            docs,
+            ..(*self).clone()
+        })
+    }
 }
 
 impl InProcessConfig {
@@ -139,6 +165,7 @@ impl InProcessConfig {
             .or_else(dirs::home_dir);
         Self {
             chat: None,
+            docs: false,
             plugin_home,
             brave_api_key: non_empty(BRAVE_API_KEY_ENV).unwrap_or_default(),
             firecrawl_api_key: non_empty(FIRECRAWL_API_KEY_ENV).unwrap_or_default(),
@@ -243,6 +270,12 @@ mod tests {
         );
         assert_eq!(take_chat(&mut args).as_deref(), Some("chat-1"));
         assert!(!args.as_ref().unwrap().contains_key(CHAT_ARG), "removed");
+        let mut args = serde_json::json!({"url": "u", "_kitty_docs": true})
+            .as_object()
+            .cloned();
+        assert!(take_docs(&mut args));
+        assert!(!args.as_ref().unwrap().contains_key(DOCS_ARG), "removed");
+        assert!(!take_docs(&mut args));
         for bad in ["../x", "a/b", "", "C:\\x"] {
             let mut args = Some(
                 serde_json::json!({ "_kitty_chat": bad })

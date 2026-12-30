@@ -226,6 +226,9 @@ const TOOL_ACTIVITY: Record<string, string> = {
   lean_file_read: 'Reading a file',
   lean_doc_read_chunk: 'Reading a document',
   lean_doc_search: 'Searching a document',
+  doc_open: 'Reading a document',
+  doc_find: 'Searching a document',
+  doc_read: 'Reading a document',
 };
 
 /** One line on where a run is: the stage when there is more than one, and

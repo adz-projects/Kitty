@@ -61,6 +61,9 @@ pub fn open(doc: &Document, section: Option<&str>, budget: usize) -> String {
         tokens_label(doc.tokens),
         plural(doc.passages.len(), "passage", "passages"),
     ));
+    if let Some(url) = &doc.url {
+        out.push_str(&format!("From {url}\n"));
+    }
     let generated = doc.sections.iter().filter(|s| s.generated).count();
     let author = doc.sections.len() - generated;
     let mut sec_line = format!(
@@ -191,12 +194,6 @@ pub fn open(doc: &Document, section: Option<&str>, budget: usize) -> String {
             .map(|r| doc.sections[*r].id.clone())
             .unwrap_or_else(|| "s1".into())
     ));
-    if matches!(doc.format, "markdown" | "text") {
-        out.push_str(&format!(
-            "\nTo edit it: doc_write with document \"{}\" (this id, not the file name).",
-            doc.id
-        ));
-    }
     out
 }
 

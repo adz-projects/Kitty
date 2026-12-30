@@ -108,5 +108,20 @@ fn tool_surface_matches_env_gating() {
 
     unsafe {
         std::env::remove_var("KITTY_VIZ_ENABLED");
+        std::env::set_var("KITTY_DOCINDEX_ENABLED", "1");
+    }
+
+    let server = KittyToolsServer::new();
+    let mut with_docs = always_on.clone();
+    with_docs.extend(["doc_find", "doc_open", "doc_read"].map(String::from));
+    with_docs.sort();
+    assert_eq!(
+        server.tool_names(),
+        with_docs,
+        "the document-index tools must join once KITTY_DOCINDEX_ENABLED is set"
+    );
+
+    unsafe {
+        std::env::remove_var("KITTY_DOCINDEX_ENABLED");
     }
 }

@@ -526,7 +526,7 @@ fn numbers_re() -> &'static Regex {
             (?:US\$|A\$|C\$|\$|€|£|¥|₹|\b(?:USD|EUR|GBP|JPY|CHF|CNY)\s?)(?:{num}){SCALE}
             | \b(?:{num})\s?(?:%|percent\b|per\s?cent\b|percentage\s+points?\b|basis\s+points?\b|bps\b)
             | \b(?:{num})\s?(?:million|billion|trillion)\s+(?:dollars|euros|pounds|yen|people|tonnes|tons|barrels|users|customers|units|households)\b
-            | \b(?:{num})\s?(?:kg|mg|tonnes?|tons?|km|mi|miles|kWh|MWh|GWh|TWh|kW|MW|GW|°C|°F|litres?|liters?|barrels|bbl|hectares?|acres?|sq\s?ft|employees|patients|participants|respondents|households|students|people)\b
+            | \b(?:{num})\s?(?:kg|mg|tonnes?|tons?|km|(?:kilo)?met(?:re|er)s?|mi|miles|feet|MB|GB|TB|tokens|parameters|kWh|MWh|GWh|TWh|kW|MW|GW|°C|°F|litres?|liters?|barrels|bbl|hectares?|acres?|sq\s?ft|employees|patients|participants|respondents|households|students|people)\b
             "
         ))
     })

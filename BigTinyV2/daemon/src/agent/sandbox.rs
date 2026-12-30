@@ -32,6 +32,33 @@ pub const CHAT_STORE_SERVERS: [&str; 3] = ["kitty-tools", "kitty-web", "kitty-wa
 /// and any value the model supplies is removed first.
 pub const CHAT_ARG: &str = "_kitty_chat";
 
+/// The hidden argument telling `lean_web_scrape` that this session can open a
+/// saved page: kitty-web then saves a page too long for its reply whole and
+/// names the file. Set the way [`CHAT_ARG`] is, and only for a session offered
+/// all of [`DOCS_TOOLS`], so a cartridge, a specialist with a fixed tool list
+/// or an app without kitty-tools gets the reply it always got.
+pub const DOCS_ARG: &str = "_kitty_docs";
+
+/// The tools that read a saved page.
+pub const DOCS_TOOLS: [&str; 2] = ["doc_open", "doc_read"];
+
+/// Whether a turn's tool list, after its allow-list and any gating, has all
+/// of [`DOCS_TOOLS`].
+pub fn offers_docs(tools: &[crate::models::mcp::ToolDefinition]) -> bool {
+    DOCS_TOOLS
+        .iter()
+        .all(|name| tools.iter().any(|t| t.name == *name))
+}
+
+/// Whose call this is, for Kitty's tool servers ([`CHAT_STORE_SERVERS`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallScope<'a> {
+    /// The chat's folder name ([`tool_scope`]).
+    pub chat: Option<&'a str>,
+    /// The session is offered [`DOCS_TOOLS`].
+    pub docs: bool,
+}
+
 /// Where under a server's plugin home the chats' folders are. Each server
 /// builds the same path from its own home; keep them in step.
 pub const CHAT_STORES_DIR: &str = ".cache/kitty-chats";
@@ -634,7 +661,7 @@ const OPTIONAL_CWD_TOOLS: [&str; 2] = ["lean_shell", "lean_shell_ro"];
 /// also keeps kitty-tools' own home-relative resolution intact, which Android
 /// depends on.
 ///
-/// Scoped to `lean_*` tools and the `path` key: that is kitty-tools'
+/// Scoped to `lean_*` tools, `doc_open` and the `path` key: that is kitty-tools'
 /// naming convention, and a third-party MCP server is free to use "path" for
 /// something that is not a filesystem path at all (a JSON pointer, an API
 /// route). Absolute and home-relative (`~`) paths are left exactly as written
@@ -646,7 +673,7 @@ pub fn qualify_relative_path_args(tool_name: &str, args: &mut Value, cwd: &str) 
     if SANDBOX_TOOLS.contains(&tool_name) {
         return qualify_sandbox_args(tool_name, args, cwd);
     }
-    if !tool_name.starts_with("lean_") {
+    if !tool_name.starts_with("lean_") && tool_name != "doc_open" {
         return false;
     }
     let Some(obj) = args.as_object_mut() else {
@@ -1324,6 +1351,58 @@ mod tests {
                 "{command:?} must still be caught as reaching outside"
             );
         }
+    }
+
+    #[test]
+    fn a_page_is_saved_only_for_a_session_with_both_document_tools() {
+        let tools = |names: &[&str]| -> Vec<crate::models::mcp::ToolDefinition> {
+            names
+                .iter()
+                .map(|n| {
+                    serde_json::from_value(json!({
+                        "name": n, "description": "", "input_schema": {}, "server_id": "s"
+                    }))
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert!(offers_docs(&tools(&[
+            "doc_find",
+            "doc_open",
+            "doc_read",
+            "lean_web_scrape"
+        ])));
+        // `/deepresearch`'s stage, or a chat whose tools server is off.
+        assert!(!offers_docs(&tools(&[
+            "lean_doc_search",
+            "lean_web_scrape"
+        ])));
+        assert!(!offers_docs(&tools(&["doc_open", "lean_web_scrape"])));
+    }
+
+    /// `target` is on the list of path arguments, and `doc_read`'s is a
+    /// section or passage: it must never look like a place outside the chat.
+    #[test]
+    fn a_section_target_is_never_taken_for_a_path_outside_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = vec![dir.path().to_string_lossy().into_owned()];
+        for target in ["s2.1", "s2-s5", "p12-p15", "p12,p40", "next", "§3"] {
+            let args = json!({"document": "d1a2b3", "target": target});
+            assert!(check_containment(&args, &allowed, true), "{target}");
+        }
+        let mut open = json!({"path": "work/notes.md"});
+        assert!(qualify_relative_path_args(
+            "doc_open",
+            &mut open,
+            "C:/Chats/one"
+        ));
+        assert_eq!(open["path"], "C:/Chats/one/work/notes.md");
+        let mut read = json!({"document": "d1a2b3", "target": "s2"});
+        assert!(!qualify_relative_path_args(
+            "doc_read",
+            &mut read,
+            "C:/Chats/one"
+        ));
     }
 
     #[test]

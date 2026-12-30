@@ -25,6 +25,8 @@ path = "src/main.rs"
 # paths; behavior is unchanged.
 # No default features: the PDF page renderer is Bacon-only.
 kitty-doc = { path = "../kitty-doc", default-features = false }
+# The document index behind doc_open/doc_find/doc_read, without its own server.
+kitty-docindex = { path = "../kitty-docindex", default-features = false }
 shell-policy = { path = "../shell-policy" }
 office-check = { path = "../office-check" }
 anyhow = "1"

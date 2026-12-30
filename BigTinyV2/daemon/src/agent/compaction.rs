@@ -1171,7 +1171,19 @@ const READ_TOOLS: &[&str] = &[
     "lean_pdf_read_text",
     "lean_pdf_read_outline",
     "lean_file_search",
+    "doc_open",
+    "doc_find",
+    "doc_read",
 ];
+
+/// What a call reads: its `path`, or for the document tools `document` (an id
+/// or a path).
+fn read_subject(args: &Value) -> Option<&str> {
+    ["path", "document"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .filter(|p| !p.trim().is_empty())
+}
 
 /// A masked result headed by the call that produced it, so the model knows
 /// which read it already did without doing it again.
@@ -1226,6 +1238,19 @@ fn read_part(name: &str, args: &Value) -> String {
     if let Some(sh) = args.get("sheet").and_then(Value::as_str) {
         return format!("sheet {sh}");
     }
+    let text = |k: &str| args.get(k).and_then(Value::as_str);
+    match name {
+        "doc_open" => return format!("map of {}", text("section").unwrap_or("the sections")),
+        "doc_find" => return format!("index of {}", text("kind").unwrap_or("text")),
+        "doc_read" => {
+            return text("target")
+                .unwrap_or("a part")
+                .chars()
+                .take(40)
+                .collect()
+        }
+        _ => {}
+    }
     match (num("start_line"), num("end_line")) {
         (Some(a), Some(b)) => format!("lines {a}-{b}"),
         (Some(a), None) => format!("from line {a}"),
@@ -1253,11 +1278,7 @@ pub fn read_ledger(messages: &[Value], max_files: usize) -> Option<String> {
             if !READ_TOOLS.contains(&name.as_str()) {
                 continue;
             }
-            let Some(p) = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|p| !p.trim().is_empty())
-            else {
+            let Some(p) = read_subject(&args) else {
                 continue;
             };
             let short = short_path(p);
@@ -1310,7 +1331,7 @@ fn call_label(messages: &[Value], idx: usize) -> Option<String> {
             continue;
         };
         let (name, args) = assistant_calls(msg).into_iter().nth(pos)?;
-        return Some(match args.get("path").and_then(Value::as_str) {
+        return Some(match read_subject(&args) {
             Some(p) if READ_TOOLS.contains(&name.as_str()) => {
                 format!("{name} {}, {}", short_path(p), read_part(&name, &args))
             }
@@ -3272,6 +3293,27 @@ mod step_and_salvage_tests {
 
     fn result(id: &str, text: &str) -> Value {
         json!({"role": "tool", "tool_call_id": id, "content": text})
+    }
+
+    #[test]
+    fn the_ledger_names_the_parts_read_of_a_document() {
+        let call = |name: &str, args: Value| {
+            json!({"role": "assistant", "tool_calls": [{"id": "x", "function":
+                {"name": name, "arguments": args.to_string()}}]})
+        };
+        let msgs = vec![
+            call("doc_open", json!({"path": "C:/chat/downloads/page-1.md"})),
+            call("doc_find", json!({"document": "d1a2b3", "query": "tides"})),
+            call("doc_read", json!({"document": "d1a2b3", "target": "s2-s3"})),
+        ];
+        let ledger = read_ledger(&msgs, 10).unwrap();
+        for part in [
+            "downloads/page-1.md (map of the sections)",
+            "search \"tides\"",
+            "s2-s3",
+        ] {
+            assert!(ledger.contains(part), "{ledger}");
+        }
     }
 
     #[test]

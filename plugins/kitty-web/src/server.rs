@@ -463,9 +463,11 @@ impl ServerHandler for KittyWebServer {
         // The chat the engine filed this call under, out of the arguments
         // and into the call's configuration.
         let mut request = request;
+        let docs = crate::config::take_docs(&mut request.arguments);
         let config = self
             .config
-            .for_chat(crate::config::take_chat(&mut request.arguments));
+            .for_chat(crate::config::take_chat(&mut request.arguments))
+            .with_docs(docs);
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         crate::config::scope(config, self.tool_router.call(tcc)).await
     }

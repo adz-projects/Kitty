@@ -741,12 +741,12 @@ impl MCPManager {
         tool_name: &str,
         args: &Value,
         timeout: Option<Duration>,
-        chat: Option<&str>,
+        scope: crate::agent::sandbox::CallScope<'_>,
     ) -> ToolResult {
         let Some(tool) = self.resolve_tool_for_app(app_id, tool_name) else {
             return error_result(tool_name, format!("[Unknown tool: {tool_name}]"));
         };
-        self.dispatch(tool, args, timeout, chat).await
+        self.dispatch(tool, args, timeout, scope).await
     }
 
     /// The chat folders `scope` has under each of `app_id`'s servers that
@@ -932,7 +932,7 @@ impl MCPManager {
         let Some(tool) = found else {
             return error_result(tool_name, format!("[Unknown tool: {tool_name}]"));
         };
-        self.dispatch(tool, args, timeout, None).await
+        self.dispatch(tool, args, timeout, Default::default()).await
     }
 
     /// Run `tool` on the server that advertised it.
@@ -941,7 +941,7 @@ impl MCPManager {
         tool: ToolDefinition,
         args: &Value,
         timeout: Option<Duration>,
-        chat: Option<&str>,
+        scope: crate::agent::sandbox::CallScope<'_>,
     ) -> ToolResult {
         let tool_name = tool.name.as_str();
 
@@ -985,7 +985,7 @@ impl MCPManager {
         // which chat a call belongs to.
         let scoped;
         let args = if self.chat_store_homes.contains_key(&tool.server_id) {
-            scoped = with_chat_arg(args, chat);
+            scoped = with_scope_args(tool_name, args, scope);
             &scoped
         } else {
             args
@@ -1125,13 +1125,25 @@ fn chat_store_home(config: &MCPServerConfig) -> Option<std::path::PathBuf> {
         .or_else(crate::agent::sandbox::home_dir)
 }
 
-/// `args` with the hidden chat argument set to `chat`, or removed when there
-/// is none.
-fn with_chat_arg(args: &Value, chat: Option<&str>) -> Value {
+/// `args` with the hidden arguments set from `scope`, or removed when it says
+/// nothing: the chat for every tool, and for a scrape whether the session can
+/// open a saved page.
+fn with_scope_args(
+    tool_name: &str,
+    args: &Value,
+    scope: crate::agent::sandbox::CallScope<'_>,
+) -> Value {
     let mut args = args.clone();
     if let Some(obj) = args.as_object_mut() {
         obj.remove(crate::agent::sandbox::CHAT_ARG);
-        if let Some(chat) = chat {
+        obj.remove(crate::agent::sandbox::DOCS_ARG);
+        if scope.docs && tool_name == "lean_web_scrape" {
+            obj.insert(
+                crate::agent::sandbox::DOCS_ARG.to_string(),
+                Value::Bool(true),
+            );
+        }
+        if let Some(chat) = scope.chat {
             obj.insert(
                 crate::agent::sandbox::CHAT_ARG.to_string(),
                 Value::String(crate::agent::sandbox::safe_scope(chat)),
@@ -1199,7 +1211,8 @@ fn decrypt_headers_value(headers: serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod scoped_env_tests {
-    use super::{chat_store_home, scoped_env, with_chat_arg, MCPServerConfig, TransportType};
+    use super::{chat_store_home, scoped_env, with_scope_args, MCPServerConfig, TransportType};
+    use crate::agent::sandbox::CallScope;
     use serde_json::json;
 
     fn home_of(v: &Option<serde_json::Value>) -> Option<String> {
@@ -1245,14 +1258,28 @@ mod scoped_env_tests {
     /// and replaced when there is a chat.
     #[test]
     fn the_chat_argument_is_the_engines_alone() {
-        let forged = json!({"url": "u", "_kitty_chat": "someone-elses"});
-        assert_eq!(with_chat_arg(&forged, None), json!({"url": "u"}));
+        let forged = json!({"url": "u", "_kitty_chat": "someone-elses", "_kitty_docs": true});
+        let sent = |tool, chat, docs| with_scope_args(tool, &forged, CallScope { chat, docs });
+        assert_eq!(sent("lean_web_scrape", None, false), json!({"url": "u"}));
         assert_eq!(
-            with_chat_arg(&forged, Some("mine")),
+            sent("lean_web_scrape", Some("mine"), false),
             json!({"url": "u", "_kitty_chat": "mine"})
         );
+        // Whether the session can open a saved page is for a scrape only.
+        assert_eq!(sent("lean_web_search", None, true), json!({"url": "u"}));
+        assert_eq!(
+            sent("lean_web_scrape", None, true),
+            json!({"url": "u", "_kitty_docs": true})
+        );
         // A scope is always a plain folder name by the time it is sent.
-        let sent = with_chat_arg(&json!({}), Some("../../x"));
+        let sent = with_scope_args(
+            "lean_web_scrape",
+            &json!({}),
+            CallScope {
+                chat: Some("../../x"),
+                docs: false,
+            },
+        );
         let scope = sent["_kitty_chat"].as_str().unwrap();
         assert!(!scope.contains('/') && !scope.contains('.'), "{scope}");
     }

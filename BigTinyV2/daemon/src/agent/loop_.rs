@@ -1619,6 +1619,10 @@ pub struct AgentLoop {
     /// (`sandbox::tool_scope`), set where the allowed set is built and handed
     /// to Kitty's tool servers with every call.
     chat_scopes: DashMap<String, String>,
+    /// The turn's tool list has the tools that open a saved page
+    /// (`sandbox::DOCS_TOOLS`), so a scrape may save one. Set per turn in
+    /// `run_inner`, once the list is settled.
+    offers_docs: bool,
     /// Ids of this turn's calls that failed, stored with their results
     /// (`messages.tool_failed`) so a chat loaded later shows them as failed.
     failed_call_ids: dashmap::DashSet<String>,
@@ -1872,6 +1876,7 @@ impl AgentLoop {
             provider_mismatch_warned,
             workspace_snapshots,
             chat_scopes: DashMap::new(),
+            offers_docs: false,
             failed_call_ids: dashmap::DashSet::new(),
             background_tasks,
             tool_allow: None,
@@ -2313,6 +2318,7 @@ impl AgentLoop {
             self.gate = Some(Arc::new(gate));
         }
         let active_tools = active_tools;
+        self.offers_docs = crate::agent::sandbox::offers_docs(&active_tools);
 
         let pathway_status = pw_info.status;
         let pathway_trace_text = pw_info.ap_hints.clone().or_else(|| pw_info.thought_seed.clone());
@@ -7471,7 +7477,10 @@ Revise what you                          proposed accordingly and call {tool_nam
                 } else {
                     None
                 },
-                Some(&chat_scope),
+                crate::agent::sandbox::CallScope {
+                    chat: Some(&chat_scope),
+                    docs: self.offers_docs,
+                },
             )
             .await;
 
