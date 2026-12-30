@@ -577,9 +577,7 @@ async fn scraped_items(pool: &SqlitePool, session_id: &str, user_rowid: i64) -> 
     for (tcid, content) in tool_rows {
         match tcid {
             Some(id) if scrape_ids.contains(&id) => {
-                if let Some(item) = parse_scrape_success(&content) {
-                    out.push(item);
-                }
+                out.extend(parse_scrape_success(&content));
             }
             _ => {}
         }
@@ -654,47 +652,57 @@ fn collect_scrape_ids(tool_calls_json: &str, ids: &mut HashSet<String>) {
     }
 }
 
-/// Parse a `lean_web_scrape` envelope; `Some` only for `status == "success"`
-/// with usable content. `data` is a string for an HTML page, or an object with
+/// The pages a `lean_web_scrape` result holds: one for `url`, several for
+/// `urls` (under `data.pages`, each with its own status), none for a failure.
+/// The engine appends its notes (the plan's step, a budget line) after the
+/// JSON, so only the first value is read.
+fn parse_scrape_success(result: &str) -> Vec<ScrapedItem> {
+    let Some(Ok(v)) = serde_json::Deserializer::from_str(result)
+        .into_iter::<Value>()
+        .next()
+    else {
+        return Vec::new();
+    };
+    match v["data"]["pages"].as_array() {
+        Some(pages) => pages.iter().filter_map(scraped_page).collect(),
+        None => scraped_page(&v).into_iter().collect(),
+    }
+}
+
+/// One page's reply; `Some` only for `status == "success"` with usable
+/// content. `data` is a string for an HTML page, or an object with
 /// `cached_path` for a downloaded document.
-fn parse_scrape_success(envelope: &str) -> Option<ScrapedItem> {
-    let v: Value = serde_json::from_str(envelope).ok()?;
+fn scraped_page(v: &Value) -> Option<ScrapedItem> {
     if v.get("status").and_then(|s| s.as_str()) != Some("success") {
         return None;
     }
     let data = v.get("data")?;
-    let url = v
-        .get("metadata")
-        .and_then(|m| m.get("final_url").or_else(|| m.get("url")))
-        .and_then(|u| u.as_str())
-        .map(str::to_string);
-
-    if let Some(text) = data.as_str() {
+    // A page read together with others carries its `url` on itself, and a
+    // download carries it in `data`.
+    let url = [
+        &v["metadata"]["final_url"],
+        &v["metadata"]["url"],
+        &v["url"],
+        &data["url"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)
+    .unwrap_or_default()
+    .to_string();
+    let body = if let Some(text) = data.as_str() {
         let text = text.trim();
         if text.is_empty() {
             return None;
         }
-        let url = url.unwrap_or_default();
-        let host = host_of(&url);
-        Some(ScrapedItem {
-            host,
-            url,
-            body: ScrapeBody::Text(text.to_string()),
-        })
-    } else if let Some(cached) = data.get("cached_path").and_then(|p| p.as_str()) {
-        // A downloaded document: URL lives on `data.url` for this shape.
-        let url = url
-            .or_else(|| data.get("url").and_then(|u| u.as_str()).map(str::to_string))
-            .unwrap_or_default();
-        let host = host_of(&url);
-        Some(ScrapedItem {
-            host,
-            url,
-            body: ScrapeBody::CachedDoc(cached.to_string()),
-        })
+        ScrapeBody::Text(text.to_string())
     } else {
-        None
-    }
+        ScrapeBody::CachedDoc(data.get("cached_path")?.as_str()?.to_string())
+    };
+    Some(ScrapedItem {
+        host: host_of(&url),
+        url,
+        body,
+    })
 }
 
 /// Bare host of a URL (for the `Scraped` source's domain tiering), no scheme,
@@ -774,24 +782,49 @@ mod tests {
     #[test]
     fn scrape_success_string_is_parsed_error_is_skipped() {
         let ok = r#"{"status":"success","data":"Title body","metadata":{"final_url":"https://sub.example.com:443/p?x=1","title":"T"}}"#;
-        let item = parse_scrape_success(ok).expect("success parses");
+        let item = parse_scrape_success(ok).pop().expect("success parses");
         assert_eq!(item.host, "sub.example.com");
         assert_eq!(item.url, "https://sub.example.com:443/p?x=1");
         assert!(matches!(item.body, ScrapeBody::Text(_)));
 
         let err = r#"{"status":"error","error_code":"SCRAPE_EMPTY","message":"no content"}"#;
-        assert!(parse_scrape_success(err).is_none());
+        assert!(parse_scrape_success(err).is_empty());
     }
 
     #[test]
     fn scrape_downloaded_document_becomes_a_cached_doc() {
         let dl = r#"{"status":"success","data":{"cached_path":"/c/cache/doc.pdf","url":"https://example.org/f.pdf","file_type":"pdf"}}"#;
-        let item = parse_scrape_success(dl).expect("download parses");
+        let item = parse_scrape_success(dl).pop().expect("download parses");
         assert_eq!(item.host, "example.org");
         match item.body {
             ScrapeBody::CachedDoc(p) => assert_eq!(p, "/c/cache/doc.pdf"),
             _ => panic!("expected CachedDoc"),
         }
+    }
+
+    #[test]
+    fn pages_read_together_are_each_harvested() {
+        let reply = r#"{"status":"success","data":{"pages":[
+            {"url":"https://a.org/1","status":"success","data":"First page","metadata":{"title":"A"}},
+            {"url":"https://b.org/2","status":"error","error_code":"SCRAPE_EMPTY"},
+            {"url":"https://c.org/3","status":"success","data":"Moved","metadata":{"final_url":"https://d.org/3"}},
+            {"url":"https://e.org/f.pdf","status":"success","data":{"cached_path":"/c/f.pdf"}}
+        ]},"message":"Read 3 of 4 pages."}"#;
+        let items = parse_scrape_success(reply);
+        let urls: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://a.org/1", "https://d.org/3", "https://e.org/f.pdf"]
+        );
+        assert_eq!(items[0].host, "a.org");
+        assert!(matches!(&items[2].body, ScrapeBody::CachedDoc(p) if p == "/c/f.pdf"));
+    }
+
+    #[test]
+    fn a_note_after_the_reply_does_not_hide_the_page() {
+        let noted = "{\"status\":\"success\",\"data\":\"Body\",\"metadata\":{\"url\":\"https://a.org\"}}\n\n[Plan 2/4: Read the sources]";
+        assert_eq!(parse_scrape_success(noted).len(), 1);
+        assert!(parse_scrape_success("[Tool 'lean_web_scrape' timed out]").is_empty());
     }
 
     #[test]
