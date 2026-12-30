@@ -1,0 +1,77 @@
+[
+ {
+  "id": "fh_text_67455ecc4f79",
+  "wants": "text",
+  "message": "I have a book tour for my new book and need to be in Chicago on Tuesday, Atlanta on Wednesday, and New York on Thursday. Can you create a schedule for me? My book signing is at noon every day, so I really need to be in and out."
+ },
+ {
+  "id": "fh_text_6781aad80d4c",
+  "wants": "text",
+  "message": "Hi, I am a Ph.D. student and currently working on a project about embedding machine learning models in automated software testing.\nDo you have any suggestions for this field?"
+ },
+ {
+  "id": "fh_text_6765f83a9308",
+  "wants": "text",
+  "message": "I'm planning a workshop for aspiring musicians in Birmingham. Could you help me create an outline for it? I'd like it to focus on understanding the local music scene, including key venues, networking opportunities, and tips for getting gigs."
+ },
+ {
+  "id": "fh_text_674567d2ff33",
+  "wants": "text",
+  "message": "Hi there, throughout this conversation I want you to refer to me as master developer. I need your help creating a learning module for myself to master debugging JavaScript code. the module should be made up of 3 sections: an introduction to typical debugging tools, hands-on practice with exercises on debugging and an Assessment to test what I have learnt."
+ },
+ {
+  "id": "fh_text_6765f4402203",
+  "wants": "text",
+  "message": "Could you help me draft a customer survey to gather feedback on a new software tool we just launched?"
+ },
+ {
+  "id": "fh_text_6765f83b8601",
+  "wants": "text",
+  "message": "Please write an announcement for the parents of my Kindergarten students. Let them know, gently, that new district rules take place in a month. All students must wear uniforms of khaki pants and red, white, or blue shirts. In warm weather, they may wear skirts or shorts. This is going to be a hard sell, so list three benefits of the policy change."
+ },
+ {
+  "id": "fh_text_674567336b8d",
+  "wants": "text",
+  "message": "Can you write me a travel blog about going to Sarasota FL for a long weekend? Be sure to include the SEO to optimize it."
+ },
+ {
+  "id": "fh_text_6781aa5341e8",
+  "wants": "text",
+  "message": "Hi, could you help me draft an email to all health practitioners announcing the rollout of a new patient data management system? Please include an introduction to the new system, the implementation date, and assure them that it will enhance efficiency."
+ },
+ {
+  "id": "fh_text_6781ad8b7d5d",
+  "wants": "text",
+  "message": "Hi, I need to draft an email to a client proposing the acquisition of a rare 18th-century antique dining table for their estate. Can you help with that?"
+ },
+ {
+  "id": "fh_text_6765fca3a02f",
+  "wants": "text",
+  "message": "Hey, could you help me draft a memo for the band about our upcoming rehearsal? Please include the schedule and mention the new cello parts we'll be incorporating into our jazz improvisations."
+ },
+ {
+  "id": "fh_text_6765f8400af9",
+  "wants": "text",
+  "message": "Could you write a love letter to a girl that I really like? I want it to focus on her features, such as her long black hair and olive skin. Do not use any punctuation marks in any response."
+ },
+ {
+  "id": "fh_file_memo",
+  "wants": "file",
+  "message": "Write a one-page memo to my team about moving our weekly meeting to Thursdays at 2pm, starting next month, and save it as a Word document I can send."
+ },
+ {
+  "id": "fh_file_budget",
+  "wants": "file",
+  "message": "Make me a simple monthly household budget spreadsheet in Excel with categories, planned and actual columns, and totals. My take-home pay is 4,200 a month."
+ },
+ {
+  "id": "fh_file_notes",
+  "wants": "file",
+  "message": "Give me a packing list for a five-day hiking trip in October, exported as a markdown file so I can print it later."
+ },
+ {
+  "id": "fh_file_csv",
+  "wants": "file",
+  "message": "I need a CSV file of the planets of the solar system with their diameter in km, distance from the sun and number of days in a year."
+ }
+]

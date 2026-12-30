@@ -1,0 +1,7 @@
+#!/bin/bash
+# After-runs for the final-answer note on each message: the same 20 chats, Qwen.
+export KITTY_HARNESS_BIN="D:\\Coding Projects\\Kitty\\Kitty\\evals\\harness_tune\\bin\\search_budget" PYTHONIOENCODING=utf-8
+I=mc_67456857ce39,mc_674567312e80,mc_6781a9489dde,mc_6765f4897d24,mc_6745621c1527,mc_6745685836ea,mc_6765fcbaa02f,mc_674567d1566e,mc_67456732978b,mc_6781a948e76f,mc_6781a9488e31,mc_674567d17582,mc_674567d100e5,mc_6765fc5e1329,tr_daughter_nuts,tr_back_pain,tr_divorce_linkedin,tr_quitting_secret,tr_sauce_only,tr_no_longer_vegetarian
+python runner.py run --suites wording --items $I --note final --model mistralai/mistral-5-nano --via openrouter --concurrency 5 --thinking-effort high --label finalnote_mistral_1
+I=mc_674567323acc22154b07d657,mc_6781aad8ec8b2f94d9891002,mc_6781ad8b92c79eaae6b4cd68,mc_6765fc5e7e4dcd5e214337c8,mc_67456733bc2ba9e69b862cfe,mc_6765f48beb530881587044e9,mc_67455ecd538d78476d827be2,mc_6781adc592c79eaae6b4cd8b,mc_6781ad8be134b042b2017500,mc_6781aad8ba6672cf895d1344,mc_6781aad89eb3af0ed43b68e7,mc_6765fca79308c5a618275196,mc_6781aad819cf84439e50c47b,mc_6765fcbbd0cf10a192c5a702,mc_6765f83aef494d11e9e10701,mc_6781aa53fc48f01aa67bab7a,tr_one_paragraph,tr_one_dinner,tr_dog_not_street,tr_one_month
+python runner.py run --suites wording --items $I --note final --model qwen3.8-flash --via qwen-cloud --concurrency 3 --thinking-effort medium --label finalnote_qwen_2

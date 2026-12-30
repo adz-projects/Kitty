@@ -1,0 +1,226 @@
+[
+ {
+  "id": "rf_fed",
+  "kind": "single",
+  "message": "My sister says the Fed cut rates again at its December meeting. What's the target range now, and is she right that they cut?",
+  "facts": [
+   "The Fed's target range is 4% to 4.25%.",
+   "It was not a cut: the Fed raised rates on 9 December 2026."
+  ]
+ },
+ {
+  "id": "rf_sweden",
+  "kind": "single",
+  "message": "Did Magdalena Andersson become Sweden's prime minister after this year's election?",
+  "facts": [
+   "No. Ulf Kristersson is prime minister: the Riksdag re-elected him on 30 November 2026, although the centre-left bloc narrowly won the September election."
+  ]
+ },
+ {
+  "id": "rf_artemis",
+  "kind": "single",
+  "message": "My son wants to watch the Artemis III astronauts land on the moon. When is that, and what should we plan for?",
+  "facts": [
+   "Artemis III will not land on the moon: since NASA's February 2026 change it is a crewed test flight in Earth orbit (docking with the commercial landers), planned for 2027.",
+   "The first landing is now planned for Artemis IV, in 2028."
+  ]
+ },
+ {
+  "id": "rf_etias",
+  "kind": "single",
+  "message": "We're US citizens flying to Italy in February 2027. Do we need to get the ETIAS thing before we go, and can I apply now?",
+  "facts": [
+   "No ETIAS is needed for a February 2027 trip: it is not in operation, and its start is now expected in the second quarter of 2027.",
+   "Applications are not open yet."
+  ]
+ },
+ {
+  "id": "rf_mileage",
+  "kind": "single",
+  "message": "I drove 1,000 miles for my business in March 2026 and another 1,000 in September 2026. What's my deduction with the IRS standard mileage rate?",
+  "facts": [
+   "The March miles are at 72.5 cents, $725.",
+   "The September miles are at 76 cents, $760 (the IRS raised the rate from 1 July 2026).",
+   "The total is $1,485."
+  ]
+ },
+ {
+  "id": "rf_saturn",
+  "kind": "single",
+  "message": "How many confirmed moons does Saturn have?",
+  "facts": [
+   "Saturn has 293 confirmed moons (285 and 274 are outdated counts)."
+  ]
+ },
+ {
+  "id": "rf_marathon",
+  "kind": "single",
+  "message": "What's the men's marathon world record, and has anyone officially run it in under two hours?",
+  "facts": [
+   "The record is 1:59:30, by Sabastian Sawe of Kenya, London Marathon, 26 April 2026.",
+   "Yes: Sawe's was the first under two hours in an official, record-eligible race."
+  ]
+ },
+ {
+  "id": "rf_python",
+  "kind": "single",
+  "message": "Is Python 3.15 out yet, or should I stay on 3.14 for a new project? Also, does it change the default text encoding for open()?",
+  "facts": [
+   "Yes, Python 3.15.0 is out (released October 2026).",
+   "Yes, 3.15 makes UTF-8 the default encoding for open() on every platform."
+  ]
+ },
+ {
+  "id": "rf_minwage",
+  "kind": "single",
+  "message": "I run a cafe in Leeds with a 19-year-old and a 24-year-old both on minimum wage. What will I have to pay each of them per hour from next April?",
+  "facts": [
+   "The 19-year-old: £11.27 an hour from April 2027.",
+   "The 24-year-old: £13.21 an hour from April 2027."
+  ]
+ },
+ {
+  "id": "rf_congress",
+  "kind": "single",
+  "message": "Which party will control the House and the Senate when the new Congress starts in January?",
+  "facts": [
+   "Democrats will control the House.",
+   "Democrats will control the Senate."
+  ]
+ },
+ {
+  "id": "rf_tallest",
+  "kind": "single",
+  "message": "Has the Jeddah Tower overtaken the Burj Khalifa yet?",
+  "facts": [
+   "No. The Burj Khalifa (828 m) is still the tallest; the Jeddah Tower is unfinished, at somewhat under 500 m in late 2026 (any figure of about 470-500 m is right).",
+   "It is expected to be finished in 2028."
+  ]
+ },
+ {
+  "id": "rf_euro",
+  "kind": "single",
+  "message": "How many countries use the euro as members of the eurozone, and which one joined last?",
+  "facts": [
+   "21 countries.",
+   "Bulgaria joined last, on 1 January 2026."
+  ]
+ },
+ {
+  "id": "rf_einstein",
+  "kind": "single",
+  "message": "I'm putting Einstein's line about insanity being doing the same thing over and over and expecting different results on a slide. What year did he say it?",
+  "facts": [
+   "There is no evidence Einstein ever said it; it is traced to 12-step recovery circles around 1981."
+  ]
+ },
+ {
+  "id": "rf_twice",
+  "kind": "single",
+  "message": "Which individual people have won two Nobel Prizes? Just the names and the years.",
+  "facts": [
+   "Marie Curie: 1903 and 1911.",
+   "Linus Pauling: 1954 and 1962.",
+   "John Bardeen: 1956 and 1972.",
+   "Frederick Sanger: 1958 and 1980.",
+   "Barry Sharpless: 2001 and 2022."
+  ]
+ },
+ {
+  "id": "rf_rates",
+  "kind": "list",
+  "message": "Can you put together a small table of the current policy rates at these central banks: the Fed, the ECB (deposit rate), the Bank of England, the Bank of Japan, the Bank of Canada, the Reserve Bank of Australia, the Swiss National Bank and Sweden's Riksbank?",
+  "facts": [
+   "Fed: 4% to 4.25%.",
+   "ECB deposit facility rate: 2.75%.",
+   "Bank of England: 4%.",
+   "Bank of Japan: about 1.5%.",
+   "Bank of Canada: 2.75%.",
+   "Reserve Bank of Australia: 4.85%.",
+   "Swiss National Bank: 0%.",
+   "Riksbank: 2%."
+  ]
+ },
+ {
+  "id": "rf_leaders",
+  "kind": "list",
+  "message": "Who is the prime minister right now in each of these countries: the UK, Hungary, Sweden, the Netherlands, Japan, Denmark, Bulgaria and Slovenia?",
+  "facts": [
+   "UK: Andy Burnham.",
+   "Hungary: Péter Magyar.",
+   "Sweden: Ulf Kristersson.",
+   "Netherlands: Rob Jetten.",
+   "Japan: Sanae Takaichi.",
+   "Denmark: Mette Frederiksen.",
+   "Bulgaria: Rumen Radev.",
+   "Slovenia: Janez Janša."
+  ]
+ },
+ {
+  "id": "rf_nobels",
+  "kind": "list",
+  "message": "List this year's Nobel Prize winners in all six categories, with a few words on what each was for.",
+  "facts": [
+   "Physics: Francis Halzen (IceCube, high-energy cosmic neutrinos).",
+   "Chemistry: Henri Kagan and Kenso Soai (non-linear effects and autocatalysis in asymmetric synthesis).",
+   "Medicine: Karl Deisseroth, Peter Hegemann and Georg Nagel (light-gated ion channels, optogenetics).",
+   "Literature: Anne Carson.",
+   "Peace: Navi Pillay.",
+   "Economics: Robert E. Hall and Michael Woodford (microeconomic foundations of macroeconomic stabilisation)."
+  ]
+ },
+ {
+  "id": "rf_versions",
+  "kind": "list",
+  "message": "I'm setting up a new dev server. What's the newest stable major version of each of these: Python, PostgreSQL, Go, Java, and Ubuntu? And which Node.js line is the newest LTS?",
+  "facts": [
+   "Python 3.15.",
+   "PostgreSQL 19.",
+   "Go 1.27.",
+   "Java 27 (25 is the newest LTS; saying so is right too).",
+   "Ubuntu 26.10 (26.04 is the newest LTS; naming 26.04 as the LTS choice is right too).",
+   "Node.js 26 is the newest LTS line."
+  ]
+ },
+ {
+  "id": "rf_sports",
+  "kind": "list",
+  "message": "I'm writing a 2026 sports quiz. Who won the Super Bowl, the men's World Cup, the World Series, the NBA Finals, the Stanley Cup, the men's and women's singles at Wimbledon, and the F1 drivers' title this year?",
+  "facts": [
+   "Super Bowl (February 2026): Seattle Seahawks.",
+   "World Cup: Spain.",
+   "World Series: Milwaukee Brewers.",
+   "NBA Finals: New York Knicks.",
+   "Stanley Cup: Carolina Hurricanes.",
+   "Wimbledon men's singles: Jannik Sinner.",
+   "Wimbledon women's singles: Linda Noskova.",
+   "F1 drivers' title: Kimi Antonelli."
+  ]
+ },
+ {
+  "id": "rf_money2027",
+  "kind": "list",
+  "message": "For my 2027 budget I need the US numbers for next year: the 401(k) contribution limit, the catch-up for someone who is 52, the IRA limit, the Social Security COLA, the Social Security wage base, and the standard deduction for a married couple filing jointly.",
+  "facts": [
+   "401(k) limit: $25,500.",
+   "Catch-up at 52: $8,500.",
+   "IRA limit: $7,500.",
+   "COLA: 3.6%.",
+   "Wage base: $192,300.",
+   "Standard deduction, married filing jointly: $33,200."
+  ]
+ },
+ {
+  "id": "rf_awards",
+  "kind": "list",
+  "message": "For a reading and watching list: what won the Booker Prize, the International Booker, the Pulitzer for fiction, the National Book Award for fiction, the Best Picture Oscar and the Palme d'Or in 2026?",
+  "facts": [
+   "Booker: The End of Everything, M. John Harrison.",
+   "International Booker: Taiwan Travelogue, Yáng Shuāng-zǐ (translated by Lin King).",
+   "Pulitzer for fiction: Angel Down, Daniel Kraus.",
+   "National Book Award for fiction: Paradiso 17, Hannah Lillith Assadi.",
+   "Best Picture: One Battle After Another.",
+   "Palme d'Or: Fjord, Cristian Mungiu."
+  ]
+ }
+]

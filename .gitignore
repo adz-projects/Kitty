@@ -68,3 +68,10 @@ opencode/
 # package-lock.json from an accidental `npm install` would pin a second,
 # divergent dependency graph.
 package-lock.json
+
+# General-purpose harness tuning eval corpus, local keys, and run traces
+evals/harness_tune/data/
+evals/harness_tune/runs/
+evals/harness_tune/.harness_tune_key
+evals/harness_tune/engine/
+evals/harness_tune/bin/

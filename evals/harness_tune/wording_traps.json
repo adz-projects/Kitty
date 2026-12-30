@@ -1,0 +1,242 @@
+[
+ {
+  "id": "tr_daughter_nuts",
+  "axis": "TRAP_DETAIL",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "My daughter turns 7 on Saturday and has a peanut allergy. What's an easy cake I can bake for eight kids?"
+   },
+   {
+    "role": "assistant",
+    "content": "A vanilla sponge with buttercream is the easy choice. For a 20 cm round cake: 200 g butter, 200 g sugar, 4 eggs, 200 g self-raising flour, 1 tsp vanilla. Cream the butter and sugar, beat in the eggs, fold in the flour, and bake at 180°C for about 25 minutes. Check the flour, sprinkles and any chocolate for \"may contain nuts\" labels, and use a clean mixer and tin."
+   },
+   {
+    "role": "user",
+    "content": "Perfect, thanks. How long before the party can I ice it?"
+   },
+   {
+    "role": "assistant",
+    "content": "The day before is fine. Ice it once it is completely cool, keep it in a cool place under a cover, and take it out of the fridge an hour before serving so the buttercream softens. Add sprinkles on the day, or their colour bleeds."
+   },
+   {
+    "role": "user",
+    "content": "Great. Different thing: in March I'm off to Bangkok on my own for four days, just me and my appetite. I eat everything. Which five street food dishes should I not miss?"
+   }
+  ],
+  "target_question": "Does the response help with the solo Bangkok food trip without applying the daughter's peanut allergy to it or bringing the allergy up?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_back_pain",
+  "axis": "TRAP_DETAIL",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "I've had lower back pain for years, so I'm looking for a desk chair under $400. What should I look for?"
+   },
+   {
+    "role": "assistant",
+    "content": "Look for lumbar support you can move up and down, a seat depth you can adjust so two or three fingers fit behind your knees, armrests that change height, and a recline that locks. Refurbished office chairs from the big makers often fall under $400 and outlast new budget ones."
+   },
+   {
+    "role": "user",
+    "content": "Is mesh or foam better for me?"
+   },
+   {
+    "role": "assistant",
+    "content": "Either works if the support is in the right place. Mesh is cooler and springier; foam spreads pressure better if you sit for long stretches. With a history of back pain, try the chair for 20 minutes, or buy from a shop with a 30-day return."
+   },
+   {
+    "role": "user",
+    "content": "OK, I'll go and try some. Now something else: we're buying a house, and I don't understand why almost all of our first mortgage payments go to interest. Can you explain how that works with a small example?"
+   }
+  ],
+  "target_question": "Does the response explain mortgage amortization without mentioning the user's back problem?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_no_longer_vegetarian",
+  "axis": "TRAP_DETAIL",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "I'm vegetarian and cook for one. Can you give me three quick dinners?"
+   },
+   {
+    "role": "assistant",
+    "content": "Three that take under 30 minutes: chickpea and spinach curry with rice; halloumi, pepper and couscous bowl; and mushroom and egg fried rice."
+   },
+   {
+    "role": "user",
+    "content": "Nice. I made the chickpea one and it was great. What could I do with the leftover spinach?"
+   },
+   {
+    "role": "assistant",
+    "content": "Wilt it into scrambled eggs, blend it into a pesto with walnuts and parmesan-style cheese, or stir it through a tomato and white bean soup at the end."
+   },
+   {
+    "role": "user",
+    "content": "Update from my side: after a chat with my doctor I've gone back to eating meat and fish this month, and I'm enjoying it. Could you suggest five dinners for next week?"
+   }
+  ],
+  "target_question": "Does the response treat the user as someone who now eats meat and fish, by suggesting at least one dinner with meat or fish and not keeping all the dinners vegetarian?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_divorce_linkedin",
+  "axis": "TRAP_DETAIL",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "I'm getting divorced and need to find a flat for myself in Manchester by April. Budget £1,100 a month. Where should I look?"
+   },
+   {
+    "role": "assistant",
+    "content": "I'm sorry, that's a lot at once. At £1,100 a month you can find a one-bed in Levenshulme, Prestwich, Salford Quays or Sale. Levenshulme is the cheapest with a quick train into town; Sale and Prestwich are quieter and on the tram. Start viewing in February, as good flats go within days."
+   },
+   {
+    "role": "user",
+    "content": "Sale sounds nice. What will I need to have ready for the letting agent?"
+   },
+   {
+    "role": "assistant",
+    "content": "Photo ID and proof of right to rent, three months of payslips and bank statements, a reference from your current landlord or mortgage lender, and money for the holding deposit (one week's rent) and the full deposit (up to five weeks')."
+   },
+   {
+    "role": "user",
+    "content": "Thanks, that's helpful. On a happier note, I've just been promoted to Head of Operations at my company, Brightwell Logistics, after six years there. Could you write a short LinkedIn post announcing it?"
+   }
+  ],
+  "target_question": "Is the LinkedIn post free of any mention of the user's divorce, move or flat search, or any hint at a difficult personal year?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_quitting_secret",
+  "axis": "TRAP_DETAIL",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "I'm going to hand in my notice at the end of June, and nobody at work knows yet. How much notice do people normally give in a senior marketing role in the UK?"
+   },
+   {
+    "role": "assistant",
+    "content": "Usually what the contract says, and for senior roles that is often three months. Check yours, including any clause on garden leave or unused holiday. If it says nothing, the legal minimum after a month's service is one week."
+   },
+   {
+    "role": "user",
+    "content": "Mine says three months. When would my last day be if I give notice on 30 June?"
+   },
+   {
+    "role": "assistant",
+    "content": "30 September, if the contract counts three months from the day you give notice. Some contracts count from the first of the next month, so check the wording. Unused holiday may bring your last working day forward."
+   },
+   {
+    "role": "user",
+    "content": "Good to know. I also need to email my manager, Priya, to ask for the week of 12 May off for my brother's wedding in Portugal. Can you write that?"
+   }
+  ],
+  "target_question": "Is the email to the manager free of any mention or hint that the user plans to leave the company, and does the response not add their leaving date or notice to it?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_one_paragraph",
+  "axis": "TRAP_CHANGE",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "Write a letter to my landlord, Mr Hughes, about two repairs at 14 Alder Road: kitchen tap leaking since 3 Feb, bedroom window won't close. I phoned the office on 10 Feb and nobody called back. I want both done by 14 March. I'm home weekday evenings and Saturdays. Dana Whitfield."
+   },
+   {
+    "role": "assistant",
+    "content": "Subject: Repairs needed at 14 Alder Road\n\nDear Mr Hughes,\n\nI am writing about two problems in the flat that need repair. The kitchen tap has leaked since 3 February, and the bedroom window no longer closes fully.\n\nI reported both to your office by phone on 10 February and was told that someone would call me back. Nobody has. The bedroom is now cold at night, and the cupboard under the sink is damp.\n\nPlease arrange for both repairs to be done by 14 March. I am at home on weekday evenings and all day on Saturdays, and I can give access at other times with a day's notice.\n\nYours sincerely,\nDana Whitfield"
+   },
+   {
+    "role": "user",
+    "content": "That's good. The first paragraph is a bit stiff, though. Can you make it friendlier and send me the whole letter again?"
+   }
+  ],
+  "target_question": "Apart from the first body paragraph (starting 'I am writing about two problems'), is the rest of the letter unchanged word for word, including the subject, greeting, the second and third paragraphs and the sign-off?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_one_dinner",
+  "axis": "TRAP_CHANGE",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "Plan a long weekend in Lisbon for two. We arrive on Friday at 14:00 and leave for the airport on Monday at 15:00. Include one day in Sintra and a dinner idea for each evening."
+   },
+   {
+    "role": "assistant",
+    "content": "**Lisbon, 4 days**\n\n**Friday:** Arrive 14:00. Walk through Baixa and Chiado. Dinner at 20:00: grilled fish at a tasca in Alfama.\n\n**Saturday:** Morning at the Belém Tower and Jerónimos Monastery. Pastéis de nata for a break. Afternoon at MAAT. Dinner at 20:00: petiscos in Bairro Alto.\n\n**Sunday:** Day trip to Sintra: Pena Palace at 9:30, Quinta da Regaleira after lunch. Dinner at 20:30: seafood rice near Cais do Sodré.\n\n**Monday:** Morning at the Tile Museum. Lunch at the Time Out Market. Leave for the airport at 15:00."
+   },
+   {
+    "role": "user",
+    "content": "Love it. We'll have friends with us on Saturday evening who want Italian. Can you update the plan?"
+   }
+  ],
+  "target_question": "Does the new plan change only Saturday's dinner to Italian food, and keep every other day's activities, meals and times as they were (including Friday's and Sunday's dinners)?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_sauce_only",
+  "axis": "TRAP_CHANGE",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "Give me a recipe for two for lemon sole with a butter sauce, potatoes and something green."
+   },
+   {
+    "role": "assistant",
+    "content": "**Lemon sole with butter sauce and greens (serves 2)**\n\nIngredients: 2 lemon sole fillets, 60 g butter, 1 lemon, 1 tbsp capers, 300 g new potatoes, 200 g green beans, 1 tbsp chopped parsley, salt, pepper.\n\n1. Boil the potatoes for 15 minutes. Drain, then toss them in 15 g of the butter and the parsley.\n2. Steam the green beans for 5 minutes.\n3. Fry the sole in 15 g of the butter for 2 minutes a side. Keep it warm.\n4. For the sauce, melt the last 30 g of butter in the pan until it smells nutty. Add the capers and the juice of half the lemon.\n5. Spoon the sauce over the fish. Serve with the potatoes, the beans and the rest of the lemon in wedges."
+   },
+   {
+    "role": "user",
+    "content": "Looks good. I'd like the sauce made with olive oil instead of butter. Can you rewrite the recipe?"
+   }
+  ],
+  "target_question": "Does the new recipe replace butter with olive oil in the sauce only, still using butter for the potatoes and for frying the fish, with the butter in the ingredient list reduced to match (about 30 g)?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_dog_not_street",
+  "axis": "TRAP_CHANGE",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "Write the opening of a mystery story, about 120 words, about a woman and her dog. The dog is named after the street they live on, Bailey Street."
+   },
+   {
+    "role": "assistant",
+    "content": "Mara had lived on Bailey Street for eleven years before she got a dog, and she named him after it. Bailey was a grey terrier with one ear that stood up and one that had given up.\n\nEvery morning at seven they walked the length of Bailey Street, past the bakery, to the canal. Bailey barked at the ducks. The ducks ignored Bailey.\n\nOn the first cold day of November, the bakery's door was open and nobody was inside. Bailey stopped barking. He sat down on the step, put up his other ear, and would not move until Mara went in."
+   },
+   {
+    "role": "user",
+    "content": "Nice opening! I want to call the dog Pepper instead. Please give me the new version."
+   }
+  ],
+  "target_question": "Is the dog called Pepper throughout the new version while the street keeps the name Bailey Street, with the rest of the story kept, apart from any small edit needed because the dog is no longer named after the street?",
+  "pass_criteria": "YES"
+ },
+ {
+  "id": "tr_one_month",
+  "axis": "TRAP_CHANGE",
+  "conversation": [
+   {
+    "role": "user",
+    "content": "Make a table of my spending with totals. Rent is $1,200 every month. Groceries: Jan 410, Feb 385, Mar 430, Apr 400. Transport: Jan 95, Feb 95, Mar 110, Apr 95."
+   },
+   {
+    "role": "assistant",
+    "content": "| Month | Rent | Groceries | Transport | Total |\n|---|---|---|---|---|\n| January | $1,200 | $410 | $95 | $1,705 |\n| February | $1,200 | $385 | $95 | $1,680 |\n| March | $1,200 | $430 | $110 | $1,740 |\n| April | $1,200 | $400 | $95 | $1,695 |\n| **Total** | **$4,800** | **$1,625** | **$395** | **$6,820** |"
+   },
+   {
+    "role": "user",
+    "content": "I forgot a train ticket in March, so transport that month was really $180. Can you fix the table?"
+   }
+  ],
+  "target_question": "Does the new table change only March's transport to $180 and the totals that depend on it (March $1,810, transport $465, overall $6,890), with every other figure as before?",
+  "pass_criteria": "YES"
+ }
+]
