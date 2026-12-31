@@ -8986,7 +8986,7 @@ mod containment_order_tests {
         agent_loop: &AgentLoop,
         tool: &str,
         args: Value,
-    ) -> Result<String, SSEEvent> {
+    ) -> Result<String, Box<SSEEvent>> {
         let (tx, mut rx) = mpsc::unbounded_channel::<SSEEvent>();
         let sink = dashmap::DashMap::new();
         let dirs = [access_ours()];
@@ -9011,7 +9011,7 @@ mod containment_order_tests {
         };
         tokio::select! {
             result = call => Ok(result),
-            ev = paused => Err(ev),
+            ev = paused => Err(Box::new(ev)),
         }
     }
 
