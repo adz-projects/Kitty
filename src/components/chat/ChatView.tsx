@@ -12,6 +12,8 @@ import { ChatTranscript } from './ChatTranscript';
 import { Composer } from './Composer';
 import { ApprovalPrompt } from './ApprovalPrompt';
 import { isAndroid } from '@/lib/platform';
+import { mayUseFolders, useAccessStore } from '@/stores/accessStore';
+import { useSessionAccessSync } from './FullAccess';
 import { FindBar } from './FindBar';
 import { SubagentChip } from './SubagentChip';
 import { ChatHeaderControls } from './ChatHeaderControls';
@@ -133,6 +135,8 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
     return () => void un.then((fn) => fn());
   }, [addDroppedPaths]);
 
+  useSessionAccessSync();
+  const canSetFolder = useAccessStore((s) => mayUseFolders(s, sessionId));
   const folder = cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : null;
   const placeHeader = (header: ReactElement) =>
     headerSlot === undefined ? header : headerSlot ? createPortal(header, headerSlot) : null;
@@ -153,7 +157,12 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
               <AllowedDirsPopover sessionId={sessionId}>
                 <button
                   className="pill pill-thought-partner"
-                  title="Thinking space — click to set a working directory"
+                  title={
+                    canSetFolder
+                      ? 'Thinking space — click to set a working directory'
+                      : 'Thinking space — this chat’s provider keeps it to its own folder'
+                  }
+                  disabled={!canSetFolder}
                   onClick={async () => {
                     const dir = await pickFolder();
                     if (dir) await setWorkingDir(dir);
@@ -170,7 +179,12 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
                 <span className="pill pill-folder">
                   <button
                     className="pill-body"
-                    title={`Working directory: ${cwd} — click to change`}
+                    title={
+                      canSetFolder
+                        ? `Working directory: ${cwd} — click to change`
+                        : `${cwd} — not in use: this chat’s provider keeps it to its own folder`
+                    }
+                    disabled={!canSetFolder}
                     onClick={async () => {
                       const dir = await pickFolder();
                       if (dir) await setWorkingDir(dir);

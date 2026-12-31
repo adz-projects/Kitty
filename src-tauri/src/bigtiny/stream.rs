@@ -334,6 +334,13 @@ pub async fn send_prompt(
         .filter(|p| !p.trim().is_empty())
         .partition(|p| std::path::Path::new(p).is_dir());
 
+    if !dirs.is_empty()
+        && !crate::bigtiny::sessions::access(&app, Some(&session_id))
+            .await
+            .working_folder
+    {
+        return Err(crate::bigtiny::sessions::OWN_FOLDER_ONLY.into());
+    }
     if !dirs.is_empty() || !files.is_empty() {
         let mut patch = serde_json::Map::new();
         if !files.is_empty() {

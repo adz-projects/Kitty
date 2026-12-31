@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { FormScreen } from '@/components/shared/FormScreen';
+import { FormScreen, FormSection } from '@/components/shared/FormScreen';
 import { SecretInput } from '@/components/shared/SecretInput';
 import { QuickConnect, type QuickConnectChoice } from '@/components/shared/QuickConnect';
-import type { ModelInfo, ProviderProfile, ProviderType, Setup } from '@/lib/types';
+import type { AccessPolicy, ModelInfo, ProviderProfile, ProviderType, Setup } from '@/lib/types';
 import { TrustBadge } from '@/lib/provider_trust';
 import { LockIcon } from '@/components/icons/LockIcon';
 import { GlobeIcon } from '@/components/icons/GlobeIcon';
@@ -15,6 +15,7 @@ import {
   type CustomEndpointPreset,
 } from '@/lib/provider_defaults';
 import { ipc } from '@/lib/ipc';
+import { accessAt, sameAccess, suggestedFor, type ChosenAccess } from '@/lib/access';
 import { modelTitle, priceHint } from '@/lib/models';
 import {
   blank,
@@ -30,6 +31,13 @@ import {
   type ChecklistFilter,
 } from './providerUtils';
 import { setupsUsing } from '../setups/setupUtils';
+import {
+  CapabilityRows,
+  EngineOutdatedNote,
+  SERVERS_HELP,
+  ServerRows,
+  useAccessOptions,
+} from '../access/AccessRows';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { isAndroid } from '@/lib/platform';
 
@@ -101,6 +109,8 @@ export function ProviderForm({
   onSave: (p: ProviderProfile) => void;
 }) {
   const set = (patch: Partial<ProviderProfile>) => onChange({ ...profile, ...patch });
+  // The title keeps the name it was opened with while that is being edited.
+  const [savedName] = useState(profile.name);
   const local = isLocal(profile.base_url);
   // An Ollama server takes no API key; a custom OpenAI-compatible server may
   // or may not (#64), so its key is optional.
@@ -123,6 +133,18 @@ export function ProviderForm({
     } finally {
       setTesting(false);
     }
+  };
+
+  // What its models may do. A new provider follows the levels its trust
+  // suggests until one is changed.
+  const accessOptions = useAccessOptions();
+  const trusted = local || profile.is_trusted;
+  const suggested = accessOptions && suggestedFor(accessOptions, trusted);
+  const access = profile.access ?? suggested;
+  const chosenAccess = useRef<ChosenAccess>({ policy: profile.access, trusted });
+  const chooseAccess = (next: AccessPolicy) => {
+    chosenAccess.current = { policy: next, trusted };
+    set({ access: next });
   };
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -151,6 +173,15 @@ export function ProviderForm({
   // the profile captured when it started.
   const latestRef = useRef(profile);
   latestRef.current = profile;
+
+  // Whatever changed the trust (the box, the service, a preset, the address),
+  // the levels go with it.
+  useEffect(() => {
+    if (!accessOptions) return;
+    const next = accessAt(chosenAccess.current, accessOptions, trusted);
+    if (next !== latestRef.current.access) onChange({ ...latestRef.current, access: next });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accessOptions, trusted]);
 
   const modelList = profile.models.join('\n');
   useEffect(() => {
@@ -406,548 +437,625 @@ export function ProviderForm({
   };
 
   return (
-    <FormScreen title={profile.id ? 'Edit provider' : 'Add provider'} onClose={onCancel}>
-      {quick && (
-        <QuickConnect
-          inputId="provider-quick-connect"
-          onChoose={onQuickChoose}
-          onClear={onQuickClear}
-          onManual={() => setQuick(false)}
-        />
-      )}
-      {!quick && (
+    <FormScreen
+      title={profile.id ? `Edit ${savedName || 'provider'}` : 'Add provider'}
+      onClose={onCancel}
+      actions={
         <>
-          <label className="field">
-            <span>Provider</span>
-            <select
-              value={profile.provider_type}
-              onChange={(e) => {
-                const pt = e.target.value as ProviderType;
-                const knownNames = new Set([
-                  '',
-                  ...Object.values(TYPE_NAME),
-                  ...CUSTOM_ENDPOINT_PRESETS.map((p) => p.name),
-                ]);
-                const followName = knownNames.has(profile.name);
-                const nextUrl = DEFAULT_URL[pt];
-                set({
-                  provider_type: pt,
-                  base_url: nextUrl,
-                  name: followName ? (TYPE_NAME[pt] ?? '') : profile.name,
-                  is_trusted: defaultTrustedFor(pt, nextUrl),
-                  models: [],
-                  enabled_models: [],
-                  vision_models: [],
-                });
-                setChip('all');
-                setFilter('');
-              }}
-            >
-              {/* Retired (decision #65): only shown so an old card still says
-              what it is; it can't be chosen for a new one. */}
-              {profile.provider_type === 'local' && (
-                <option value="local" disabled>
-                  On this device (no longer supported)
-                </option>
-              )}
-              <option value="openrouter">OpenRouter</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openai">OpenAI</option>
-              <option value="fireworks">Fireworks</option>
-              <option value="deepinfra">DeepInfra</option>
-              <option value="ollama">Ollama (self-hosted)</option>
-              <option value="custom_openai">Custom (OpenAI-compatible)</option>
-            </select>
-          </label>
-
-          {profile.provider_type === 'custom_openai' && !profile.id && (
-            <div className="field">
-              <span>Quick presets</span>
-              <div className="preset-chip-row">
-                {CUSTOM_ENDPOINT_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`filter-chip${matchedPreset?.id === preset.id ? ' active' : ''}`}
-                    onClick={() => applyPreset(preset)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
+          {saveError && (
+            <div className="chat-error" role="alert">
+              {saveError}
             </div>
           )}
+          <div className="row">
+            <button className="primary" onClick={() => void handleSave()} disabled={!canSubmit}>
+              {saving
+                ? 'Saving…'
+                : fetching
+                  ? 'Connecting…'
+                  : !canSaveDirect && canFetchAndSave
+                    ? 'Connect & Save'
+                    : 'Save'}
+            </button>
+            <button onClick={onCancel} disabled={saving}>
+              Cancel
+            </button>
+          </div>
+        </>
+      }
+    >
+      <FormSection
+        title="Connection"
+        help={
+          quick
+            ? 'Paste an API key or a server address, and Kitty works out the rest.'
+            : 'The service or server the models run on, and the key to reach it.'
+        }
+      >
+        {quick && (
+          <QuickConnect
+            inputId="provider-quick-connect"
+            onChoose={onQuickChoose}
+            onClear={onQuickClear}
+            onManual={() => setQuick(false)}
+          />
+        )}
+        {!quick && (
+          <>
+            <label className="field">
+              <span>Provider</span>
+              <select
+                value={profile.provider_type}
+                onChange={(e) => {
+                  const pt = e.target.value as ProviderType;
+                  const knownNames = new Set([
+                    '',
+                    ...Object.values(TYPE_NAME),
+                    ...CUSTOM_ENDPOINT_PRESETS.map((p) => p.name),
+                  ]);
+                  const followName = knownNames.has(profile.name);
+                  const nextUrl = DEFAULT_URL[pt];
+                  set({
+                    provider_type: pt,
+                    base_url: nextUrl,
+                    name: followName ? (TYPE_NAME[pt] ?? '') : profile.name,
+                    is_trusted: defaultTrustedFor(pt, nextUrl),
+                    models: [],
+                    enabled_models: [],
+                    vision_models: [],
+                  });
+                  setChip('all');
+                  setFilter('');
+                }}
+              >
+                {/* Retired (decision #65): only shown so an old card still says
+              what it is; it can't be chosen for a new one. */}
+                {profile.provider_type === 'local' && (
+                  <option value="local" disabled>
+                    On this device (no longer supported)
+                  </option>
+                )}
+                <option value="openrouter">OpenRouter</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openai">OpenAI</option>
+                <option value="fireworks">Fireworks</option>
+                <option value="deepinfra">DeepInfra</option>
+                <option value="ollama">Ollama (self-hosted)</option>
+                <option value="custom_openai">Custom (OpenAI-compatible)</option>
+              </select>
+            </label>
 
-          {/* Hosted services sit at fixed, well-known endpoints the user never
+            {profile.provider_type === 'custom_openai' && !profile.id && (
+              <div className="field">
+                <span>Quick presets</span>
+                <div className="preset-chip-row">
+                  {CUSTOM_ENDPOINT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`filter-chip${matchedPreset?.id === preset.id ? ' active' : ''}`}
+                      onClick={() => applyPreset(preset)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Hosted services sit at fixed, well-known endpoints the user never
           needs to see or edit. Still shown for local/ollama/custom_openai,
           which genuinely need an editable endpoint. */}
-          {!fixedEndpoint && (
-            <label className="field">
-              <span>Base URL</span>
-              <input
-                value={profile.base_url}
-                placeholder={URL_PLACEHOLDER[profile.provider_type] ?? ''}
-                onChange={(e) => set({ base_url: e.target.value })}
-              />
-              <small className="muted trust-note">
-                <TrustBadge tier={tierOf(profile.base_url)} isTrusted={profile.is_trusted} />
-                {profile.provider_type === 'custom_openai' &&
-                  ' · You can enter host:port — Kitty tries /v1 automatically if needed.'}
-              </small>
-              {tierOf(profile.base_url) === 'personal' && (
-                <small className="muted">
-                  This is a Tailscale address, so one URL works both at home and away: Kitty
-                  automatically tries a direct LAN connection first when you&rsquo;re on the same
-                  network as the server, and falls back to routing over Tailscale otherwise — no
-                  need to switch URLs manually.
-                </small>
-              )}
-            </label>
-          )}
-
-          {needsKey && (
-            <div className="field">
-              <div className="field-label-row">
-                <label htmlFor="provider-api-key">
-                  API key{' '}
-                  {profile.id
-                    ? '(leave blank to keep)'
-                    : keyOptional
-                      ? '(optional — only if your server needs one)'
-                      : ''}
-                </label>
-                {keyHelpUrl && (
-                  <a
-                    href={keyHelpUrl}
-                    className="field-help-link"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      void ipc.openUrl(keyHelpUrl).catch(() => {});
-                    }}
-                  >
-                    Get an API key ↗
-                  </a>
-                )}
-              </div>
-              <SecretInput
-                id="provider-api-key"
-                value={secret}
-                placeholder={
-                  profile.id
-                    ? 'Leave blank to keep the saved key'
-                    : keyOptional
-                      ? 'Optional'
-                      : (API_KEY_PLACEHOLDER[profile.provider_type] ?? 'API key')
-                }
-                onChange={onSecret}
-                onPaste={(e) => {
-                  const pasted = e.clipboardData.getData('text').trim();
-                  if (
-                    pasted &&
-                    profile.models.length === 0 &&
-                    (fixedEndpoint || profile.base_url.trim())
-                  ) {
-                    // Auto-fetch on paste so users immediately see ranked models.
-                    setTimeout(() => void fetchModels(pasted), 0);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && profile.models.length === 0 && secret.trim()) {
-                    e.preventDefault();
-                    void fetchModels();
-                  }
-                }}
-              />
-              <small className="muted">{SECRET_STORE_NOTE}</small>
-            </div>
-          )}
-        </>
-      )}
-
-      {(!quick || quickChosen) && (
-        <>
-          <label className="field">
-            <span>Name</span>
-            <input
-              value={profile.name}
-              placeholder={TYPE_NAME[profile.provider_type] ?? 'Display name'}
-              onChange={(e) => set({ name: e.target.value })}
-            />
-          </label>
-
-          <div className="field">
-            <div className="model-list-head">
-              <span>
-                Models
-                {profile.models.length > 0 && (
-                  <span className="muted">
-                    {' '}
-                    — {enabledCount} of {profile.models.length} checked
-                  </span>
-                )}
-              </span>
-              <button
-                type="button"
-                onClick={() => void fetchModels()}
-                disabled={
-                  fetching ||
-                  (!fixedEndpoint && !profile.base_url.trim()) ||
-                  (needsKey && !keyOptional && !secret.trim() && !profile.id)
-                }
-              >
-                {fetching
-                  ? 'Fetching…'
-                  : profile.models.length
-                    ? 'Refresh list'
-                    : needsKey && !keyOptional
-                      ? 'Fetch models'
-                      : 'Fetch models'}
-              </button>
-            </div>
-            {fetchError && (
-              <small className="chat-error" role="alert">
-                {fetchError}
-              </small>
-            )}
-            {profile.models.length === 0 ? (
-              <small className="muted">
-                Click <strong>Connect &amp; Save</strong> to connect and start with Kitty&apos;s
-                recommended model, or click <strong>Fetch models</strong> to choose specific ones
-                now.
-              </small>
-            ) : (
-              <>
-                <div className="row model-list-tools">
-                  <input
-                    type="search"
-                    aria-label="Filter models"
-                    placeholder="Filter models"
-                    value={filter}
-                    onChange={(e) => setFilter(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="icon-button"
-                    onClick={() => void setAll(true)}
-                    aria-label={
-                      filter.trim() || chip !== 'all'
-                        ? 'Check all shown models'
-                        : 'Check all models'
-                    }
-                    title={
-                      filter.trim() || chip !== 'all'
-                        ? 'Check all shown models'
-                        : 'Check all models'
-                    }
-                  >
-                    <CheckAllIcon />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    onClick={() => void setAll(false)}
-                    aria-label={
-                      filter.trim() || chip !== 'all'
-                        ? 'Uncheck all shown models'
-                        : 'Uncheck all models'
-                    }
-                    title={
-                      filter.trim() || chip !== 'all'
-                        ? 'Uncheck all shown models'
-                        : 'Uncheck all models'
-                    }
-                  >
-                    <UncheckAllIcon />
-                  </button>
-                </div>
-                {profile.models.length > 5 && (
-                  <div
-                    className="filter-chip-row"
-                    role="group"
-                    aria-label="Filter models by category"
-                  >
-                    <button
-                      type="button"
-                      className={`filter-chip${chip === 'all' ? ' active' : ''}`}
-                      onClick={() => setChip('all')}
-                    >
-                      All ({profile.models.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`filter-chip${chip === 'checked' ? ' active' : ''}`}
-                      onClick={() => setChip('checked')}
-                    >
-                      Checked ({enabledCount})
-                    </button>
-                    {visionCount > 0 && (
-                      <button
-                        type="button"
-                        className={`filter-chip${chip === 'vision' ? ' active' : ''}`}
-                        onClick={() => setChip('vision')}
-                      >
-                        Vision ({visionCount})
-                      </button>
-                    )}
-                    {affordableCount > 0 && (
-                      <button
-                        type="button"
-                        className={`filter-chip${chip === 'affordable' ? ' active' : ''}`}
-                        onClick={() => setChip('affordable')}
-                      >
-                        Free / $ ({affordableCount})
-                      </button>
-                    )}
-                  </div>
-                )}
-                <ul className="model-checklist" aria-label="Checked models">
-                  {shown.map((m) => {
-                    const id = `prov-model-${m.model}`;
-                    const checked = isOn(m.model);
-                    const marked = profile.vision_models.includes(m.model);
-                    return (
-                      <li key={m.model}>
-                        <input
-                          id={id}
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => void toggle(m.model, e.target.checked)}
-                        />
-                        <label htmlFor={id} className="model-name" title={modelTitle(m)}>
-                          {m.name}
-                          {m.name !== m.model && <span className="model-id">{m.model}</span>}
-                        </label>
-                        {usedBy(m.model).length > 0 && (
-                          <span
-                            className="model-used-by"
-                            title={`In chat menu as ${usedBy(m.model).join(', ')}`}
-                          >
-                            in menu
-                          </span>
-                        )}
-                        {m.price_tier && (
-                          <span className="price-tier" title={priceHint(m) ?? undefined}>
-                            {m.price_tier}
-                          </span>
-                        )}
-                        {m.vision ? (
-                          <span className="model-vision" title="This model reads images">
-                            vision
-                          </span>
-                        ) : !m.in_catalog && checked ? (
-                          <label className="vision-mark" title="Mark if this model reads images">
-                            <input
-                              type="checkbox"
-                              checked={marked}
-                              onChange={(e) => markVision(m.model, e.target.checked)}
-                            />{' '}
-                            vision
-                          </label>
-                        ) : null}
-                      </li>
-                    );
-                  })}
-                  {shown.length === 0 && <li className="muted">No model matches the filter.</li>}
-                </ul>
-                <small className="muted">
-                  Ordered by intelligence and how recent each model is. $ is up to $3 per million
-                  output tokens, $$ up to $8, $$$ more.
-                </small>
-              </>
-            )}
-
-            {!fixedEndpoint ? (
-              <div className="row model-list-tools">
+            {!fixedEndpoint && (
+              <label className="field">
+                <span>Base URL</span>
                 <input
-                  aria-label="Add a model by name"
-                  placeholder="Add a model by ID (optional)"
-                  value={typedModel}
-                  onChange={(e) => setTypedModel(e.target.value)}
+                  value={profile.base_url}
+                  placeholder={URL_PLACEHOLDER[profile.provider_type] ?? ''}
+                  onChange={(e) => set({ base_url: e.target.value })}
+                />
+                <small className="muted trust-note">
+                  <TrustBadge tier={tierOf(profile.base_url)} isTrusted={profile.is_trusted} />
+                  {profile.provider_type === 'custom_openai' &&
+                    ' · You can enter host:port — Kitty tries /v1 automatically if needed.'}
+                </small>
+                {tierOf(profile.base_url) === 'personal' && (
+                  <small className="muted">
+                    This is a Tailscale address, so one URL works both at home and away: Kitty
+                    automatically tries a direct LAN connection first when you&rsquo;re on the same
+                    network as the server, and falls back to routing over Tailscale otherwise — no
+                    need to switch URLs manually.
+                  </small>
+                )}
+              </label>
+            )}
+
+            {needsKey && (
+              <div className="field">
+                <div className="field-label-row">
+                  <label htmlFor="provider-api-key">
+                    API key{' '}
+                    {profile.id
+                      ? '(leave blank to keep)'
+                      : keyOptional
+                        ? '(optional — only if your server needs one)'
+                        : ''}
+                  </label>
+                  {keyHelpUrl && (
+                    <a
+                      href={keyHelpUrl}
+                      className="field-help-link"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void ipc.openUrl(keyHelpUrl).catch(() => {});
+                      }}
+                    >
+                      Get an API key ↗
+                    </a>
+                  )}
+                </div>
+                <SecretInput
+                  id="provider-api-key"
+                  value={secret}
+                  placeholder={
+                    profile.id
+                      ? 'Leave blank to keep the saved key'
+                      : keyOptional
+                        ? 'Optional'
+                        : (API_KEY_PLACEHOLDER[profile.provider_type] ?? 'API key')
+                  }
+                  onChange={onSecret}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text').trim();
+                    if (
+                      pasted &&
+                      profile.models.length === 0 &&
+                      (fixedEndpoint || profile.base_url.trim())
+                    ) {
+                      // Auto-fetch on paste so users immediately see ranked models.
+                      setTimeout(() => void fetchModels(pasted), 0);
+                    }
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Enter' && profile.models.length === 0 && secret.trim()) {
                       e.preventDefault();
-                      addTypedModel();
+                      void fetchModels();
                     }
                   }}
                 />
-                <button type="button" onClick={addTypedModel} disabled={!typedModel.trim()}>
-                  Add
-                </button>
+                <small className="muted">{SECRET_STORE_NOTE}</small>
               </div>
-            ) : (
-              <div className="manual-model-fallback">
-                <button
-                  type="button"
-                  className="disclosure-toggle"
-                  onClick={() => setManualModelOpen((o) => !o)}
-                >
-                  {manualModelOpen ? '▾' : '▸'} Add a model ID manually
-                  <span className="label-extra"> (fine-tuned or unlisted)</span>
+            )}
+          </>
+        )}
+
+        {(!quick || quickChosen) && (
+          <>
+            <label className="field">
+              <span>Name</span>
+              <input
+                value={profile.name}
+                placeholder={TYPE_NAME[profile.provider_type] ?? 'Display name'}
+                onChange={(e) => set({ name: e.target.value })}
+              />
+            </label>
+            {profile.id && (
+              <div className="row">
+                <button type="button" onClick={() => void testConnection()} disabled={testing}>
+                  {testing ? 'Testing…' : 'Test connection'}
                 </button>
-                {manualModelOpen && (
-                  <div className="row model-list-tools">
-                    <input
-                      aria-label="Add a model by ID"
-                      placeholder="Exact model ID"
-                      value={typedModel}
-                      onChange={(e) => setTypedModel(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          addTypedModel();
-                        }
-                      }}
-                    />
-                    <button type="button" onClick={addTypedModel} disabled={!typedModel.trim()}>
-                      Add
-                    </button>
-                  </div>
+                {testResult && (
+                  <small className={testResult.ok ? 'muted' : 'error'} role="status">
+                    {testResult.text}
+                  </small>
                 )}
               </div>
             )}
-          </div>
+          </>
+        )}
+      </FormSection>
 
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={autoAddToChat}
-              onChange={(e) => onAutoAddToChat(e.target.checked)}
-            />
-            <span>Add newly checked models to the chat menu</span>
-          </label>
-
-          {profile.id && (
-            <div className="row">
-              <button type="button" onClick={() => void testConnection()} disabled={testing}>
-                {testing ? 'Testing…' : 'Test connection'}
-              </button>
-              {testResult && (
-                <small className={testResult.ok ? 'muted' : 'error'} role="status">
-                  {testResult.text}
+      {(!quick || quickChosen) && (
+        <>
+          <FormSection
+            title="Models"
+            help="Check the ones you want to choose from. Each becomes an entry in the chat's model menu."
+          >
+            <div className="field">
+              <div className="model-list-head">
+                <span>
+                  Models
+                  {profile.models.length > 0 && (
+                    <span className="muted">
+                      {' '}
+                      — {enabledCount} of {profile.models.length} checked
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void fetchModels()}
+                  disabled={
+                    fetching ||
+                    (!fixedEndpoint && !profile.base_url.trim()) ||
+                    (needsKey && !keyOptional && !secret.trim() && !profile.id)
+                  }
+                >
+                  {fetching
+                    ? 'Fetching…'
+                    : profile.models.length
+                      ? 'Refresh list'
+                      : needsKey && !keyOptional
+                        ? 'Fetch models'
+                        : 'Fetch models'}
+                </button>
+              </div>
+              {fetchError && (
+                <small className="chat-error" role="alert">
+                  {fetchError}
                 </small>
               )}
+              {profile.models.length === 0 ? (
+                <small className="muted">
+                  Click <strong>Connect &amp; Save</strong> to connect and start with Kitty&apos;s
+                  recommended model, or click <strong>Fetch models</strong> to choose specific ones
+                  now.
+                </small>
+              ) : (
+                <>
+                  <div className="row model-list-tools">
+                    <input
+                      type="search"
+                      aria-label="Filter models"
+                      placeholder="Filter models"
+                      value={filter}
+                      onChange={(e) => setFilter(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="icon-button"
+                      onClick={() => void setAll(true)}
+                      aria-label={
+                        filter.trim() || chip !== 'all'
+                          ? 'Check all shown models'
+                          : 'Check all models'
+                      }
+                      title={
+                        filter.trim() || chip !== 'all'
+                          ? 'Check all shown models'
+                          : 'Check all models'
+                      }
+                    >
+                      <CheckAllIcon />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      onClick={() => void setAll(false)}
+                      aria-label={
+                        filter.trim() || chip !== 'all'
+                          ? 'Uncheck all shown models'
+                          : 'Uncheck all models'
+                      }
+                      title={
+                        filter.trim() || chip !== 'all'
+                          ? 'Uncheck all shown models'
+                          : 'Uncheck all models'
+                      }
+                    >
+                      <UncheckAllIcon />
+                    </button>
+                  </div>
+                  {profile.models.length > 5 && (
+                    <div
+                      className="filter-chip-row"
+                      role="group"
+                      aria-label="Filter models by category"
+                    >
+                      <button
+                        type="button"
+                        className={`filter-chip${chip === 'all' ? ' active' : ''}`}
+                        onClick={() => setChip('all')}
+                      >
+                        All ({profile.models.length})
+                      </button>
+                      <button
+                        type="button"
+                        className={`filter-chip${chip === 'checked' ? ' active' : ''}`}
+                        onClick={() => setChip('checked')}
+                      >
+                        Checked ({enabledCount})
+                      </button>
+                      {visionCount > 0 && (
+                        <button
+                          type="button"
+                          className={`filter-chip${chip === 'vision' ? ' active' : ''}`}
+                          onClick={() => setChip('vision')}
+                        >
+                          Vision ({visionCount})
+                        </button>
+                      )}
+                      {affordableCount > 0 && (
+                        <button
+                          type="button"
+                          className={`filter-chip${chip === 'affordable' ? ' active' : ''}`}
+                          onClick={() => setChip('affordable')}
+                        >
+                          Free / $ ({affordableCount})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <ul className="model-checklist" aria-label="Checked models">
+                    {shown.map((m) => {
+                      const id = `prov-model-${m.model}`;
+                      const checked = isOn(m.model);
+                      const marked = profile.vision_models.includes(m.model);
+                      return (
+                        <li key={m.model}>
+                          <input
+                            id={id}
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => void toggle(m.model, e.target.checked)}
+                          />
+                          <label htmlFor={id} className="model-name" title={modelTitle(m)}>
+                            {m.name}
+                            {m.name !== m.model && <span className="model-id">{m.model}</span>}
+                          </label>
+                          {usedBy(m.model).length > 0 && (
+                            <span
+                              className="model-used-by"
+                              title={`In chat menu as ${usedBy(m.model).join(', ')}`}
+                            >
+                              in menu
+                            </span>
+                          )}
+                          {m.price_tier && (
+                            <span className="price-tier" title={priceHint(m) ?? undefined}>
+                              {m.price_tier}
+                            </span>
+                          )}
+                          {m.vision ? (
+                            <span className="model-vision" title="This model reads images">
+                              vision
+                            </span>
+                          ) : !m.in_catalog && checked ? (
+                            <label className="vision-mark" title="Mark if this model reads images">
+                              <input
+                                type="checkbox"
+                                checked={marked}
+                                onChange={(e) => markVision(m.model, e.target.checked)}
+                              />{' '}
+                              vision
+                            </label>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                    {shown.length === 0 && <li className="muted">No model matches the filter.</li>}
+                  </ul>
+                  <small className="muted">
+                    Ordered by intelligence and how recent each model is. $ is up to $3 per million
+                    output tokens, $$ up to $8, $$$ more.
+                  </small>
+                </>
+              )}
+
+              {!fixedEndpoint ? (
+                <div className="row model-list-tools">
+                  <input
+                    aria-label="Add a model by name"
+                    placeholder="Add a model by ID (optional)"
+                    value={typedModel}
+                    onChange={(e) => setTypedModel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addTypedModel();
+                      }
+                    }}
+                  />
+                  <button type="button" onClick={addTypedModel} disabled={!typedModel.trim()}>
+                    Add
+                  </button>
+                </div>
+              ) : (
+                <div className="manual-model-fallback">
+                  <button
+                    type="button"
+                    className="disclosure-toggle"
+                    onClick={() => setManualModelOpen((o) => !o)}
+                  >
+                    {manualModelOpen ? '▾' : '▸'} Add a model ID manually
+                    <span className="label-extra"> (fine-tuned or unlisted)</span>
+                  </button>
+                  {manualModelOpen && (
+                    <div className="row model-list-tools">
+                      <input
+                        aria-label="Add a model by ID"
+                        placeholder="Exact model ID"
+                        value={typedModel}
+                        onChange={(e) => setTypedModel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addTypedModel();
+                          }
+                        }}
+                      />
+                      <button type="button" onClick={addTypedModel} disabled={!typedModel.trim()}>
+                        Add
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          )}
 
-          {local && (
-            <p className="muted trust-note">
-              <LockIcon /> Local provider — always trusted.
-            </p>
-          )}
-
-          {!local && (
             <label className="check">
               <input
                 type="checkbox"
-                checked={profile.is_trusted}
-                onChange={(e) => set({ is_trusted: e.target.checked })}
+                checked={autoAddToChat}
+                onChange={(e) => onAutoAddToChat(e.target.checked)}
               />
-              <span>
-                <GlobeIcon /> I trust this provider
-              </span>
+              <span>Add newly checked models to the chat menu</span>
             </label>
+          </FormSection>
+
+          <FormSection
+            title="Trust"
+            help="Whether you know who runs it. Kitty warns before a chat's files or history go to a provider you don't trust, and suggests stricter permissions for it."
+          >
+            {local ? (
+              <p className="muted trust-note">
+                <LockIcon /> It runs on this device, so it is always trusted.
+              </p>
+            ) : (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={profile.is_trusted}
+                  onChange={(e) => set({ is_trusted: e.target.checked })}
+                />
+                <span>
+                  <GlobeIcon /> I trust this provider
+                </span>
+              </label>
+            )}
+            {accessOptions && <EngineOutdatedNote options={accessOptions} />}
+            {access && suggested && !sameAccess(access, suggested) && (
+              <div className="form-note">
+                <span className="muted">
+                  The permissions below differ from what Kitty suggests for{' '}
+                  {trusted ? 'a trusted' : 'an untrusted'} provider.
+                </span>
+                <button type="button" className="link" onClick={() => chooseAccess(suggested)}>
+                  Use the suggested ones
+                </button>
+              </div>
+            )}
+          </FormSection>
+
+          {accessOptions && access && (
+            <>
+              {accessOptions.groups.map((g, i) => (
+                <FormSection
+                  key={g.id}
+                  title={g.title}
+                  help={
+                    <>
+                      {g.help}
+                      {i === 0 && (
+                        <>
+                          {' '}
+                          <strong>On</strong> runs without asking, <strong>Ask</strong> checks with
+                          you first, and <strong>Off</strong> refuses. Your keys, Kitty&apos;s own
+                          files and commands that look dangerous always ask.
+                        </>
+                      )}
+                    </>
+                  }
+                >
+                  <CapabilityRows
+                    group={g.id}
+                    options={accessOptions}
+                    value={access}
+                    onChange={chooseAccess}
+                  />
+                </FormSection>
+              ))}
+              <FormSection title="MCP servers" help={SERVERS_HELP}>
+                <ServerRows options={accessOptions} value={access} onChange={chooseAccess} />
+              </FormSection>
+            </>
           )}
 
-          <button
-            type="button"
-            className="disclosure-toggle"
-            onClick={() => setAdvancedOpen((o) => !o)}
-          >
-            {advancedOpen ? '▾' : '▸'} Advanced
-          </button>
-          {/* Explicit conditional render, not native <details> collapse — this
+          <FormSection title="Advanced" help="Most providers need none of this.">
+            <button
+              type="button"
+              className="disclosure-toggle"
+              onClick={() => setAdvancedOpen((o) => !o)}
+            >
+              {advancedOpen ? '▾ Hide' : '▸ Show'} advanced settings
+            </button>
+            {/* Explicit conditional render, not native <details> collapse — this
           WebView2/Chromium build doesn't actually hide non-open <details>
           content (confirmed live: even a bare, class-free <details> child
           stays visible while closed), so visibility can't be left to CSS. */}
-          {advancedOpen && (
-            <div className="provider-advanced-body">
-              <label className="field">
-                <span>Can these models use tools?</span>
-                <select
-                  value={
-                    profile.supports_tools == null ? 'auto' : profile.supports_tools ? 'yes' : 'no'
-                  }
-                  onChange={(e) =>
-                    set({
-                      supports_tools: e.target.value === 'auto' ? null : e.target.value === 'yes',
-                    })
-                  }
-                >
-                  <option value="auto">Detect automatically</option>
-                  <option value="yes">Yes</option>
-                  <option value="no">No</option>
-                </select>
-                <small className="muted">
-                  Decides whether dropped files are handed over as paths (a model with tools opens
-                  them itself) or pasted into the message. Kitty detects it for known models; set it
-                  for a self-hosted or renamed one.
-                </small>
-              </label>
-              <label className="field">
-                <span>Response timeout (seconds, optional — default 300)</span>
-                <input
-                  type="number"
-                  min={30}
-                  step={30}
-                  value={profile.prompt_idle_timeout_secs ?? ''}
-                  placeholder="300"
-                  onChange={(e) =>
-                    set({
-                      prompt_idle_timeout_secs: e.target.value ? Number(e.target.value) : null,
-                    })
-                  }
-                />
-                <small className="muted">
-                  How long Kitty waits before giving up on a reply. Raise it for slow or
-                  Tailscale-hosted models; lower it if a stall usually means it&rsquo;s stuck.
-                </small>
-              </label>
+            {advancedOpen && (
+              <div className="provider-advanced-body">
+                <label className="field">
+                  <span>Can these models use tools?</span>
+                  <select
+                    value={
+                      profile.supports_tools == null
+                        ? 'auto'
+                        : profile.supports_tools
+                          ? 'yes'
+                          : 'no'
+                    }
+                    onChange={(e) =>
+                      set({
+                        supports_tools: e.target.value === 'auto' ? null : e.target.value === 'yes',
+                      })
+                    }
+                  >
+                    <option value="auto">Detect automatically</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                  <small className="muted">
+                    Decides whether dropped files are handed over as paths (a model with tools opens
+                    them itself) or pasted into the message. Kitty detects it for known models; set
+                    it for a self-hosted or renamed one.
+                  </small>
+                </label>
+                <label className="field">
+                  <span>Response timeout (seconds, optional — default 300)</span>
+                  <input
+                    type="number"
+                    min={30}
+                    step={30}
+                    value={profile.prompt_idle_timeout_secs ?? ''}
+                    placeholder="300"
+                    onChange={(e) =>
+                      set({
+                        prompt_idle_timeout_secs: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                  />
+                  <small className="muted">
+                    How long Kitty waits before giving up on a reply. Raise it for slow or
+                    Tailscale-hosted models; lower it if a stall usually means it&rsquo;s stuck.
+                  </small>
+                </label>
 
-              <label className="field">
-                <span>Parallel slots (optional — for llama-server prompt-cache pinning)</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={profile.parallel_slots ?? ''}
-                  placeholder="Not set — no slot pinning"
-                  onChange={(e) =>
-                    set({
-                      parallel_slots: e.target.value ? Number(e.target.value) : null,
-                    })
-                  }
-                />
-                <small className="muted">
-                  Must exactly match this llama-server&rsquo;s own <code>--parallel</code>/
-                  <code>-np</code> value — pins each session to one KV-cache slot so the prompt
-                  cache actually hits. Leave unset for Ollama or anything else.
-                </small>
-              </label>
-            </div>
-          )}
+                <label className="field">
+                  <span>Parallel slots (optional — for llama-server prompt-cache pinning)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={profile.parallel_slots ?? ''}
+                    placeholder="Not set — no slot pinning"
+                    onChange={(e) =>
+                      set({
+                        parallel_slots: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                  />
+                  <small className="muted">
+                    Must exactly match this llama-server&rsquo;s own <code>--parallel</code>/
+                    <code>-np</code> value — pins each session to one KV-cache slot so the prompt
+                    cache actually hits. Leave unset for Ollama or anything else.
+                  </small>
+                </label>
+              </div>
+            )}
+          </FormSection>
         </>
       )}
-
-      {saveError && (
-        <div className="chat-error" role="alert">
-          {saveError}
-        </div>
-      )}
-
-      <div className="row">
-        <button className="primary" onClick={() => void handleSave()} disabled={!canSubmit}>
-          {saving
-            ? 'Saving…'
-            : fetching
-              ? 'Connecting…'
-              : !canSaveDirect && canFetchAndSave
-                ? 'Connect & Save'
-                : 'Save'}
-        </button>
-        <button onClick={onCancel} disabled={saving}>
-          Cancel
-        </button>
-      </div>
     </FormScreen>
   );
 }

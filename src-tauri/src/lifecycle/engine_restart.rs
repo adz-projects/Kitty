@@ -113,6 +113,24 @@ pub fn is_older(running: &str, bundled: &str) -> bool {
     }
 }
 
+/// Whether the running engine is still an older one than this Kitty bundles,
+/// waiting to be restarted. It does not know what was added since.
+pub fn update_pending(app: &AppHandle) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    app.state::<AppState>()
+        .bigtiny
+        .lock()
+        .unwrap()
+        .daemon_version
+        .as_deref()
+        .is_some_and(|running| is_older(running, BUNDLED_ENGINE))
+}
+
 /// After attaching: if the running engine is older than the one this Kitty
 /// bundles (an engine left running across an upgrade), ask it to restart,
 /// the same way a changed setting does, so the update takes effect. At most

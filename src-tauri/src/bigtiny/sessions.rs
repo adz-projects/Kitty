@@ -356,6 +356,148 @@ pub async fn set_specialists_disabled(
     Ok(())
 }
 
+/// Pure: whether the user gave this chat full access.
+pub(crate) fn full_access_in(meta: &Value) -> bool {
+    meta.get("access_full").and_then(Value::as_bool) == Some(true)
+}
+
+/// What limits a chat, as its ⋯ menu and composer show it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionAccess {
+    /// The user gave this one chat full access.
+    pub full: bool,
+    /// Whether the chat can be pointed at another folder.
+    pub working_folder: bool,
+    /// Its provider limits something, so full access would change something.
+    pub limited: bool,
+}
+
+/// Pure: `meta` and the chat's card, as [`SessionAccess`]. `has_servers`: the
+/// user added an MCP server, so what applies to unnamed ones limits something.
+pub(crate) fn access_in(
+    meta: &Value,
+    policy: Option<&bigtiny2_protocol::AccessPolicy>,
+    has_servers: bool,
+) -> SessionAccess {
+    use bigtiny2_protocol::{access::WORKING_FOLDER, Level};
+    let full = full_access_in(meta);
+    SessionAccess {
+        full,
+        working_folder: full || !policy.is_some_and(|p| p.is_off(WORKING_FOLDER)),
+        limited: policy.is_some_and(|p| {
+            p.levels
+                .values()
+                .chain(p.servers.values())
+                .chain(p.servers_default.as_ref().filter(|_| has_servers))
+                .any(|l| *l != Level::On)
+        }),
+    }
+}
+
+/// What limits a chat: its own card's permissions (the default card's while
+/// it has none), and whether the user lifted them for it. `None` is a chat not
+/// started yet, which will be on the default card.
+pub async fn access(app: &AppHandle, session_id: Option<&str>) -> SessionAccess {
+    let client = ensure_client(app).ok();
+    let meta = match (&client, session_id) {
+        (Some(client), Some(id)) => metadata(client, id).await,
+        _ => Value::Null,
+    };
+    let policy = card_policy(app, meta["provider"].as_str());
+    let has_servers = match &client {
+        // Asked only when it could change the answer.
+        Some(client) if policy.as_ref().is_some_and(|p| p.servers_default.is_some()) => {
+            crate::bigtiny::mcp::list_servers(client)
+                .await
+                .map(|all| all.iter().any(crate::bigtiny::mcp::is_external))
+                .unwrap_or(true)
+        }
+        _ => true,
+    };
+    access_in(&meta, policy.as_ref(), has_servers)
+}
+
+/// Refuse to start a chat in `folder` on a card that keeps chats to their own.
+pub(crate) fn check_new_chat_folder(
+    app: &AppHandle,
+    card: Option<&crate::config::providers::ProviderProfile>,
+    folder: &str,
+) -> Result<(), String> {
+    let own_only = card
+        .and_then(|c| c.access.as_ref())
+        .is_some_and(|a| a.is_off(bigtiny2_protocol::access::WORKING_FOLDER));
+    if own_only && !crate::commands::is_default_folder(app, folder) {
+        return Err(
+            "This model's provider keeps its chats to their own folder. Turn on \"Work in other \
+             folders\" for the provider in Settings to start one here."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Point a chat just started at the folder the user chose, removing the chat
+/// if that fails: nobody asked for one somewhere else.
+pub(crate) async fn start_in(
+    app: &AppHandle,
+    session_id: &str,
+    folder: &str,
+) -> Result<(), String> {
+    if let Err(e) = update_cwd(app, session_id, folder).await {
+        if let Err(e) = delete(app, session_id).await {
+            tracing::warn!("could not remove a chat that failed to start: {e}");
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The permissions of a card, or of the default one.
+pub(crate) fn card_policy(
+    app: &AppHandle,
+    card_id: Option<&str>,
+) -> Option<bigtiny2_protocol::AccessPolicy> {
+    let state = app.state::<crate::state::AppState>();
+    let cfg = state.config.lock().unwrap();
+    card_id
+        .filter(|id| !id.is_empty())
+        .or(cfg.active_provider_id.as_deref())
+        .and_then(|id| cfg.card(id))
+        .and_then(|card| card.access)
+}
+
+/// What to tell a user whose chat cannot work in another folder.
+pub(crate) const OWN_FOLDER_ONLY: &str = "This chat's provider keeps it to its own folder. Turn \
+    on \"Work in other folders\" for the provider in Settings, or give this chat full access in \
+    its \u{22ef} menu.";
+
+/// Refuse to point a chat at `cwd` when its provider keeps chats to their own
+/// folders. The engine ignores another folder too; this says why.
+pub(crate) async fn check_folder(
+    app: &AppHandle,
+    session_id: &str,
+    cwd: &str,
+) -> Result<(), String> {
+    if crate::commands::is_default_folder(app, cwd)
+        || access(app, Some(session_id)).await.working_folder
+    {
+        return Ok(());
+    }
+    Err(OWN_FOLDER_ONLY.into())
+}
+
+/// Give one chat full access, or take it back. From its next turn on; the
+/// engine drops it from a branch.
+pub async fn set_full_access(app: &AppHandle, session_id: &str, full: bool) -> Result<(), String> {
+    ensure_client(app)?
+        .patch_json(
+            &format!("/api/chat/{session_id}/config"),
+            &json!({ "access_full": full }),
+        )
+        .await
+        .map(|_| ())
+}
+
 /// The name a chat goes by, or `None` while it has none.
 #[cfg(target_os = "android")]
 pub(crate) async fn name_of(app: &AppHandle, session_id: &str) -> Option<String> {
@@ -984,6 +1126,25 @@ mod tests {
         assert!(specialists_disabled_in(
             &json!({"specialists_disabled": true})
         ));
+    }
+
+    #[test]
+    fn full_access_lifts_a_chat_s_limits_and_only_an_explicit_true_gives_it() {
+        let limits = crate::config::providers::access::suggested(false);
+        let a = access_in(&Value::Null, Some(&limits), true);
+        assert!(a.limited && !a.full && !a.working_folder);
+        assert!(!access_in(&json!({"access_full": "true"}), Some(&limits), true).full);
+        let a = access_in(&json!({"access_full": true}), Some(&limits), true);
+        assert!(a.limited && a.full && a.working_folder);
+        let a = access_in(&Value::Null, None, true);
+        assert!(!a.limited && a.working_folder);
+        // What applies to servers not named limits nothing without any.
+        let only_servers = bigtiny2_protocol::AccessPolicy {
+            servers_default: Some(bigtiny2_protocol::Level::Off),
+            ..Default::default()
+        };
+        assert!(access_in(&Value::Null, Some(&only_servers), true).limited);
+        assert!(!access_in(&Value::Null, Some(&only_servers), false).limited);
     }
 
     /// The engine has no single-session GET; a session is read from its list

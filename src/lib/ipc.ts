@@ -23,6 +23,8 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { MenuRequest } from '@/lib/contextMenu';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
+  AccessLevel,
+  AccessOptions,
   ChatUsage,
   AdaptivePathwayEmbeddingStatusPayload,
   AdaptivePathwayMcpStatus,
@@ -53,6 +55,7 @@ import type {
   McpServerPatch,
   McpServerSpec,
   MemoryStats,
+  SessionAccess,
   SessionAllowedDirs,
   Specialist,
   SpecialistInput,
@@ -272,6 +275,13 @@ export const ipc = {
     }),
   /** Whether a chat's memory is paused (incognito). */
   getSessionPause: (sessionId: string) => invoke<boolean>('get_session_pause', { sessionId }),
+  /** What limits this chat's model, and whether the user lifted it. `null`:
+      what will limit the next chat. */
+  getSessionAccess: (sessionId: string | null) =>
+    invoke<SessionAccess>('get_session_access', { sessionId }),
+  /** Give this one chat full access, or take it back. */
+  setSessionFullAccess: (sessionId: string, full: boolean) =>
+    invoke<void>('set_session_full_access', { sessionId, full }),
   /** Whether specialists are on for this chat (on unless switched off). */
   getSessionSpecialists: (sessionId: string) =>
     invoke<boolean>('get_session_specialists', { sessionId }),
@@ -708,7 +718,15 @@ export const ipc = {
   // MCP servers — daemon-global, live over REST (BigTiny; no restart needed
   // to add/edit/delete/toggle).
   listMcpServers: () => invoke<McpServer[]>('list_mcp_servers'),
-  addMcpServer: (spec: McpServerSpec) => invoke<string>('add_mcp_server', { spec }),
+  /** Add a server. `levels` (provider id → level) says who may use it, and
+      holds before its tools are offered to anyone. */
+  addMcpServer: (spec: McpServerSpec, levels: Record<string, AccessLevel>) =>
+    invoke<string>('add_mcp_server', { spec, levels }),
+  /** Set who may use a server. Providers not named keep their level. */
+  setMcpServerAccess: (id: string, levels: Record<string, AccessLevel>) =>
+    invoke<void>('set_mcp_server_access', { id, levels }),
+  /** The capabilities, suggested levels and MCP servers to choose among. */
+  getAccessOptions: () => invoke<AccessOptions>('get_access_options'),
   updateMcpServer: (id: string, patch: McpServerPatch) =>
     invoke<McpServer>('update_mcp_server', { id, patch }),
   deleteMcpServer: (id: string) => invoke<void>('delete_mcp_server', { id }),
@@ -1078,6 +1096,10 @@ export const onSessionCreated = (cb: () => void) => listen('session://created', 
 /** A chat renamed in any window (or titled as a branch). */
 export const onSessionRenamed = (cb: (e: { sessionId: string; title: string }) => void) =>
   listen<{ sessionId: string; title: string }>('session://renamed', (e) => cb(e.payload));
+
+/** A chat was given full access, or had it taken back, in any window. */
+export const onSessionAccess = (cb: (sessionId: string) => void) =>
+  listen<{ sessionId: string }>('session://access', (e) => cb(e.payload.sessionId));
 
 /** A single session was deleted in *any* window (e.g. `regenerate()`'s
     background cleanup of the session it forked away from, or a user-driven

@@ -256,6 +256,30 @@ const REGISTERED_BUILTINS: &[&str] = &[
     "kitty-web",
 ];
 
+/// Whether a server is one the user added, rather than Kitty's or the
+/// engine's own. Those are what the permissions list one by one.
+pub(crate) fn is_external(server: &McpServer) -> bool {
+    let name = server.name.as_str();
+    !REGISTERED_BUILTINS.contains(&name) && !RETIRED_BUILTINS.contains(&name)
+}
+
+/// Refuse a name Kitty keeps for itself: its own servers are found by name, so
+/// one of the user's would be overwritten, or removed as an old one of Kitty's.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if REGISTERED_BUILTINS
+        .iter()
+        .chain(RETIRED_BUILTINS)
+        .chain(&[crate::commands::BACON_MCP_NAME])
+        .any(|taken| taken.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "Kitty uses the name \"{name}\" itself. Choose another."
+        ));
+    }
+    Ok(())
+}
+
 const RETIRED_BUILTINS: &[&str] = &[
     // Deep research's ledger server, retired with the ledger in API 3:
     // `/deepresearch` is now a cartridge (`docs/CARTRIDGES.md`).
@@ -1073,6 +1097,14 @@ mod tests {
         assert!(report.check("kitty-tools", "file tools").is_ok());
         let err = report.check("kitty-web", "web search").unwrap_err();
         assert!(err.contains("web search") && !err.contains("connect failed"));
+    }
+
+    #[test]
+    fn a_server_cannot_take_a_name_kitty_uses() {
+        for name in ["kitty-web", "Kitty-Tools", " research ", "bacon", "plan"] {
+            assert!(check_name(name).is_err(), "{name}");
+        }
+        assert!(check_name("my-files").is_ok());
     }
 
     /// The test that would have caught `specialists` never being registered.

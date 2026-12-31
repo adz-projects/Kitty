@@ -122,8 +122,11 @@ fn handle(app: &AppHandle, event: SSEEvent) {
                     session_id,
                     event.tool_name.unwrap_or_default(),
                     event.tool_args.unwrap_or(Value::Null),
-                    event.escalated,
-                    event.reason.or(event.content),
+                    Asked {
+                        escalated: event.escalated,
+                        by_level: event.access.is_some(),
+                        reason: event.reason.or(event.content),
+                    },
                 )
                 .await;
             });
@@ -215,19 +218,13 @@ pub(crate) async fn apply_approval_policy(app: &AppHandle) {
     let Ok(client) = crate::bigtiny::client::ensure_client(app) else {
         return;
     };
-    let read_scope = app
-        .state::<AppState>()
-        .config
-        .lock()
-        .unwrap()
-        .shell_read_scope;
     let body = json!({
         "auto_allow": true,
         "shell_sensitive_pattern": approvals::SECURITY_SENSITIVE_PATTERN,
-        // Where `lean_shell`'s reads may look without asking, and the
-        // folders it never reaches without asking (the engine's own are
+        // Where reads may look is each provider's to say (`config.access`).
+        "shell_read_scope": "chat",
+        // The folders nothing reaches without asking (the engine's own are
         // added there).
-        "shell_read_scope": read_scope,
         "protected_paths": approvals::kitty_protected_paths(),
     });
     if let Err(e) = client.put_json("/api/apps/me/approval-policy", &body).await {
@@ -263,12 +260,24 @@ pub(crate) async fn recover_pending(app: &AppHandle) {
                 session_id,
                 text("tool_name").unwrap_or_default(),
                 item.get("tool_args").cloned().unwrap_or(Value::Null),
-                escalated,
-                reason,
+                Asked {
+                    escalated,
+                    by_level: text("access").is_some(),
+                    reason,
+                },
             )
             .await;
         }
     }
+}
+
+/// Why the engine paused.
+struct Asked {
+    /// For a containment or safety reason: the answer covers this call only.
+    escalated: bool,
+    /// Because the provider's permissions say to ask (`config.access`).
+    by_level: bool,
+    reason: Option<String>,
 }
 
 /// Answer an approval request if it is safe to, otherwise put it in front of
@@ -279,8 +288,11 @@ async fn on_pause(
     session_id: String,
     tool_name: String,
     tool_args: Value,
-    escalated: bool,
-    reason: Option<String>,
+    Asked {
+        escalated,
+        by_level,
+        reason,
+    }: Asked,
 ) {
     if app
         .state::<AppState>()
@@ -304,10 +316,11 @@ async fn on_pause(
         Decision::Prompt {
             warning: String::new(),
         }
-    } else if escalated {
+    } else if escalated || by_level {
         // The engine escalated this pause for a concrete containment, scope, or
-        // safety reason: never auto-approve it and never re-run the screen.
-        shell_needs_person = true;
+        // safety reason, or the user set this provider to ask: never
+        // auto-approve it and never re-run the screen.
+        shell_needs_person = escalated;
         Decision::Prompt {
             warning: reason.unwrap_or_else(|| {
                 format!("The engine asked for your say-so before running {tool_name}.")
@@ -326,7 +339,7 @@ async fn on_pause(
         let (d, needs_person) = approvals::decide_shell(
             &tool_args,
             session.grants.as_ref(),
-            read_anywhere(app),
+            false,
             &approvals::kitty_protected_paths(),
         );
         shell_needs_person = needs_person;
@@ -347,7 +360,7 @@ async fn on_pause(
                 let j = approvals::judge_shell(
                     &tool_args,
                     grants,
-                    read_anywhere(app),
+                    false,
                     &approvals::kitty_protected_paths(),
                 );
                 j.kind == shell_policy::Kind::Read && !j.needs_person()
@@ -389,17 +402,6 @@ async fn on_pause(
     crate::notifications::refresh_tray(app);
     let _ = app.emit("approval://needed", &pending);
     bring_to_attention(app, &pending);
-}
-
-/// Whether the user lets the shell's reads look anywhere (Settings → Tool
-/// permissions).
-fn read_anywhere(app: &AppHandle) -> bool {
-    app.state::<AppState>()
-        .config
-        .lock()
-        .unwrap()
-        .shell_read_scope
-        == crate::config::ShellReadScope::Anywhere
 }
 
 /// The decision model's shell screen (`/api/apps/me/decider/screen-command`):

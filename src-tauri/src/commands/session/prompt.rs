@@ -248,8 +248,32 @@ pub async fn fetch_full_tool_result(
 #[tauri::command]
 pub async fn list_allow_rules(app: AppHandle) -> Result<serde_json::Value, String> {
     let client = crate::bigtiny::client::ensure_client(&app)?;
-    // A bare array: `[{id, tool_name, args_pattern, decision, created_at}]`.
+    // A bare array: `[{id, tool_name, args_pattern, decision, scope,
+    // created_at}]`; `scope` is the provider the answer was given for.
     client.get_json("/api/hitl/rules").await
+}
+
+/// Drop the answers saved for a provider that is gone. Best-effort: they
+/// answer for nobody else.
+pub(crate) async fn forget_allow_rules_of(app: &AppHandle, provider_id: &str) {
+    let Ok(client) = crate::bigtiny::client::ensure_client(app) else {
+        return;
+    };
+    let rules = client
+        .get_json("/api/hitl/rules")
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    let of_provider = rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["scope"].as_str() == Some(provider_id))
+        .filter_map(|r| r["id"].as_i64());
+    for id in of_provider {
+        if let Err(e) = client.delete(&format!("/api/hitl/rules/{id}")).await {
+            tracing::warn!("could not remove a rule of provider {provider_id}: {e}");
+        }
+    }
 }
 
 /// Revoke one stored rule: that tool (or command) asks again.

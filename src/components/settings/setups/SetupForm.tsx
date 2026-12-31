@@ -2,8 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { FormScreen } from '@/components/shared/FormScreen';
 import { ModelPicker } from '@/components/shared/ModelPicker';
 import { ipc } from '@/lib/ipc';
+import { strictCount } from '@/lib/access';
 import type { ModelInfo, ProviderAccountView, Setup, ThinkingEffort } from '@/lib/types';
 import { ctxLabel, detentsFor, nearestCtxIndex } from '../providers/providerUtils';
+import {
+  CapabilityRows,
+  EngineOutdatedNote,
+  ServerRows,
+  useAccessOptions,
+} from '../access/AccessRows';
 import { checkedModels, hasCustomSetupOptions, modelKey, splitModelKey } from './setupUtils';
 
 /** Add or edit a model preset (internally a setup): a checked model of a
@@ -85,8 +92,22 @@ export function SetupForm({
       // Another model has another ladder (and another window).
       effort: null,
       context_length: null,
+      // And another provider other limits to be stricter than.
+      access: providerId === setup.provider_id ? setup.access : null,
     });
   };
+
+  const accessOptions = useAccessOptions();
+  const [accessOpen, setAccessOpen] = useState(() => strictCount(setup.access) > 0);
+  const stricterOn = strictCount(setup.access);
+  const accessRows = accessOptions &&
+    provider?.access && {
+      options: accessOptions,
+      value: setup.access ?? { levels: {}, servers: {} },
+      limit: provider.access,
+      onChange: (access: NonNullable<Setup['access']>) =>
+        set({ access: strictCount(access) > 0 ? access : null }),
+    };
 
   // The provider's own detected window first: the catalog's is a hosted maximum.
   const detected = provider?.context_lengths[setup.model] ?? info?.context_length ?? null;
@@ -238,6 +259,48 @@ export function SetupForm({
             </small>
           </label>
         </div>
+      )}
+
+      {accessOptions && accessRows && provider && (
+        <>
+          <button
+            type="button"
+            className="disclosure-toggle"
+            aria-expanded={accessOpen}
+            onClick={() => setAccessOpen((o) => !o)}
+          >
+            {accessOpen ? '▾' : '▸'} Permissions
+            <span className="label-extra">
+              {' '}
+              {stricterOn > 0
+                ? `(stricter than ${provider.name} on ${stricterOn})`
+                : `(the same as ${provider.name})`}
+            </span>
+          </button>
+          {accessOpen && (
+            <div className="provider-advanced-body">
+              <small className="muted">
+                It can do what {provider.name} allows, which you set under Providers. Here you can
+                hold this one back further.
+              </small>
+              <EngineOutdatedNote options={accessOptions} />
+              {accessOptions.groups.map((g) => (
+                <CapabilityRows key={g.id} group={g.id} {...accessRows} />
+              ))}
+              {!!accessOptions.servers?.length && (
+                <div className="field">
+                  <span>MCP servers</span>
+                  <ServerRows {...accessRows} />
+                </div>
+              )}
+              {stricterOn > 0 && (
+                <button type="button" className="link" onClick={() => set({ access: null })}>
+                  Use the same permissions as {provider.name}
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
 
       {saveError && (

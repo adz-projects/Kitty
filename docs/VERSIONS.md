@@ -12,6 +12,27 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Unreleased ↔ BigTiny 3.1.6: permissions for each provider
+
+API version unchanged (3): a provider row without `config.access` behaves exactly as before, so other apps are not
+affected. New: `config.access`, the session keys `access_full` and `access_ceiling`, `access` on `hitl_pause` and pending
+approvals, `scope` on stored rules (migration 047), and `no_learn` on messages (migration 048), which keeps what was said
+with memory off out of learning. API.md, "What a provider's model may do".
+
+A provider saved by an older Kitty keeps what it could do: reading outside the chat's folders follows the old "Shell
+reads" setting, writing outside asks, everything else is on. One thing changes: a file tool's write outside the
+folders asks, where it was refused. "Always allow" answers from before have no provider, so they do not answer an Ask.
+A scheduled task keeps the folder it was saved with, even on a provider that may not use other folders, until it is
+edited: then it gets a folder of its own.
+
+An MCP server can no longer be given a name Kitty uses itself (`bigtiny::mcp::check_name`): it would have been
+overwritten, or deleted as an old server of Kitty's. In a shell command, a path joined to an option (`cp -t/srv/share`)
+or, on macOS and Linux, given as `name=path` (`dd of=/srv/share`) is now seen as one, for every app. So is a
+file tool's path that starts with `~/`: it leads to the user's home folder, and was taken for one in the chat's.
+
+Settings → MCP servers has one web card, with the Brave key, the Firecrawl key and the Wikipedia contact on it. The
+engine's `plan` server is not listed; one that had been switched off there comes back on.
+
 ## Kitty 1.7.5 ↔ BigTiny 3.1.5: fewer searches, more reading
 
 API version unchanged (3); the tool plugins are **2.1.4**. In `agent/web_budget.rs`, at most 3 searches run in a

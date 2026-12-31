@@ -38,9 +38,6 @@ export interface Config {
   /** Show the model's task plan as a checklist in the chat (off: its calls
       are hidden). */
   show_task_plans?: boolean;
-  /** Where the shell's read commands may look without asking: this chat's
-      folders, or anywhere the user can read (protected folders excepted). */
-  shell_read_scope?: ShellReadScope;
   /** Whether the in-process behavioral-memory (pathway) engine, linked
       directly into the BigTiny daemon, is active for this install. */
   adaptive_pathway_enabled: boolean;
@@ -250,6 +247,9 @@ export interface ProviderProfile {
   provider_type: ProviderType;
   base_url: string;
   is_trusted: boolean;
+  /** What its models may do (Settings → Providers). Absent on a new provider
+      until the user changes a level: it then starts with the suggested ones. */
+  access?: AccessPolicy | null;
   /** Whether this provider may host specialist runs: `"preferred"`,
       `"allowed"` (the default when absent) or `"never"`. The first thing the
       daemon's host picker consults — the only signal it has that reflects
@@ -371,6 +371,8 @@ export interface Setup {
   system_prompt?: string | null;
   /** `"preferred"`, `"allowed"` (when absent) or `"never"`. */
   subagent_role?: string | null;
+  /** Where it is stricter than its provider: only the levels that differ. */
+  access?: AccessPolicy | null;
   temperature?: number | null;
   top_p?: number | null;
   top_k?: number | null;
@@ -718,8 +720,53 @@ export interface ChatNoticeEvent {
   model?: string | null;
 }
 
-/** Mirrors `config::ShellReadScope`. */
-export type ShellReadScope = 'chat' | 'anywhere';
+/** How far a capability is granted. Mirrors `bigtiny2_protocol::Level`. */
+export type AccessLevel = 'off' | 'ask' | 'on';
+
+/** What a provider's models may do with Kitty's tools. Mirrors
+    `bigtiny2_protocol::AccessPolicy`. */
+export interface AccessPolicy {
+  /** Capability id → level. */
+  levels: Record<string, AccessLevel>;
+  /** MCP server id → level, for the servers with one of their own. */
+  servers: Record<string, AccessLevel>;
+  /** Every other MCP server. */
+  servers_default?: AccessLevel | null;
+}
+
+/** One row of the permissions list. Mirrors `providers::access::Capability`. */
+export interface AccessCapability {
+  id: string;
+  group: string;
+  label: string;
+  help: string;
+  /** Whether "ask" is a choice, or it is only on or off. */
+  can_ask: boolean;
+}
+
+/** What the permission controls show (`get_access_options`). The rows come
+    from Rust, so a new capability needs nothing here. */
+export interface AccessOptions {
+  groups: { id: string; title: string; help: string }[];
+  capabilities: AccessCapability[];
+  /** The levels a trusted, and an untrusted, provider starts with. */
+  trusted: AccessPolicy;
+  untrusted: AccessPolicy;
+  /** The MCP servers the user added; `null` while the engine is not up. */
+  servers: { id: string; name: string; enabled: boolean }[] | null;
+  /** An older engine is still running, which may not enforce the levels. */
+  engine_outdated: boolean;
+}
+
+/** What limits a chat (`get_session_access`). */
+export interface SessionAccess {
+  /** The user gave this one chat full access. */
+  full: boolean;
+  /** Whether the chat can be pointed at another folder. */
+  working_folder: boolean;
+  /** Its provider limits something. */
+  limited: boolean;
+}
 
 /** An approval waiting on a person. Mirrors `approvals::PendingApproval`. */
 export interface PendingApproval {
@@ -744,6 +791,9 @@ export interface AllowRule {
   tool_name: string;
   args_pattern: string | null;
   decision: string;
+  /** The provider the answer was given for; absent on one from before
+      answers belonged to a provider. */
+  scope?: string | null;
   created_at: string | null;
 }
 

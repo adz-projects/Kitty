@@ -129,10 +129,9 @@ pub struct Config {
     /// checklist in the chat. Off by default: its calls are then hidden.
     #[serde(default)]
     pub show_task_plans: bool,
-    /// Where `lean_shell`'s read commands may look without asking: this
-    /// chat's folders (the default) or anywhere the user can read, the
-    /// protected folders excepted. Sent to the engine with the approval
-    /// policy (`lifecycle::app_events::apply_approval_policy`).
+    /// Where the shell's read commands could look without asking, before each
+    /// provider had a "Read files" level. Only read to give a provider saved
+    /// back then the level that matches (`providers::access::complete`).
     #[serde(default)]
     pub shell_read_scope: ShellReadScope,
     /// Per-session reasoning-effort choice. Maps a session id → the wire value
@@ -1360,6 +1359,7 @@ fn migrate_provider_model_lists(mut config: Config) -> Config {
         config.providers_schema = crate::config::providers::SCHEMA_MODEL_LISTS;
     }
     crate::config::providers::migrate_to_setups(&mut config);
+    crate::config::providers::access::complete(&mut config);
     config
 }
 

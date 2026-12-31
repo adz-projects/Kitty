@@ -1,7 +1,9 @@
-﻿import { useEffect, useState, type ReactNode } from 'react';
+﻿import { useEffect, useState } from 'react';
 import { isAndroid } from '@/lib/platform';
 import { ipc } from '@/lib/ipc';
-import type { McpServer } from '@/lib/types';
+import type { AccessLevel, McpServer, McpServerSpec, ProviderAccountView } from '@/lib/types';
+import { ServerAccessDialog } from './access/ServerAccessDialog';
+import { WebSearchCard } from './WebSearchCard';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 
 /** `adaptive-pathway` is managed solely by the single enable checkbox in
@@ -35,6 +37,7 @@ const HIDDEN_SERVER_NAMES = new Set([
   'tidy',
   'schedule',
   'ssh',
+  'plan',
   'adaptive-pathway',
   'replacement-mcp',
   'wasm-math-mcp',
@@ -181,6 +184,14 @@ export function McpServers() {
   const [form, setForm] = useState(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Which providers may use a server: one about to be added, or one of the
+  // list's.
+  const [sharing, setSharing] = useState<{
+    name: string;
+    id: string | null;
+    spec: McpServerSpec | null;
+    accounts: ProviderAccountView[];
+  } | null>(null);
 
   const load = async () => {
     try {
@@ -200,18 +211,13 @@ export function McpServers() {
     return () => window.clearInterval(t);
   }, []);
 
-  // Visualizations live inside the file tools and Brave and Firecrawl inside web search, so
-  // each can only be on while its parent is (#68).
+  // Visualizations live inside the file tools, so they can only be on while
+  // those are (#68).
   const [toolsOn, setToolsOn] = useState(true);
-  const [webOn, setWebOn] = useState(true);
   useEffect(() => {
     void ipc
       .getKittyToolsEnabled()
       .then(setToolsOn)
-      .catch(() => {});
-    void ipc
-      .getKittyWebEnabled()
-      .then(setWebOn)
       .catch(() => {});
   }, []);
 
@@ -310,7 +316,7 @@ export function McpServers() {
           headers,
         });
       } else {
-        await ipc.addMcpServer({
+        const spec: McpServerSpec = {
           name: form.name.trim(),
           transport: form.transport,
           command: form.transport === 'stdio' ? form.command.trim() : null,
@@ -319,9 +325,46 @@ export function McpServers() {
           env: parseEnv(form.env),
           headers: isRemote ? headersFromApiKey(form.apiKey) : undefined,
           enabled: true,
-        });
+        };
+        const accounts = await ipc.listProviderAccounts();
+        // Asked before it is added, so no model gets its tools meanwhile.
+        if (accounts.length > 0) {
+          setSharing({ name: spec.name, id: null, spec, accounts });
+          return;
+        }
+        await ipc.addMcpServer(spec, {});
       }
       resetForm();
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const editSharing = async (s: McpServer) => {
+    setError('');
+    try {
+      const accounts = await ipc.listProviderAccounts();
+      setSharing({ name: s.name, id: s.id, spec: null, accounts });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const share = async (levels: Record<string, AccessLevel>) => {
+    if (!sharing) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (sharing.spec) {
+        await ipc.addMcpServer(sharing.spec, levels);
+        resetForm();
+      } else if (sharing.id) {
+        await ipc.setMcpServerAccess(sharing.id, levels);
+      }
+      setSharing(null);
       await load();
     } catch (e) {
       setError(String(e));
@@ -349,17 +392,10 @@ export function McpServers() {
           }}
         />
         <VisualizationsCard parentOn={toolsOn} />
-        <KittyWebCard
-          health={healthOf('kitty-web')}
-          onRetry={retry}
-          onChange={(on) => {
-            setWebOn(on);
-            void load();
-          }}
+        <WebSearchCard
+          health={<BuiltinHealth health={healthOf('kitty-web')} onRetry={retry} />}
+          onChange={() => void load()}
         />
-        <BraveMcpSearchCard parentOn={webOn} />
-        <FirecrawlSearchCard parentOn={webOn} />
-        <WikipediaContactCard parentOn={webOn} />
         {/* bacon-mcp is a desktop stdio executable. */}
         {!isAndroid() && <BaconMcpCard />}
       </div>
@@ -380,6 +416,7 @@ export function McpServers() {
             </span>
             <div className="row" style={{ marginTop: 8 }}>
               <button onClick={() => startEdit(s)}>Edit</button>
+              <button onClick={() => void editSharing(s)}>Who may use it</button>
               {s.status !== 'connected' && s.enabled && (
                 <button onClick={() => void retry(s)}>Retry connect</button>
               )}
@@ -389,6 +426,21 @@ export function McpServers() {
         ))}
         {servers.length === 0 && !error && <p className="muted">No MCP servers configured.</p>}
       </div>
+
+      {sharing && (
+        <ServerAccessDialog
+          serverName={sharing.name}
+          serverId={sharing.id}
+          accounts={sharing.accounts}
+          busy={busy}
+          error={error}
+          onCancel={() => {
+            setSharing(null);
+            setError('');
+          }}
+          onSave={(levels) => void share(levels)}
+        />
+      )}
 
       <div className="field" style={{ marginTop: 16 }}>
         <span>{editingId ? 'Edit MCP server' : 'Add MCP server'}</span>
@@ -639,333 +691,6 @@ function KittyToolsCard({
       <BuiltinHealth health={health} onRetry={onRetry} />
       {error && <div className="chat-error">{error}</div>}
     </label>
-  );
-}
-
-/** Dedicated card for the bundled `kitty-web` server (see
-    `plugins/kitty-web/`) — web scraping and the merged
-    `lean_web_search`/`lean_web_search_read_chunk` web search tools (Brave
-    and a Firecrawl key controlled separately by the cards below; without
-    either, search uses Firecrawl's key-free allowance with Wikipedia, so it
-    works here with no credentials). The Rust replacement for the
-    retired `kitty-docs-web` server's web half; on by default, no
-    credentials — same shape as `KittyWasmCard`. */
-function KittyWebCard({
-  health,
-  onRetry,
-  onChange,
-}: {
-  health?: McpServer;
-  onRetry: (s: McpServer) => void | Promise<void>;
-  onChange?: (enabled: boolean) => void;
-}) {
-  const [enabled, setEnabled] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  useEffect(() => {
-    void ipc
-      .getKittyWebEnabled()
-      .then(setEnabled)
-      .catch((e) => setError(String(e)));
-  }, []);
-
-  const toggle = async (next: boolean) => {
-    setBusy(true);
-    setError('');
-    try {
-      await ipc.setKittyWebEnabled(next);
-      setEnabled(next);
-      onChange?.(next);
-    } catch (e) {
-      // Saved, but the engine may not have taken it: show what is saved.
-      setError(String(e));
-      const saved = await ipc.getKittyWebEnabled().catch(() => next);
-      setEnabled(saved);
-      onChange?.(saved);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <label className="ext-card">
-      <div className="ext-card-head">
-        <span className="ext-card-name">Search the Web</span>
-        <input
-          type="checkbox"
-          checked={enabled}
-          disabled={busy}
-          onChange={(ev) => void toggle(ev.target.checked)}
-        />
-      </div>
-      <span className="muted ext-card-desc">
-        Lets the agent search the web and read pages. Works without a key, through Firecrawl’s free
-        search and Wikipedia.
-      </span>
-      <BuiltinHealth health={health} onRetry={onRetry} />
-      {error && <div className="chat-error">{error}</div>}
-    </label>
-  );
-}
-
-/** A search service switched on by the user's own API key, inside the
-    `kitty-web` server (see `KittyWebCard` above): the toggle spawns nothing
-    and never decides whether `lean_web_search` exists, only whether the key
-    is on that server's env. Unlike every other builtin card, "enabled" and
-    "configured" are tracked separately: disabling always wipes the stored
-    key server-side, so the checkbox alone can never turn it back on —
-    re-enabling always re-opens the API key form. This is deliberate (see
-    `brave_mcp_search_enabled`'s doc comment in Rust `config/mod.rs`), not a
-    rough edge to smooth over. */
-function SearchKeyCard({
-  parentOn,
-  name,
-  description,
-  placeholder,
-  getStatus,
-  saveKey: saveKeyCall,
-  disable: disableCall,
-}: {
-  parentOn: boolean;
-  name: string;
-  description: ReactNode;
-  placeholder: string;
-  getStatus: () => Promise<{ enabled: boolean; configured: boolean }>;
-  saveKey: (apiKey: string) => Promise<void>;
-  disable: () => Promise<void>;
-}) {
-  const [enabled, setEnabled] = useState(false);
-  const [configured, setConfigured] = useState(false);
-  const [apiKey, setApiKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const load = () =>
-    getStatus()
-      .then((s) => {
-        setEnabled(s.enabled);
-        setConfigured(s.configured);
-      })
-      .catch((e) => setError(String(e)));
-
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => void load(), []);
-
-  const disable = async () => {
-    setBusy(true);
-    setError('');
-    try {
-      await disableCall();
-      setApiKey('');
-      await load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const saveKey = async () => {
-    if (!apiKey.trim()) return;
-    setBusy(true);
-    setError('');
-    try {
-      await saveKeyCall(apiKey);
-      setApiKey('');
-      await load();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // The server is only really on when both halves agree: the intent flag
-  // (app config) and a key actually being present (Windows Credential
-  // Manager). They live in different stores, so they *can* drift apart —
-  // confirmed real bug: archiving/resetting config.json left `enabled:
-  // false` next to a surviving credential, and the old `!configured` gate
-  // on the key form meant that state rendered an unchecked checkbox with no
-  // form and no way back on. The form is now gated on `!isOn`, so any
-  // not-fully-on state (including either half of a drift) is recoverable by
-  // just entering a key, which rewrites both halves in one step.
-  const isOn = enabled && configured && parentOn;
-
-  return (
-    <div className="ext-card">
-      <div className="ext-card-head">
-        <span className="ext-card-name">{name}</span>
-        <input
-          type="checkbox"
-          checked={isOn}
-          disabled={busy || !parentOn}
-          onChange={(ev) => {
-            if (!ev.target.checked) void disable();
-            // Checking it does nothing by itself — the API key form below
-            // (shown whenever !isOn) is what actually turns it on.
-          }}
-        />
-      </div>
-      <span className="muted ext-card-desc">{description}</span>
-      {!parentOn && <span className="muted ext-card-desc">Needs Search the Web to be on.</span>}
-      {parentOn && !isOn && configured && (
-        <span className="muted ext-card-desc">
-          A saved key was found but the server is switched off. Enter a key to turn it back on —
-          this replaces the saved one.
-        </span>
-      )}
-      {parentOn && !isOn && (
-        <div className="row" style={{ marginTop: 8 }}>
-          <input
-            type="password"
-            placeholder={placeholder}
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void saveKey();
-              }
-            }}
-          />
-          <button
-            className="primary"
-            disabled={busy || !apiKey.trim()}
-            onClick={() => void saveKey()}
-          >
-            {busy ? 'Saving…' : 'Enable'}
-          </button>
-        </div>
-      )}
-      {error && <div className="chat-error">{error}</div>}
-    </div>
-  );
-}
-
-/** Brave, with the user's key: preferred over Firecrawl for small searches,
-    and queried with it for broader ones. Off by default. */
-function BraveMcpSearchCard({ parentOn }: { parentOn: boolean }) {
-  return (
-    <SearchKeyCard
-      parentOn={parentOn}
-      name="Search with Brave"
-      description="Prefers Brave over Firecrawl for web search, using your own Brave Search API key."
-      placeholder="Brave Search API key"
-      getStatus={ipc.getBraveMcpSearchStatus}
-      saveKey={ipc.setBraveMcpSearchApiKey}
-      disable={() => ipc.setBraveMcpSearchEnabled(false)}
-    />
-  );
-}
-
-/** Firecrawl with the user's key instead of its key-free allowance (5
-    results a call, capped per address per day). Off by default. */
-function FirecrawlSearchCard({ parentOn }: { parentOn: boolean }) {
-  return (
-    <SearchKeyCard
-      parentOn={parentOn}
-      name="Firecrawl key"
-      description={
-        <>
-          Without a key, web search uses Firecrawl’s free allowance: 5 results a search and a daily
-          limit per internet connection. A free Firecrawl key (1,000 credits a month, no card) lifts
-          both.{' '}
-          <button
-            className="link"
-            onClick={(e) => {
-              e.preventDefault();
-              void ipc.openUrl('https://www.firecrawl.dev/app/api-keys');
-            }}
-          >
-            Get a key
-          </button>
-        </>
-      }
-      placeholder="Firecrawl API key (fc-…)"
-      getStatus={ipc.getFirecrawlSearchStatus}
-      saveKey={ipc.setFirecrawlSearchApiKey}
-      disable={() => ipc.setFirecrawlSearchEnabled(false)}
-    />
-  );
-}
-
-/** The contact sent to Wikipedia with each search. Wikipedia allows a
-    program that gives no way to reach its user 10 searches a minute, and one
-    that does 200. Optional, and empty by default: it is the user's to give. */
-function WikipediaContactCard({ parentOn }: { parentOn: boolean }) {
-  const [saved, setSaved] = useState('');
-  const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  useEffect(() => {
-    void ipc
-      .getWebContact()
-      .then((c) => {
-        setSaved(c);
-        setDraft(c);
-      })
-      .catch((e) => setError(String(e)));
-  }, []);
-
-  const save = async (value: string) => {
-    setBusy(true);
-    setError('');
-    try {
-      const stored = await ipc.setWebContact(value);
-      setSaved(stored);
-      setDraft(stored);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const changed = draft.trim() !== saved;
-
-  return (
-    <div className="ext-card">
-      <div className="ext-card-head">
-        <span className="ext-card-name">Contact for Wikipedia</span>
-      </div>
-      <span className="muted ext-card-desc">
-        Web search adds a Wikipedia article when one fits. Wikipedia allows a program 10 searches a
-        minute, or 200 when it says how to reach the person using it. Give an email address or a web
-        page of yours to have it sent to Wikipedia with each search; leave it empty to send none.
-      </span>
-      {!parentOn && <span className="muted ext-card-desc">Needs Search the Web to be on.</span>}
-      <div className="row" style={{ marginTop: 8 }}>
-        <input
-          type="text"
-          placeholder="you@example.org or https://…"
-          value={draft}
-          disabled={busy || !parentOn}
-          spellCheck={false}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && changed) {
-              e.preventDefault();
-              void save(draft);
-            }
-          }}
-        />
-        <button
-          className="primary"
-          disabled={busy || !parentOn || !changed}
-          onClick={() => void save(draft)}
-        >
-          {busy ? 'Saving…' : 'Save'}
-        </button>
-        {saved && (
-          <button disabled={busy || !parentOn} onClick={() => void save('')}>
-            Remove
-          </button>
-        )}
-      </div>
-      {error && <div className="chat-error">{error}</div>}
-    </div>
   );
 }
 

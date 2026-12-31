@@ -174,6 +174,7 @@ pub async fn upsert_provider(
         let state = app.state::<AppState>();
         let mut cfg = state.config.lock().unwrap();
         let old = cfg.providers.iter().find(|p| p.id == profile.id).cloned();
+        providers::access::on_save(&mut profile, old.as_ref());
         match cfg.providers.iter().position(|p| p.id == profile.id) {
             Some(i) => {
                 // Old card ids are the config's, never the form's.
@@ -308,6 +309,7 @@ pub async fn delete_provider(app: AppHandle, id: String) -> Result<Option<String
     if let Err(e) = crate::bigtiny::providers::sync_all_providers(&app).await {
         tracing::warn!("deleted provider {id} but failed to sync the engine: {e}");
     }
+    crate::commands::forget_allow_rules_of(&app, &id).await;
     Ok(promoted)
 }
 

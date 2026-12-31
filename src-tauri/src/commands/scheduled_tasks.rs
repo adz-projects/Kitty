@@ -149,6 +149,28 @@ fn merge(into: &mut Value, from: Value) {
     }
 }
 
+/// Refuse a folder of the user's for a task whose provider keeps its chats to
+/// their own.
+fn check_folder(
+    app: &AppHandle,
+    cwd: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<(), String> {
+    let chosen = cwd.is_some_and(|c| {
+        !c.trim().is_empty() && !crate::commands::is_default_folder(app, &c.replace('\\', "/"))
+    });
+    let own_only = crate::bigtiny::sessions::card_policy(app, provider_id)
+        .is_some_and(|p| p.is_off(bigtiny2_protocol::access::WORKING_FOLDER));
+    if chosen && own_only {
+        return Err(
+            "This model's provider keeps its chats to their own folder. Leave the folder empty, \
+             or turn on \"Work in other folders\" for the provider in Settings."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// A folder for a task's runs when none was chosen: its own, under the chats
 /// base, so its runs' files are kept and reachable.
 async fn task_folder(app: &AppHandle, cwd: Option<String>) -> Result<String, String> {
@@ -189,6 +211,7 @@ pub async fn create_scheduled_task(
         return Err("Prompt can't be empty.".into());
     }
     check_schedule(&schedule)?;
+    check_folder(&app, cwd.as_deref(), provider_id.as_deref())?;
     let mut body = json!({
         "name": name,
         "prompt": prompt,
@@ -276,8 +299,23 @@ pub(crate) async fn update_task(app: &AppHandle, id: &str, edit: TaskEdit) -> Re
     if reschedule {
         body["reschedule"] = json!(true);
     }
-    if let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) {
-        body["cwd"] = json!(cwd.replace('\\', "/"));
+    match cwd.filter(|c| !c.trim().is_empty()) {
+        Some(cwd) => {
+            check_folder(app, Some(&cwd), provider_id.as_deref())?;
+            body["cwd"] = json!(cwd.replace('\\', "/"));
+        }
+        // Left empty, a task keeps the folder it has, unless its provider (a
+        // new one, perhaps) no longer allows that: then it gets its own.
+        None => {
+            let had = list_scheduled_tasks(app.clone())
+                .await?
+                .into_iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.cwd);
+            if check_folder(app, had.as_deref(), provider_id.as_deref()).is_err() {
+                body["cwd"] = json!(task_folder(app, None).await?);
+            }
+        }
     }
     merge(&mut body, timing(&schedule, next_fire));
     merge(&mut body, card_fields(app, provider_id.as_deref())?);

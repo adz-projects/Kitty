@@ -12,6 +12,7 @@
 //! provider's: [`ProviderProfile::secret_account`]) — never on disk in
 //! plaintext (CLAUDE.md rule 4).
 
+pub mod access;
 mod connection;
 pub mod debate;
 pub mod endpoint;
@@ -87,6 +88,11 @@ pub struct ProviderProfile {
     /// this makes a non-loopback provider trusted (globe) instead of untrusted (⚠).
     #[serde(default)]
     pub is_trusted: bool,
+    /// What its models may do with Kitty's tools (`providers::access`). Every
+    /// stored provider has one once the config is loaded; on a card it is
+    /// made stricter by the setup, and carries the provider's id as its scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<bigtiny2_protocol::AccessPolicy>,
     /// Whether this provider may host specialist runs: `"preferred"`,
     /// `"allowed"` (the default when absent) or `"never"`.
     ///

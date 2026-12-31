@@ -46,6 +46,10 @@ pub struct Setup {
     /// (the default when absent) or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_role: Option<String>,
+    /// Where this setup is stricter than its provider (`providers::access`):
+    /// only the levels that differ. A looser one has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<bigtiny2_protocol::AccessPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +91,7 @@ impl Setup {
         card.context_lengths = Default::default();
         card.system_prompt = self.system_prompt.clone();
         card.subagent_role = self.subagent_role.clone();
+        card.access = super::access::for_card(provider, self.access.as_ref());
         card.temperature = self.temperature;
         card.top_p = self.top_p;
         card.top_k = self.top_k;
@@ -159,6 +164,7 @@ pub fn migrate_to_setups(cfg: &mut Config) {
                 context_length: p.context_length,
                 system_prompt: p.system_prompt.clone().filter(|s| !s.trim().is_empty()),
                 subagent_role: p.subagent_role.clone(),
+                access: None,
                 temperature: p.temperature,
                 top_p: p.top_p,
                 top_k: p.top_k,

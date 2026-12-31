@@ -117,13 +117,19 @@ filesystem beyond explicit mounts. The CPython guest ships with the app.
 
 ### Approvals
 
-The engine pauses on tool calls, and Kitty answers most of them itself. It
-asks you only when a call reaches a file outside the chat's own folders or
-runs a shell command that looks security-sensitive: inline if that chat is on
+Each provider has its own permissions, On, Ask or Off: reading and writing
+files outside the chat's folder; moving, deleting and running programs;
+specialists; memory; each MCP server you added; and whether its chats can work
+in other folders. Trusting a provider only suggests where they start. A single
+model can be held back further, and the chat's ⋯ menu can give one chat full
+access.
+
+When something is set to Ask, reaches a protected folder or runs a shell
+command that looks security-sensitive, Kitty asks you: inline if that chat is on
 screen, otherwise in a dialog over whatever Kitty shows (summoning the overlay,
 with a notification, if no Kitty window is showing). "Always allow" covers the
-tool, or for a shell call the command's first two words, and every such rule
-can be revoked in Settings → Tool permissions. An approval for a scheduled
+tool, or for a shell call the command's first two words, for that provider's
+models, and every such rule can be revoked in Settings → Tool permissions. An approval for a scheduled
 task that nobody answers is denied after 10 minutes.
 
 ### Memory

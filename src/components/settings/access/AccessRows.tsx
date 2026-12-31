@@ -1,0 +1,138 @@
+import { useEffect, useId, useState } from 'react';
+import { ipc } from '@/lib/ipc';
+import { choices, levelOf, stricter, withLevel } from '@/lib/access';
+import type { AccessLevel, AccessOptions, AccessPolicy } from '@/lib/types';
+import { WarningIcon } from '@/components/icons/WarningIcon';
+import { LevelSwitch } from './LevelSwitch';
+
+/** The rows and levels to choose among; `null` until they have loaded. */
+export function useAccessOptions(): AccessOptions | null {
+  const [options, setOptions] = useState<AccessOptions | null>(null);
+  useEffect(() => {
+    let live = true;
+    void ipc
+      .getAccessOptions()
+      .then((o) => live && setOptions(o))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return options;
+}
+
+/** Said wherever levels are set while an engine from before an update is still
+    running: it may not know them. */
+export function EngineOutdatedNote({ options }: { options: AccessOptions }) {
+  if (!options.engine_outdated) return null;
+  return (
+    <p className="muted trust-note" role="status">
+      <WarningIcon /> An update to Kitty&apos;s engine is waiting. These permissions apply once it
+      has restarted.
+    </p>
+  );
+}
+
+interface RowsProps {
+  options: AccessOptions;
+  /** The levels being edited. */
+  value: AccessPolicy;
+  /** For a setup: its provider's levels, which it can only make stricter. A
+      row it leaves alone shows, and keeps following, the provider's. */
+  limit?: AccessPolicy | null;
+  onChange: (next: AccessPolicy) => void;
+}
+
+function Row({
+  rowKey,
+  label,
+  help,
+  canAsk,
+  value,
+  limit,
+  onChange,
+}: Pick<RowsProps, 'value' | 'limit' | 'onChange'> & {
+  rowKey: string;
+  label: string;
+  help?: string;
+  canAsk: boolean;
+}) {
+  const name = useId();
+  const max = levelOf(limit, rowKey);
+  const own = levelOf(value, rowKey);
+  const shown = limit ? stricter(own, max) : own;
+  const pick = (level: AccessLevel) =>
+    onChange(withLevel(value, rowKey, limit && level === max ? null : level));
+  return (
+    <div className="access-row">
+      <div className="access-row-text">
+        <span className="access-row-label">{label}</span>
+        {help && <small className="muted">{help}</small>}
+      </div>
+      <LevelSwitch
+        name={name}
+        label={label}
+        value={shown}
+        choices={choices(canAsk, limit ? max : null)}
+        unavailable={(level) =>
+          level === 'ask' && !canAsk
+            ? 'This one is only on or off'
+            : 'Its provider does not allow it'
+        }
+        onChange={pick}
+      />
+    </div>
+  );
+}
+
+/** The capabilities of one group, one row each. */
+export function CapabilityRows({ group, options, ...rest }: RowsProps & { group: string }) {
+  return (
+    <div className="access-rows">
+      {options.capabilities
+        .filter((c) => c.group === group)
+        .map((c) => (
+          <Row
+            key={c.id}
+            rowKey={c.id}
+            label={c.label}
+            help={c.help}
+            canAsk={c.can_ask}
+            {...rest}
+          />
+        ))}
+    </div>
+  );
+}
+
+/** The MCP servers the user added, one row each. */
+export function ServerRows({ options, ...rest }: RowsProps) {
+  if (options.servers === null) {
+    return <p className="muted">Your MCP servers are listed here once Kitty has started.</p>;
+  }
+  if (options.servers.length === 0) {
+    return (
+      <p className="muted">
+        You have not added any. When you do, Kitty asks which providers may use it.
+      </p>
+    );
+  }
+  return (
+    <div className="access-rows">
+      {options.servers.map((s) => (
+        <Row
+          key={s.id}
+          rowKey={`server:${s.id}`}
+          label={s.enabled ? s.name : `${s.name} (switched off)`}
+          canAsk
+          {...rest}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** What to know about servers wherever their levels are set. */
+export const SERVERS_HELP =
+  'A server runs as its own program or service, so the file levels do not hold it back: one that ' +
+  'works with files can reach whatever it was set up to reach.';

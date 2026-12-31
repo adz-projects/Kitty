@@ -197,8 +197,8 @@ binaries still match their source (CI runs it). Full detail in
   `git`, whose config can run programs); anything else is a *write*, its
   paths found in the text. The tool's description lists the reads this
   system has, written at start-up. A write outside the chat's folders asks
-  (never refused outright); a read outside follows Settings → Tool
-  permissions → Shell reads (this chat's folders, default, or anywhere);
+  (never refused outright); a read outside follows the chat's provider
+  (Read files: on, ask or off; see **Permissions** below);
   the protected folders always ask (the engine's data, other chats' tool
   folders, Kitty's settings, `~/.ssh`, `~/.gnupg`, `~/.aws`), and the
   chat's own tool folder and attached files read freely. The engine fills
@@ -394,11 +394,36 @@ engine-managed) and why mixing them is a bug.
   calls; Kitty answers the safe ones itself (file operations inside the chat's
   granted folders, shell commands that stay within the chat's folders and are
   not security-sensitive) and puts the
-  rest in front of the user: inline in the chat if it is on screen, a blocking
+  rest, and whatever the chat's provider is set to ask about, in front of the
+  user: inline in the chat if it is on screen, a blocking
   dialog in whichever window is, the overlay summoned if none is, plus a
   notification. "Always allow" is scoped (the command's first two words for a
   shell call, else the tool) and listed with Revoke in Settings → Tool
   permissions. A scheduled run's approval is denied after 10 minutes unanswered.
+- **Permissions** (`config/providers/access.rs`, `lib/access.ts`,
+  `components/settings/access/`, `FullAccess.tsx`; engine `agent/access.rs`,
+  shared types in `bigtiny2_protocol::access`). What a provider's models may
+  do, On / Ask / Off for each: Read files and Write files (outside the chat's
+  folder, shell included), Move / delete / execute (inside it too; Python
+  scripts run by the shell are here, the built-in sandbox is not), Specialists,
+  Memory (On / Off; off stops automatic recall and learning), each MCP server
+  the user added, and Work in other folders (On / Off). Everything else is
+  always allowed. The rows come from one table, `CAPABILITIES`; its module
+  notes and the engine's say how to add one. Trust only suggests the starting
+  levels. In the form they go with it however it changes (the box, the service,
+  the address: `accessAt`): trust gained moves the levels still at their
+  suggestion, trust lost leaves none above an untrusted provider's. The levels are set in the provider form (full screen, in sections:
+  `FormScreen` with `actions`, `FormSection`), travel in each card's engine row
+  (`config.access`) and are enforced by the engine alone. A setup can only be
+  stricter (`Setup.access`); a specialist gets the stricter of its own
+  provider's and the calling chat's, and Ask is Off for it. Adding an MCP
+  server asks which providers may use it before any model sees its tools.
+  "Always allow" answers belong to the provider and never override Off; Settings
+  → Tool permissions lists them by provider. What is said while Memory is off
+  is marked on each message (`no_learn`) and never learned from later. The
+  chat's ⋯ menu gives one chat full access (`access_full`), shown as a badge
+  and not carried to a branch; protected folders, dangerous-looking commands
+  and plan cards still ask.
 - **Specialists** (`bigtiny/specialists.rs`, `commands/specialists.rs`,
   `components/settings/Specialists.tsx`) — delegate agents the *model* calls
   mid-turn via `call_specialist`, each in its own session with its own model,
@@ -560,7 +585,8 @@ engine-managed) and why mixing them is a bug.
   it offers; the user fetches them and checks the ones worth choosing from.
   A *setup* (`config/providers/setups.rs`) is one checked model with the
   user's name for it, a default thinking level, an optional context length,
-  an optional system prompt and whether specialists may run on it (sampling
+  an optional system prompt, whether specialists may run on it and where it is
+  stricter than its provider (sampling
   settings live there too, with no controls). Chats, scheduled tasks and
   specialists pick setups; the chat's menu shows setup names, a hover says
   the provider and model, and the thinking level still changes turn by turn.

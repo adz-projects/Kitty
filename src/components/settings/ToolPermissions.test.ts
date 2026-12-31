@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ruleScope } from './ToolPermissions';
+import type { AllowRule } from '@/lib/types';
+import { groupRules, ruleScope } from './ToolPermissions';
 
 describe('ruleScope', () => {
   it('names a tool-wide rule', () => {
@@ -26,5 +27,25 @@ describe('ruleScope', () => {
 
   it('falls back to the raw pattern', () => {
     expect(ruleScope({ tool_name: 'x', args_pattern: 'odd' })).toBe('odd');
+  });
+});
+
+describe('groupRules', () => {
+  const rule = (id: number, scope: string | null) =>
+    ({ id, tool_name: 't', args_pattern: null, scope }) as AllowRule;
+  const rules = [rule(1, null), rule(2, 'gone'), rule(3, 'b'), rule(4, 'a'), rule(5, 'b')];
+
+  it('puts each provider together, and what belongs to none last', () => {
+    const groups = groupRules(rules, { a: 'Zed', b: 'Alpha' });
+    expect(groups.map((g) => [g.title, g.rules.map((r) => r.id)])).toEqual([
+      ['Alpha', [3, 5]],
+      ['Zed', [4]],
+      ['A provider you removed', [2]],
+      ['From before permissions were per provider', [1]],
+    ]);
+  });
+
+  it('does not call a provider removed before the names are known', () => {
+    expect(groupRules(rules, null).map((g) => g.title)).not.toContain('A provider you removed');
   });
 });

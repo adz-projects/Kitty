@@ -20,11 +20,53 @@ interface Props {
 }
 
 /** A form opened from a Settings page: a dialog on desktop, a screen of its
-    own under the Settings tabs on Android. */
-export function FormScreen(props: Props) {
+    own under the Settings tabs on Android.
+
+    With `actions` it is a long form: on desktop it fills the window, scrolls
+    between its title and the actions, and its children are `FormSection`s. */
+export function FormScreen({ actions, ...props }: Props & { actions?: ReactNode }) {
   const layers = useContext(SettingsLayersContext);
-  if (!layers) return <Modal {...props} />;
-  return createPortal(<Screen {...props} />, layers.screens);
+  const children = actions ? (
+    <>
+      <div className="form-body">
+        <div className="form-sections">{props.children}</div>
+      </div>
+      <div className="form-actions">{actions}</div>
+    </>
+  ) : (
+    props.children
+  );
+  if (!layers) {
+    return (
+      <Modal {...props} className={actions ? 'modal-full' : undefined}>
+        {children}
+      </Modal>
+    );
+  }
+  return createPortal(<Screen {...props}>{children}</Screen>, layers.screens);
+}
+
+/** One part of a long form: what it is about on one side, its controls on the
+    other (stacked where there is no room). */
+export function FormSection({
+  title,
+  help,
+  children,
+}: {
+  title: string;
+  help?: ReactNode;
+  children: ReactNode;
+}) {
+  const titleId = useId();
+  return (
+    <section className="form-section" aria-labelledby={titleId}>
+      <div className="form-section-head">
+        <h3 id={titleId}>{title}</h3>
+        {help && <p className="muted">{help}</p>}
+      </div>
+      <div className="form-section-body">{children}</div>
+    </section>
+  );
 }
 
 /** Whether a rightward swipe starting at `target` goes back, rather than

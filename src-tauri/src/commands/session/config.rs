@@ -1,7 +1,7 @@
 //! Per-session configuration: thinking effort, provider rebinding, working
 //! folders and persona.
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::{resolve_cwd, SessionInfo, ThinkingEffort};
 use crate::state::AppState;
@@ -46,6 +46,32 @@ pub async fn set_session_specialists(
     crate::bigtiny::sessions::set_specialists_disabled(&app, &session_id, !enabled).await
 }
 
+/// What limits this chat's model, and whether the user lifted it. Without a
+/// chat: what will limit the next one.
+#[tauri::command]
+pub async fn get_session_access(
+    app: AppHandle,
+    session_id: Option<String>,
+) -> Result<crate::bigtiny::sessions::SessionAccess, String> {
+    Ok(crate::bigtiny::sessions::access(&app, session_id.as_deref()).await)
+}
+
+/// Give this one chat full access, or take it back.
+#[tauri::command]
+pub async fn set_session_full_access(
+    app: AppHandle,
+    session_id: String,
+    full: bool,
+) -> Result<(), String> {
+    crate::bigtiny::sessions::set_full_access(&app, &session_id, full).await?;
+    // The same chat may be open in another window.
+    let _ = app.emit(
+        "session://access",
+        serde_json::json!({ "sessionId": session_id }),
+    );
+    Ok(())
+}
+
 /// The effort picker for a window with no chat yet: resolved against the card
 /// its first chat will use (`provider_id`, else the default card). Choosing a
 /// level creates the chat first (`ensureSession`), so this is read-only.
@@ -81,6 +107,7 @@ pub async fn set_session_context_dir(
     session_id: String,
     cwd: String,
 ) -> Result<(), String> {
+    crate::bigtiny::sessions::check_folder(&app, &session_id, &cwd).await?;
     crate::bigtiny::sessions::update_cwd(&app, &session_id, &cwd).await?;
     if !crate::commands::is_default_folder(&app, &cwd) {
         crate::config::record_recent_working_dir(&app, &cwd);

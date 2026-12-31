@@ -5,9 +5,15 @@
 //! command here just proxies to the running daemon — no config.yaml, no
 //! restart required for add/edit/delete/toggle.
 
+use std::collections::BTreeMap;
+
+use bigtiny2_protocol::{AccessPolicy, Level};
+use tauri::Manager;
+
 use crate::bigtiny::client::ensure_client;
 use crate::bigtiny::mcp::{self, McpServer, McpServerPatch, McpServerSpec};
 use crate::config;
+use crate::config::providers::access;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -16,16 +22,113 @@ pub async fn list_mcp_servers(app: tauri::AppHandle) -> Result<Vec<McpServer>, S
     mcp::list_servers(&client).await
 }
 
+/// Everything the permission controls need: the capabilities, the levels each
+/// kind of provider starts with, and the servers the user added.
+#[derive(serde::Serialize)]
+pub struct AccessOptions {
+    pub groups: &'static [access::Group],
+    pub capabilities: Vec<access::Capability>,
+    pub trusted: AccessPolicy,
+    pub untrusted: AccessPolicy,
+    /// `None` while the engine cannot be asked.
+    pub servers: Option<Vec<AccessServer>>,
+    /// An older engine is still running, which may not hold models to these.
+    pub engine_outdated: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct AccessServer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
 #[tauri::command]
-pub async fn add_mcp_server(app: tauri::AppHandle, spec: McpServerSpec) -> Result<String, String> {
+pub async fn get_access_options(app: tauri::AppHandle) -> Result<AccessOptions, String> {
+    let servers = match ensure_client(&app) {
+        Ok(client) => mcp::list_servers(&client).await.ok(),
+        Err(_) => None,
+    };
+    Ok(AccessOptions {
+        groups: access::GROUPS,
+        capabilities: access::CAPABILITIES
+            .iter()
+            .filter(|c| !(c.desktop_only && cfg!(target_os = "android")))
+            .copied()
+            .collect(),
+        trusted: access::suggested(true),
+        untrusted: access::suggested(false),
+        servers: servers.map(|all| {
+            all.into_iter()
+                .filter(mcp::is_external)
+                .map(|s| AccessServer {
+                    id: s.id,
+                    name: s.name,
+                    enabled: s.enabled,
+                })
+                .collect()
+        }),
+        engine_outdated: crate::lifecycle::engine_restart::update_pending(&app),
+    })
+}
+
+/// Set which providers may use one MCP server, by provider id. Providers not
+/// named keep the level they had.
+#[tauri::command]
+pub async fn set_mcp_server_access(
+    app: tauri::AppHandle,
+    id: String,
+    levels: BTreeMap<String, Level>,
+) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let mut cfg = state.config.lock().unwrap();
+        access::set_server(&mut cfg, &id, &levels);
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    crate::bigtiny::providers::sync_all_providers(&app).await
+}
+
+/// Forget a server's levels once it is gone.
+async fn forget_access(app: &tauri::AppHandle, id: &str) {
+    let saved = {
+        let state = app.state::<AppState>();
+        let mut cfg = state.config.lock().unwrap();
+        access::forget_server(&mut cfg, id);
+        config::save(&cfg)
+    };
+    if let Err(e) = saved {
+        tracing::warn!("could not save the settings after removing an MCP server: {e}");
+    }
+    if let Err(e) = crate::bigtiny::providers::sync_all_providers(app).await {
+        tracing::warn!("could not sync providers after removing an MCP server: {e}");
+    }
+}
+
+/// Add a server. `levels` says which providers may use it, and reaches the
+/// engine before the server connects, so its tools are never offered to a
+/// model the user left out.
+#[tauri::command]
+pub async fn add_mcp_server(
+    app: tauri::AppHandle,
+    spec: McpServerSpec,
+    levels: BTreeMap<String, Level>,
+) -> Result<String, String> {
+    mcp::check_name(&spec.name)?;
     let client = ensure_client(&app)?;
     let id = mcp::create_server(&client, &spec).await?;
+    if let Err(e) = set_mcp_server_access(app.clone(), id.clone(), levels).await {
+        let _ = mcp::delete_server(&client, &id).await;
+        forget_access(&app, &id).await;
+        return Err(e);
+    }
     if spec.enabled {
         // If the post-create auto-connect fails, roll the row back so we
         // don't leave a half-configured, never-connected server card behind
         // (mirrors the missing-cleanup gap in the old code).
         if let Err(e) = mcp::connect_server(&client, &id).await {
             let _ = mcp::delete_server(&client, &id).await;
+            forget_access(&app, &id).await;
             return Err(e);
         }
     }
@@ -39,13 +142,25 @@ pub async fn update_mcp_server(
     patch: McpServerPatch,
 ) -> Result<McpServer, String> {
     let client = ensure_client(&app)?;
+    if let Some(name) = &patch.name {
+        // One that already has such a name may keep it.
+        let renamed = !mcp::list_servers(&client)
+            .await?
+            .iter()
+            .any(|s| s.id == id && s.name == *name);
+        if renamed {
+            mcp::check_name(name)?;
+        }
+    }
     mcp::update_server(&client, &id, &patch).await
 }
 
 #[tauri::command]
 pub async fn delete_mcp_server(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let client = ensure_client(&app)?;
-    mcp::delete_server(&client, &id).await
+    mcp::delete_server(&client, &id).await?;
+    forget_access(&app, &id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -422,7 +537,7 @@ pub(crate) async fn apply(app: &tauri::AppHandle, server: &str, label: &str) -> 
 // to its creator, so a path that changes on update would be stuck.
 // ---------------------------------------------------------------------------
 
-const BACON_MCP_NAME: &str = "bacon";
+pub(crate) const BACON_MCP_NAME: &str = "bacon";
 
 #[derive(serde::Serialize)]
 pub struct BaconMcpStatus {

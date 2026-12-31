@@ -243,6 +243,9 @@ pub(crate) fn provider_body(
         // reported DashScope card) no longer runs a chat and its delegates
         // single file. A `parallel_slots` the user set still wins.
         "hosted": crate::config::providers::is_hosted_endpoint(&base_url),
+        // What the card's model may do with Kitty's tools; the engine holds
+        // every call to it.
+        "access": profile.access,
     });
     ProviderCard {
         id: profile.id.clone(),

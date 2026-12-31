@@ -6,6 +6,7 @@ import { useFindStore } from '@/stores/findStore';
 import { Dialog } from '@/components/shared/Dialog';
 import { AdaptivePathwayToggle } from './AdaptivePathwayToggle';
 import { SpecialistsToggle } from './SpecialistsToggle';
+import { FullAccessToggle } from './FullAccess';
 import { AllowedDirsList, useAllowedDirs } from './AllowedDirsList';
 
 /** Header overflow menu (chat header simplification, UX-simplification Batch
@@ -39,6 +40,7 @@ export function ChatHeaderMenu() {
         <div ref={popoverRef} className="chat-header-menu" role="menu" style={style}>
           <AdaptivePathwayToggle />
           <SpecialistsToggle />
+          <FullAccessToggle onDone={() => setOpen(false)} />
           {android && (
             <button
               className="status-badge"

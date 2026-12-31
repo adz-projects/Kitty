@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager};
 use crate::commands::ThinkingEffort;
 use crate::config;
 use crate::config::providers::setups::{name_from_model, new_setup_id};
-use crate::config::providers::Setup;
+use crate::config::providers::{access, Setup};
 use crate::state::AppState;
 
 /// Create or update a setup. Returns it as saved (with its id).
@@ -44,6 +44,10 @@ pub async fn upsert_setup(app: AppHandle, mut setup: Setup) -> Result<Setup, Str
                 setup.name = name_from_model(&setup.model);
             }
         }
+        setup.access = setup
+            .access
+            .take()
+            .and_then(|own| access::only_stricter(own, provider.access.as_ref()));
         match cfg.setups.iter().position(|s| s.id == setup.id) {
             Some(i) => {
                 setup.created_at = cfg.setups[i].created_at.clone();

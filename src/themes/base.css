@@ -4435,6 +4435,54 @@ button.link {
 .ext-card-desc {
   font-size: var(--fs-xs);
 }
+label.ext-card-head {
+  cursor: pointer;
+}
+/* Remembered answers, one provider at a time. */
+.rule-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.rule-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rule-group-head h3 {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+/* A search service inside the web card: its label, one line, and a box. */
+.web-service {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.web-service-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.web-service-entry > input,
+.web-service-entry > .secret-input-wrap {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.web-service-entry input {
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+}
 .model-row {
   display: flex;
   justify-content: space-between;
@@ -4537,6 +4585,198 @@ button.link {
 .modal h2 {
   margin: 0;
   font-size: var(--fs-xl);
+}
+
+/* A long form fills the window: its title and its actions stay put, and the
+   sections between them scroll. */
+.modal-full {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  padding: 0;
+  gap: 0;
+  border: none;
+  border-radius: 0;
+  background: var(--bg);
+  overflow: hidden;
+}
+.modal-full > h2 {
+  flex: none;
+  padding: 18px 32px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-full > .form-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 0 32px;
+}
+.form-sections,
+.modal-full > .form-actions > * {
+  width: 100%;
+  max-width: 1000px;
+  margin: 0 auto;
+}
+.form-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.modal-full > .form-actions {
+  flex: none;
+  /* The sections' scrollbar takes its width; keep the two in line. */
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  padding: 14px 32px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+/* What a section is about on the left, its controls on the right. */
+.form-section {
+  display: grid;
+  grid-template-columns: minmax(200px, 280px) minmax(0, 1fr);
+  gap: 12px 40px;
+  padding: 26px 0;
+}
+.form-section + .form-section {
+  border-top: 1px solid var(--border);
+}
+.form-section-head h3 {
+  margin: 0 0 6px;
+  font-size: var(--fs-lg);
+}
+.form-section-head p {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.form-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.form-section-body > p {
+  margin: 0;
+}
+.form-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: var(--fs-sm);
+}
+@media (max-width: 760px) {
+  .form-section {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 20px 0;
+  }
+  .modal-full > h2,
+  .modal-full > .form-body,
+  .modal-full > .form-actions {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+}
+
+/* --- Permissions: one capability, provider or MCP server a row --- */
+.access-rows {
+  display: flex;
+  flex-direction: column;
+}
+.access-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 20px;
+  padding: 12px 0;
+}
+.access-row:first-child {
+  padding-top: 0;
+}
+.access-row + .access-row {
+  border-top: 1px solid var(--border);
+}
+.access-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.access-row-label {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.access-row-text small {
+  line-height: 1.45;
+}
+.level-switch {
+  flex: none;
+  display: inline-grid;
+  grid-template-columns: repeat(3, 48px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.level-option {
+  position: relative;
+  padding: 5px 0;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.level-option + .level-option {
+  border-left: 1px solid var(--border);
+}
+.level-option input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.level-option:not(.disabled):hover {
+  color: var(--text);
+}
+.level-option.selected {
+  background: var(--accent-fill);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.level-option.level-off.selected {
+  background: var(--text-muted);
+  color: var(--bg);
+}
+.level-option.disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.level-option:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.level-option.selected:focus-within {
+  outline-color: var(--accent-text);
+}
+.full-access-badge {
+  white-space: nowrap;
+}
+@media (max-width: 700px) {
+  .full-access-label {
+    display: none;
+  }
+  .level-switch {
+    grid-template-columns: repeat(3, 54px);
+  }
+  .level-option {
+    padding: 10px 0;
+  }
 }
 
 /* --- Wizard (Phase 7) --- */

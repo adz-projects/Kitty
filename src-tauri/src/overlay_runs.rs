@@ -1341,6 +1341,23 @@ async fn execute_recorded_submission(
         None => (None, None),
     };
 
+    // Refused before there is a chat or a folder to leave behind.
+    let custom_cwd = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(folder) = &custom_cwd {
+        let folder = folder.replace('\\', "/");
+        crate::bigtiny::sessions::check_new_chat_folder(app, card.as_ref(), &folder)?;
+        let path = folder.clone();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&path))
+            .await
+            .map_err(|e| format!("working-directory creation task panicked: {e}"))?
+            .map_err(|e| format!("could not create the working directory {folder}: {e}"))?;
+    }
+
     let mut info = crate::bigtiny::sessions::create(
         app,
         cwd.clone(),
@@ -1352,20 +1369,9 @@ async fn execute_recorded_submission(
     let session_id = info.session_id.clone();
     attach_session_to_recent_prompt(app, record_id, &session_id);
 
-    if let Some(custom_cwd) = req
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let c_owned = custom_cwd.to_string();
-        let c_for_blocking = c_owned.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&c_for_blocking))
-            .await
-            .map_err(|e| format!("working-directory creation task panicked: {e}"))?
-            .map_err(|e| format!("could not create the working directory {c_owned}: {e}"))?;
-        let custom_norm = c_owned.replace('\\', "/");
-        crate::bigtiny::sessions::update_cwd(app, &session_id, &custom_norm).await?;
+    if let Some(custom_cwd) = custom_cwd {
+        let custom_norm = custom_cwd.replace('\\', "/");
+        crate::bigtiny::sessions::start_in(app, &session_id, &custom_norm).await?;
         info.is_default_folder = crate::commands::is_default_folder(app, &custom_norm);
         info.cwd = custom_norm;
         if !info.is_default_folder {

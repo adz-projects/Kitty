@@ -10,7 +10,7 @@ One-page module map with dependency direction. Arrows read "depends on" /
 >   reusable Rust client Kitty links). It is multi-app: several frontends
 >   (Kitty, a research pipeline, an AI notebook) attach to one instance, each
 >   with its own sessions, providers, MCP servers, schedules and plugin
->   instances. It is on the 3.x line (3.1.5, API version 3, as of Kitty 1.7.5); changes
+>   instances. It is on the 3.x line (3.1.6, API version 3, after Kitty 1.7.5); changes
 >   made for Kitty are additive and app-scoped, because other apps share it.
 > - **`plugins/bigtiny_rust/` (V1) is frozen and unused.** Nothing builds or
 >   links it; it is kept only as a rollback path. A V1 install's data is
@@ -203,13 +203,17 @@ windows/{hub,overlay,screenshot-select}/App.tsx  one entry point per window labe
   ├─► components/sessions/   SessionList (paged, searchable) — the sidebar on
   │                          desktop, the menu drawer on Android
   ├─► components/settings/   one panel per Settings section (Tool permissions
-  │                          lists "always allow" rules)
+  │                          lists "always allow" rules); access/ has the
+  │                          On / Ask / Off rows the provider form, the setup
+  │                          form and the MCP server dialog share;
+  │                          WebSearchCard has web search with its keys
   ├─► components/artifacts/  ArtifactsPane — the drawer over the hub's right edge
   │                          (a bottom sheet on Android) listing the chat's
   │                          `outputs/` folder; never opens by itself
   ├─► components/shared/     Dialog (focus trap, Escape/Back), ConfirmDialog
   │                          (confirmDialog(), typed confirmation), FormScreen
-  │                          (a Settings form: a dialog on desktop, a screen
+  │                          (a Settings form: a dialog on desktop, full
+  │                          window for a long one in FormSections, a screen
   │                          under the tabs on Android, swiped back), Banner,
   │                          ErrorDetail, StackStatusView, ContextMenu (the
   │                          window's one right-click menu; surfaces register
@@ -351,6 +355,31 @@ cartridge run (`chat_notes` in `agent/loop_.rs`). `agent/title.rs` names chats.
    (`encryption.key.dpapi`). Android: AES-256-GCM under a non-exportable
    AndroidKeyStore key (`src/android/secrets.rs` over `SecretStore.kt`), which
    also holds the in-process engine's key.
+
+## Cross-cutting: permissions
+
+What a provider's models may do, from the form to the tool call:
+
+1. `config/providers/access.rs` holds the table of capabilities (label, help,
+   section, suggested levels). `get_access_options` sends it to the forms with
+   the user's MCP servers; nothing in the frontend names a capability.
+2. The levels are saved on the provider. `complete` fills in what a stored one
+   lacks at start-up, so a capability added later gets its suggested level.
+3. Each card (`Setup::card`) carries the stricter of its provider's and its
+   setup's levels into its engine row as `config.access`.
+4. The engine's `agent/access.rs` works out the session's levels as a turn
+   starts (full access, a specialist's ceiling), takes memory, specialists and
+   the working folder out of the session where they are off (each message saved
+   meanwhile is marked `no_learn`), leaves tools out of the list, and judges
+   every call. A file outside the folders that a call is allowed is granted to
+   the tool servers for that call alone (`mcp/kitty_grants.rs`, `admit`).
+   Kitty never decides a call that has a level; it shows the ones the engine
+   asks about (`lifecycle/app_events.rs`).
+
+**Adding a capability**: an id in `bigtiny2_protocol::access`, what needs it
+in the engine's `agent/access.rs` (`needs`, `describe`), and a row in
+`CAPABILITIES`. The form, the setups, the start-up fill-in and the engine row
+follow from those.
 
 ## Cross-cutting: right-click menus and Ctrl+F
 

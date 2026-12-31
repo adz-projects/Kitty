@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
-import type { AllowRule, ShellReadScope } from '@/lib/types';
+import type { AllowRule } from '@/lib/types';
+import { useRouteStore } from '@/stores/routeStore';
 
 const COMMAND_PREFIX = '"command":"';
 const COMMAND_SUFFIXES = [
@@ -28,31 +29,50 @@ export function ruleScope(rule: Pick<AllowRule, 'tool_name' | 'args_pattern'>): 
   }
 }
 
+/** One provider's remembered answers. */
+export interface RuleGroup {
+  scope: string | null;
+  title: string;
+  rules: AllowRule[];
+}
+
+/** The rules by whose models they answer for, in provider name order, then
+    those of removed providers, then those from before answers had one.
+    `providers` is `null` while the names are unknown. Pure. */
+export function groupRules(
+  rules: AllowRule[],
+  providers: Record<string, string> | null
+): RuleGroup[] {
+  const groups = new Map<string | null, AllowRule[]>();
+  for (const r of rules) {
+    const scope = r.scope || null;
+    groups.set(scope, [...(groups.get(scope) ?? []), r]);
+  }
+  const rank = (scope: string | null) => (!scope ? 2 : providers && !providers[scope] ? 1 : 0);
+  const title = (scope: string | null) => {
+    if (!scope) return 'From before permissions were per provider';
+    if (!providers) return 'A provider';
+    return providers[scope] ?? 'A provider you removed';
+  };
+  return [...groups]
+    .map(([scope, list]) => ({ scope, title: title(scope), rules: list }))
+    .sort((a, b) => rank(a.scope) - rank(b.scope) || a.title.localeCompare(b.title));
+}
+
 /** Settings → Tool permissions (#8): every "Always allow" given, and a way to
     take each back. A revoked tool (or command) asks again next time. */
 export function ToolPermissions() {
   const [rules, setRules] = useState<AllowRule[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [readScope, setReadScope] = useState<ShellReadScope>('chat');
+  const [providers, setProviders] = useState<Record<string, string> | null>(null);
+  const goto = useRouteStore((s) => s.goto);
 
   useEffect(() => {
-    ipc
-      .getConfig()
-      .then((c) => setReadScope(c.shell_read_scope ?? 'chat'))
+    void ipc
+      .listProviderAccounts()
+      .then((list) => setProviders(Object.fromEntries(list.map((p) => [p.id, p.name]))))
       .catch(() => {});
   }, []);
-
-  const chooseReadScope = async (scope: ShellReadScope) => {
-    const before = readScope;
-    setReadScope(scope);
-    setError(null);
-    try {
-      await ipc.patchConfig({ shell_read_scope: scope });
-    } catch (e) {
-      setReadScope(before);
-      setError(String(e));
-    }
-  };
 
   const load = () =>
     ipc
@@ -61,79 +81,84 @@ export function ToolPermissions() {
       .catch((e) => setError(String(e)));
   useEffect(() => void load(), []);
 
-  const revoke = async (rule: AllowRule) => {
+  const revoke = async (revoked: AllowRule[], message: string) => {
     const ok = await confirmDialog({
-      title: 'Revoke this permission?',
-      message: `Kitty will ask again for ${ruleScope(rule)}.`,
+      title: revoked.length === 1 ? 'Revoke this permission?' : 'Revoke these permissions?',
+      message,
       confirmLabel: 'Revoke',
     });
     if (!ok) return;
     setError(null);
     try {
-      await ipc.revokeAllowRule(rule.id);
-      await load();
+      for (const r of revoked) await ipc.revokeAllowRule(r.id);
     } catch (e) {
       setError(String(e));
     }
+    await load();
   };
 
   return (
     <section className="settings-section">
       <h1>Tool permissions</h1>
       <p className="muted">
-        What you&apos;ve told Kitty to always allow. Everything else that needs a decision asks you
-        first.
+        What each provider&apos;s models may do is set on the provider. Here are the answers you
+        asked Kitty to remember.
       </p>
+      <div className="row">
+        <button onClick={() => goto('settings', { section: 'providers' })}>Open Providers</button>
+      </div>
       {error && <p className="error">{error}</p>}
       <div className="settings-subhead">
-        <h2>Shell reads</h2>
-        <p className="muted">
-          Commands that only look (listing, reading and searching files) run without asking where
-          they are allowed to look. Anything that changes files outside this chat&apos;s folders
-          always asks, and so does anything in a protected folder: your SSH and cloud keys,
-          Kitty&apos;s settings and other chats&apos; files.
-        </p>
-      </div>
-      <div className="mem-setting-list">
-        <label className="check">
-          <input
-            type="radio"
-            name="shell-read-scope"
-            checked={readScope === 'chat'}
-            onChange={() => void chooseReadScope('chat')}
-          />
-          <span>In this chat&apos;s folders and attached files; anywhere else asks</span>
-        </label>
-        <label className="check">
-          <input
-            type="radio"
-            name="shell-read-scope"
-            checked={readScope === 'anywhere'}
-            onChange={() => void chooseReadScope('anywhere')}
-          />
-          <span>Anywhere I can read, except protected folders</span>
-        </label>
-      </div>
-      <div className="settings-subhead">
         <h2>Always allowed</h2>
+        <p className="muted">
+          An answer counts for the provider whose model asked. Switching something off for a
+          provider overrides it.
+        </p>
       </div>
       {rules === null && !error && <p className="muted">Loading…</p>}
       {rules?.length === 0 && <p className="muted">Nothing is always allowed.</p>}
-      <div className="provider-list">
-        {rules?.map((r) => (
-          <div key={r.id} className="provider-row">
-            <div className="provider-row-info">
-              <div className="provider-name">
-                <span className="provider-name-text">{r.tool_name}</span>
-              </div>
-              <div className="muted">Allowed: {ruleScope(r)}</div>
-            </div>
-            <div className="row provider-row-actions">
-              <button onClick={() => void revoke(r)}>Revoke</button>
-            </div>
+      {groupRules(rules ?? [], providers).map((g) => (
+        <div key={g.scope ?? ''} className="rule-group">
+          <div className="rule-group-head">
+            <h3>{g.title}</h3>
+            {g.rules.length > 1 && (
+              <button
+                className="link"
+                onClick={() =>
+                  void revoke(
+                    g.rules,
+                    `Kitty will ask again for all ${g.rules.length} under “${g.title}”.`
+                  )
+                }
+              >
+                Revoke all
+              </button>
+            )}
           </div>
-        ))}
-      </div>
+          {!g.scope && (
+            <p className="muted">Where a provider is set to Ask, Kitty still asks about these.</p>
+          )}
+          <div className="provider-list">
+            {g.rules.map((r) => (
+              <div key={r.id} className="provider-row">
+                <div className="provider-row-info">
+                  <div className="provider-name">
+                    <span className="provider-name-text">{r.tool_name}</span>
+                  </div>
+                  <div className="muted">Allowed: {ruleScope(r)}</div>
+                </div>
+                <div className="row provider-row-actions">
+                  <button
+                    onClick={() => void revoke([r], `Kitty will ask again for ${ruleScope(r)}.`)}
+                  >
+                    Revoke
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
     </section>
   );
 }

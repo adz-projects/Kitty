@@ -56,17 +56,6 @@ pub struct SessionInfo {
 /// retroactively flips this session.
 #[tauri::command]
 pub async fn new_session(app: AppHandle, cwd: Option<String>) -> Result<SessionInfo, String> {
-    let cwd = match cwd {
-        Some(c) if !c.trim().is_empty() => {
-            let c_for_blocking = c.clone();
-            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&c_for_blocking))
-                .await
-                .map_err(|e| format!("working-directory creation task panicked: {e}"))?
-                .map_err(|e| format!("could not create the working directory {c}: {e}"))?;
-            c.replace('\\', "/")
-        }
-        _ => resolve_cwd(&app).await?,
-    };
     // Pin the default card onto this session, and give it that card's system
     // prompt now rather than on the first send, so every turn - including a
     // scheduled run's - has it.
@@ -82,8 +71,34 @@ pub async fn new_session(app: AppHandle, cwd: Option<String>) -> Result<SessionI
         Some(p) => (Some(p.id.clone()), p.models.first().cloned()),
         None => (None, None),
     };
-    let info =
-        crate::bigtiny::sessions::create(&app, cwd, provider.clone(), model, provider).await?;
+    let cwd = match cwd.filter(|c| !c.trim().is_empty()) {
+        Some(c) => {
+            let folder = c.replace('\\', "/");
+            // Before the folder is made.
+            crate::bigtiny::sessions::check_new_chat_folder(&app, card.as_ref(), &folder)?;
+            let c_for_blocking = c.clone();
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&c_for_blocking))
+                .await
+                .map_err(|e| format!("working-directory creation task panicked: {e}"))?
+                .map_err(|e| format!("could not create the working directory {c}: {e}"))?;
+            folder
+        }
+        None => resolve_cwd(&app).await?,
+    };
+    // A folder the user chose is where the chat works, not its own folder: it
+    // falls back to the private one on a provider that keeps chats to theirs.
+    let chosen = (!crate::commands::is_default_folder(&app, &cwd)).then(|| cwd.clone());
+    let own = match chosen {
+        Some(_) => resolve_cwd(&app).await?,
+        None => cwd,
+    };
+    let mut info =
+        crate::bigtiny::sessions::create(&app, own, provider.clone(), model, provider).await?;
+    if let Some(folder) = chosen {
+        crate::bigtiny::sessions::start_in(&app, &info.session_id, &folder).await?;
+        info.cwd = folder;
+        info.is_default_folder = false;
+    }
     if !info.is_default_folder {
         crate::config::record_recent_working_dir(&app, &info.cwd);
     }

@@ -185,6 +185,12 @@ characters. Nothing in the data needs it yet.
 `agent/shell_scope.rs`, kitty-tools' single `lean_shell`, and Kitty's
 `approvals::decide_shell` with Settings → Tool permissions → Shell reads.
 
+**Changed since:** the "Shell reads" setting is gone. Whether a command may
+read, write, or move, delete and run is set for each provider (Read files,
+Write files, Move / delete / execute; `docs/ARCHITECTURE.md`, "Permissions").
+The library also says what a command can do (`shell_policy::effect`): read,
+write files, or move, delete or run something.
+
 After the review, `lean_shell` and `lean_shell_ro` become one tool,
 `lean_shell(command, cwd?, timeout_secs?)`. This replaces recommendations 2, 3
 and 7, takes in 1 (for write commands) and 6, and leaves 4, 5, 9 and 10 for

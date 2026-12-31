@@ -2,6 +2,7 @@
 // conversation lives in goosed (CLAUDE.md rule 3). The assembly is turn-aware so
 // it handles both live prompting and full-conversation replay on session/load.
 
+import { mayUseFolders, useAccessStore } from './accessStore';
 import { create } from 'zustand';
 import {
   ipc,
@@ -2064,6 +2065,16 @@ export const useChatStore = create<ChatState>((rawSet, rawGet) => {
             infos = infos.filter((f) => !rejected.includes(f));
             set({
               warning: `The active model doesn't support images — skipped: ${rejected.map((f) => f.name).join(', ')}.`,
+            });
+          }
+        }
+        // A folder would be refused on send: say so now, and keep the rest.
+        if (!mayUseFolders(useAccessStore.getState(), get().sessionId)) {
+          const folders = infos.filter((f) => f.is_dir);
+          if (folders.length) {
+            infos = infos.filter((f) => !f.is_dir);
+            set({
+              warning: `This chat’s provider keeps it to its own folder — skipped: ${folders.map((f) => f.name).join(', ')}. Attach the files you need instead.`,
             });
           }
         }
