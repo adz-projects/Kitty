@@ -56,7 +56,8 @@ fn ceil_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 /// Read user/assistant/tool messages in `(after_rowid, <= through_rowid]`
-/// from the host db, dropping `role='system'` rows, eliding large tool
+/// from the host db, dropping `role='system'` rows and those the host marked
+/// as not to be learned from (`messages.no_learn`), eliding large tool
 /// results, and truncating to `max_chars` keeping the newest. Returns the
 /// joined text (empty when nothing learnable).
 pub async fn read_unlearned_chunk(
@@ -66,11 +67,16 @@ pub async fn read_unlearned_chunk(
     through_rowid: i64,
 ) -> Result<String> {
     // Query 1 of the two-host-read coupling seam.
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+    let learnable = if has_column(host_pool, "messages", "no_learn").await {
+        "AND no_learn = 0 "
+    } else {
+        ""
+    };
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(&format!(
         "SELECT role, content, rowid FROM messages \
          WHERE session_id = ? AND rowid > ? AND rowid <= ? AND role != 'system' \
-         ORDER BY rowid ASC",
-    )
+         {learnable}ORDER BY rowid ASC",
+    ))
     .bind(session_id)
     .bind(after_rowid)
     .bind(through_rowid)
@@ -317,5 +323,30 @@ mod tests {
             !chunk.contains(&huge_tool_output),
             "the full unmasked tool output must not appear in the learn chunk"
         );
+    }
+
+    /// What was said with memory off is left out, and what was said around it
+    /// is not.
+    #[tokio::test]
+    async fn a_message_marked_no_learn_is_left_out() {
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT, \
+             no_learn BOOLEAN NOT NULL DEFAULT 0, rowid INTEGER PRIMARY KEY AUTOINCREMENT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (text, no_learn) in [("before", false), ("private", true), ("after", false)] {
+            sqlx::query("INSERT INTO messages (session_id, role, content, no_learn) VALUES ('s1', 'user', ?, ?)")
+                .bind(text)
+                .bind(no_learn)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let chunk = read_unlearned_chunk(&pool, "s1", 0, 3).await.unwrap();
+        assert_eq!(chunk, "user: before\nuser: after");
     }
 }

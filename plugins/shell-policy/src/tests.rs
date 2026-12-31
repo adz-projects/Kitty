@@ -387,6 +387,49 @@ fn writes_ask_outside_the_chat_s_folders_but_never_refuse() {
     assert!(!judge("dir | sort", WCWD, &s, W, false).needs_person());
 }
 
+/// However a copy says where it goes, a target outside is seen as one: the
+/// "Write files" permission rests on it.
+#[test]
+fn a_copy_s_target_outside_is_found_whatever_its_switches() {
+    let s = win_scope();
+    for cmd in [
+        "copy /y a.txt C:\\Users\\me\\Desktop",
+        "copy /b a.txt+b.txt C:\\Users\\me\\Desktop",
+        "xcopy out C:\\Users\\me\\Desktop /s /y",
+        "robocopy out C:\\Users\\me\\Desktop /mir",
+        "move /y a.txt C:\\Users\\me\\Desktop",
+        "echo hi > C:\\Users\\me\\Desktop",
+    ] {
+        let j = judge(cmd, WCWD, &s, W, false);
+        assert!(
+            j.concerns
+                .contains(&Concern::WriteOutside("C:/Users/me/Desktop".into())),
+            "{cmd}: {:?}",
+            j.concerns
+        );
+    }
+    let u = unix_scope();
+    for cmd in [
+        "cp -t /srv/share a.txt",
+        "cp --target-directory=/srv/share a.txt",
+        "cp -t/srv/share a.txt",
+        "cp -t../../../../srv/share a.txt",
+        "tee -a /srv/share",
+        "cat a.txt | tee -a /srv/share",
+        "dd if=a.txt of=/srv/share",
+        "rsync -a out/ /srv/share",
+        "echo hi >>/srv/share",
+    ] {
+        let j = judge(cmd, UCWD, &u, U, false);
+        assert!(
+            j.concerns
+                .contains(&Concern::WriteOutside("/srv/share".into())),
+            "{cmd}: {:?}",
+            j.concerns
+        );
+    }
+}
+
 #[test]
 fn a_variable_path_or_a_missing_folder_asks() {
     let s = win_scope();
@@ -580,4 +623,68 @@ fn unix_brace_wildcard_cd_options_and_single_quoted_regexes() {
     assert_eq!(read("rg --after-context 3 /api/v1 src", U).paths, vec!["src"]);
     // `within("/", ...)` works on Unix.
     assert!(within("/", "/etc/passwd", U));
+}
+
+// --- effect ----------------------------------------------------------------
+
+#[test]
+fn a_command_s_effect_is_the_most_any_part_of_it_can_do() {
+    use Effect::*;
+    for (cmd, os, want) in [
+        ("dir /b", W, Read),
+        ("dir | findstr foo", W, Read),
+        ("cd sub && dir", W, Read),
+        ("type a.txt 2>nul", W, Read),
+        ("dir 2>&1", W, Read),
+        ("ls | grep foo 2>/dev/null", U, Read),
+        ("mkdir out", W, Write),
+        ("MD out && copy a.txt out", W, Write),
+        ("dir /b > list.txt", W, Write),
+        ("echo hi>>notes.txt", W, Write),
+        ("(echo a & echo b) > f.txt", W, Write),
+        ("cp a b; touch c", U, Write),
+        ("echo 'a; b' > f", U, Write),
+        ("python script.py", W, Execute),
+        ("del a.txt", W, Execute),
+        ("move a b", W, Execute),
+        ("ren a b", W, Execute),
+        ("rm a", U, Execute),
+        ("mv a b", U, Execute),
+        ("powershell -Command \"Get-ChildItem\"", W, Execute),
+        ("curl -o x https://example.com", U, Execute),
+        ("robocopy a b /MIR", W, Execute),
+        ("", W, Execute),
+    ] {
+        assert_eq!(effect(cmd, os, false), want, "{cmd:?}");
+    }
+}
+
+#[test]
+fn nothing_can_be_hidden_behind_a_plain_write() {
+    for (cmd, os) in [
+        // `'` is no quote to cmd.
+        ("echo ' & del x '", W),
+        // cmd /c may strip the outer quotes.
+        ("\"echo\" \"a & del x\"", W),
+        ("echo a^\n& del x", W),
+        ("mkdir a\ndel b", W),
+        ("dir > x & python y.py", W),
+        ("mkdir x 2>&1 & del y", W),
+        ("copy a b > nul&del y", W),
+        (".\\mkdir.bat a", W),
+        ("%COMSPEC% /c del x", W),
+        // An escaped quote does not open one.
+        ("echo \\\" ; rm x \\\"", U),
+        ("echo $(rm x)", U),
+        ("echo `rm x`", U),
+        ("echo x > >(sh)", U),
+        ("find . > x -delete", U),
+        ("find . -exec rm {} +", U),
+        ("FOO=1 rm x", U),
+        ("{ rm x; }", U),
+        ("mkdir a && ./run.sh", U),
+        ("cat x | sh", U),
+    ] {
+        assert_eq!(effect(cmd, os, false), Effect::Execute, "{cmd:?}");
+    }
 }

@@ -15,10 +15,12 @@
 //! is not bumped for additive fields, which serde already tolerates in both
 //! directions.
 
+pub mod access;
 pub mod discovery;
 pub mod events;
 pub mod systemone;
 
+pub use access::{AccessPolicy, Level};
 pub use events::{serialize_sse, SSEEvent, SSEEventType};
 
 /// The wire-contract version this build speaks.

@@ -46,6 +46,8 @@ struct ProviderEntry {
     pricing: Option<crate::config::Pricing>,
     /// See `ProviderConfig::vision`.
     vision: Option<bool>,
+    /// See `ProviderConfig::access`.
+    access: Option<bigtiny2_protocol::AccessPolicy>,
     /// Tiebreaker *within* one app's visible set — lower wins.
     ///
     /// In V1 this was the whole selection mechanism, and it was daemon-global:
@@ -343,6 +345,7 @@ impl ProviderRouter {
         let hosted = is_hosted(&config);
         let pricing = config.pricing;
         let vision = config.vision;
+        let access = config.access.clone();
         let p: Arc<dyn Provider> = Arc::new(OpenAICompatibleProvider::new(
             provider_id,
             config,
@@ -364,6 +367,7 @@ impl ProviderRouter {
                 context_length,
                 pricing,
                 vision,
+                access,
                 fallback_priority,
                 app_id,
                 slots_source,
@@ -408,6 +412,7 @@ impl ProviderRouter {
         let hosted = is_hosted(&config);
         let pricing = config.pricing;
         let vision = config.vision;
+        let access = config.access.clone();
         let anthropic_adaptive = config.anthropic_thinking.as_deref() == Some("adaptive");
         let p: Arc<dyn Provider> = Arc::new(AnthropicProvider::new(
             provider_id,
@@ -431,6 +436,7 @@ impl ProviderRouter {
                 context_length,
                 pricing,
                 vision,
+                access,
                 fallback_priority,
                 app_id,
                 slots_source,
@@ -570,6 +576,15 @@ impl ProviderRouter {
             hosted: config_json.get("hosted").and_then(|v| v.as_bool()),
             echo_reasoning: config_json.get("echo_reasoning").and_then(|v| v.as_bool()),
             vision: config_json.get("vision").and_then(|v| v.as_bool()),
+            access: config_json
+                .get("access")
+                .and_then(bigtiny2_protocol::AccessPolicy::from_value)
+                // Always someone's: an answer saved without a scope would
+                // count for every provider.
+                .map(|mut p| {
+                    p.scope.get_or_insert_with(|| row.id.clone());
+                    p
+                }),
             pricing: config_json
                 .get("pricing")
                 .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -911,6 +926,12 @@ impl ProviderRouter {
         self.providers
             .get(provider_id)
             .and_then(|e| e.context_length)
+    }
+
+    /// What this provider's model may do with the app's tools, if the app
+    /// limits it: see `ProviderConfig::access`.
+    pub fn access(&self, provider_id: &str) -> Option<bigtiny2_protocol::AccessPolicy> {
+        self.providers.get(provider_id)?.access.clone()
     }
 
     /// Whether to offer this provider's model tools that return pictures.
@@ -1393,6 +1414,50 @@ mod tests {
         assert!(router.supports_tools("on"));
         assert!(router.supports_tools("unset"));
         assert!(!router.supports_tools("claude-off"));
+    }
+
+    /// The app's limits reach the router from the stored row, for both
+    /// dialects; a row without them is not limited, and limits that cannot be
+    /// read allow nothing.
+    #[test]
+    fn register_from_row_reads_the_access_policy_out_of_the_config_json_blob() {
+        use bigtiny2_protocol::access::{Level, READ_FILES};
+        let router = ProviderRouter::default();
+        let level = |provider_type: &str, config: &str| {
+            router.register_from_row(&ProviderRow {
+                id: "p".into(),
+                name: "p".into(),
+                provider_type: provider_type.into(),
+                base_url: "http://box:8080".into(),
+                fallback_priority: 0,
+                config: Some(config.into()),
+                status: "disconnected".into(),
+                error_message: None,
+                created_at: None,
+                updated_at: None,
+                app_id: None,
+            });
+            router.access("p").and_then(|a| a.level(READ_FILES))
+        };
+        let ask = r#"{"model":"m","access":{"levels":{"read_files":"ask"}}}"#;
+        assert_eq!(level("openai_compat", ask), Some(Level::Ask));
+        assert_eq!(level("anthropic", ask), Some(Level::Ask));
+        assert_eq!(level("openai_compat", r#"{"model":"m"}"#), None);
+        assert_eq!(
+            level("openai_compat", r#"{"model":"m","access":{"levels":7}}"#),
+            Some(Level::Off)
+        );
+        // Answers to its questions are saved under the scope the app names,
+        // else the row's own id: never for every provider.
+        let scope = |config: &str| {
+            level("openai_compat", config);
+            router.access("p").and_then(|a| a.scope)
+        };
+        assert_eq!(scope(ask).as_deref(), Some("p"));
+        assert_eq!(
+            scope(r#"{"model":"m","access":{"scope":"shared"}}"#).as_deref(),
+            Some("shared")
+        );
     }
 
     #[test]

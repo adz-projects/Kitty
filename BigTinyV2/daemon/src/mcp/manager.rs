@@ -125,6 +125,8 @@ pub struct MCPManager {
     /// Fail-closed is right for the one map that decides whether app A may
     /// call app B's tools.
     server_app: DashMap<String, Option<String>>,
+    /// server_id -> its display name, for telling a user which one is meant.
+    server_names: DashMap<String, String>,
     /// The plugin home of each connected server that keeps files per chat
     /// (`sandbox::CHAT_STORE_SERVERS`): where its chats' folders are, for the
     /// allowed set and for removing a deleted chat's folder.
@@ -170,6 +172,7 @@ impl MCPManager {
             tool_registry: DashMap::new(),
             server_timeouts: DashMap::new(),
             server_app: DashMap::new(),
+            server_names: DashMap::new(),
             chat_store_homes: DashMap::new(),
             in_process: DashMap::new(),
             connect_locks: DashMap::new(),
@@ -325,13 +328,10 @@ impl MCPManager {
                 // concurrent listing must never observe the tools first.
                 self.server_app
                     .insert(server_id.to_string(), row.app_id.clone());
-                for tool in client.tools() {
-                    self.tool_registry.insert(
-                        registry_key(row.app_id.as_deref(), &tool.name),
-                        tool.clone(),
-                    );
-                }
-                self.servers.insert(server_id.to_string(), Arc::new(client));
+                // And whose server it is, before its tools can be listed: one of
+                // the app's own must never pass for a server the user added.
+                self.server_names
+                    .insert(server_id.to_string(), config.name.clone());
                 match (config.transport == TransportType::InProcess)
                     .then_some(config.command.as_deref())
                     .flatten()
@@ -352,6 +352,13 @@ impl MCPManager {
                         self.chat_store_homes.remove(server_id);
                     }
                 }
+                for tool in client.tools() {
+                    self.tool_registry.insert(
+                        registry_key(row.app_id.as_deref(), &tool.name),
+                        tool.clone(),
+                    );
+                }
+                self.servers.insert(server_id.to_string(), Arc::new(client));
                 match config.timeout_s {
                     Some(secs) => {
                         self.server_timeouts
@@ -642,6 +649,13 @@ impl MCPManager {
         }
     }
 
+    /// Make a [`Self::register_for_test`] server one of the engine's own.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_bundled_for_test(&self, server_id: &str) {
+        self.in_process
+            .insert(server_id.to_string(), server_id.to_string());
+    }
+
     /// Drop the ownership record for `server_id` while leaving its tools in
     /// the registry -- the shape a mid-call eviction produces.
     #[cfg(any(test, feature = "test-support"))]
@@ -695,6 +709,32 @@ impl MCPManager {
         // BTreeMap order is by name: stable across calls, as the prompt-prefix
         // cache needs.
         by_name.into_values().map(|(_, t)| t).collect()
+    }
+
+    /// Who serves `server_id`: the engine or one of the app's bundled tool
+    /// servers, or a server the user added (`agent::access`).
+    pub fn origin_of(&self, server_id: &str) -> crate::agent::access::Origin {
+        if self.in_process.contains_key(server_id) || self.chat_store_homes.contains_key(server_id)
+        {
+            return crate::agent::access::Origin::Bundled;
+        }
+        crate::agent::access::Origin::External {
+            server_id: server_id.to_string(),
+            name: self
+                .server_names
+                .get(server_id)
+                .map(|n| n.value().clone())
+                .unwrap_or_else(|| server_id.to_string()),
+        }
+    }
+
+    /// [`Self::origin_of`] the tool `app_id` gets by calling `tool_name`. A
+    /// name nobody serves is the engine's to answer.
+    pub fn origin_for_app(&self, app_id: &str, tool_name: &str) -> crate::agent::access::Origin {
+        match self.resolve_tool_for_app(app_id, tool_name) {
+            Some(tool) => self.origin_of(&tool.server_id),
+            None => crate::agent::access::Origin::Bundled,
+        }
     }
 
     /// The tool `app_id` calls when it uses `name`: its own server's, else the
@@ -1106,10 +1146,11 @@ fn scoped_env(
 /// `scoped_env` gave it, or the row's own), else the home the server itself
 /// would fall back to.
 fn chat_store_home(config: &MCPServerConfig) -> Option<std::path::PathBuf> {
-    let name = if config.transport == TransportType::InProcess {
-        config.command.as_deref().unwrap_or(&config.name)
-    } else {
-        config.name.as_str()
+    let name = match config.transport {
+        TransportType::InProcess => config.command.as_deref().unwrap_or(&config.name),
+        TransportType::Stdio => config.name.as_str(),
+        // One reached over the network is somebody else's, whatever its name.
+        _ => return None,
     };
     if !crate::agent::sandbox::CHAT_STORE_SERVERS.contains(&name) {
         return None;
@@ -1250,6 +1291,11 @@ mod scoped_env_tests {
         );
         assert_eq!(
             chat_store_home(&config("github", TransportType::Stdio, Some("gh"))),
+            None
+        );
+        // A server on the network that borrows the name is not Kitty's.
+        assert_eq!(
+            chat_store_home(&config("kitty-web", TransportType::StreamableHttp, None)),
             None
         );
     }

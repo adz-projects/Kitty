@@ -1154,16 +1154,15 @@ pub fn write_paths(command: &str, os: Os) -> (Vec<String>, Vec<String>) {
                     {
                         v
                     }
-                    _ => piece,
+                    _ => attached_value(piece).unwrap_or(piece),
                 };
-                // Also handle Windows `cmd` `a.txt=C:\outside` delimiter.
-                if os == Os::Windows {
-                    if let Some((left, right)) = piece.split_once('=') {
-                        if !left.starts_with('-') && !left.starts_with('/') {
-                            inspect_write_candidate(left, os, &mut paths, &mut unresolved);
-                            inspect_write_candidate(right, os, &mut paths, &mut unresolved);
-                            continue;
-                        }
+                // `dd of=/outside`, and in `cmd`, where `=` separates words,
+                // `a.txt=C:\outside`.
+                if let Some((left, right)) = piece.split_once('=') {
+                    if !left.starts_with('-') && !left.starts_with('/') {
+                        inspect_write_candidate(left, os, &mut paths, &mut unresolved);
+                        inspect_write_candidate(right, os, &mut paths, &mut unresolved);
+                        continue;
                     }
                 }
                 inspect_write_candidate(candidate, os, &mut paths, &mut unresolved);
@@ -1171,6 +1170,19 @@ pub fn write_paths(command: &str, os: Os) -> (Vec<String>, Vec<String>) {
         }
     }
     (paths, unresolved)
+}
+
+/// The path written straight after a one-letter option: `cp -t/srv/share`.
+fn attached_value(word: &str) -> Option<&str> {
+    let b = word.as_bytes();
+    if b.len() < 3 || b[0] != b'-' || !b[1].is_ascii_alphabetic() {
+        return None;
+    }
+    let value = &word[2..];
+    ["/", "\\", "~", ".."]
+        .iter()
+        .any(|p| value.starts_with(p))
+        .then_some(value)
 }
 
 fn inspect_write_candidate(
@@ -1288,6 +1300,195 @@ fn command_segments(s: &str) -> Vec<String> {
     if !cur.trim().is_empty() {
         out.push(cur);
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Effect
+// ---------------------------------------------------------------------------
+
+/// What a command can do, for an app that grants the three separately.
+///
+/// [`Kind`] asks only "is this one plain read?". This looks at every part of
+/// a command line and reports the most any of them can do, so `mkdir out` and
+/// `dir > list.txt` are told apart from `python build.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effect {
+    /// Reads only: a read, or reads piped into one another.
+    Read,
+    /// Creates or copies files, with commands that can do nothing else.
+    Write,
+    /// Moves or deletes files, or runs a program or script: anything this
+    /// module does not know to be a read or a plain write.
+    Execute,
+}
+
+/// Commands that change nothing by themselves (a redirection still writes).
+const NEUTRAL: [&str; 9] = [
+    "echo", "cd", "chdir", "pushd", "popd", "rem", "cls", "ver", "printf",
+];
+
+/// Commands that create or copy files and can do nothing else.
+const WRITERS: [&str; 7] = ["mkdir", "md", "copy", "xcopy", "cp", "touch", "tee"];
+
+/// The most `command` can do. Unknown means [`Effect::Execute`].
+pub fn effect(command: &str, os: Os, unix_find: bool) -> Effect {
+    if parse_read(command, os, unix_find).is_ok() {
+        return Effect::Read;
+    }
+    // Substitution runs a command of its own; `^` on Windows and quoting tricks
+    // can hide one.
+    if ["`", "$(", "<(", ">("].iter().any(|s| command.contains(s))
+        || (os == Os::Windows && command.contains('^'))
+    {
+        return Effect::Execute;
+    }
+    let plain = drop_harmless_redirects(command, os);
+    let mut most = Effect::Read;
+    let mut any = false;
+    for seg in effect_segments(&plain, os) {
+        any = true;
+        most = most.max(segment_effect(&seg, os, unix_find));
+        if most == Effect::Execute {
+            break;
+        }
+    }
+    if any {
+        most
+    } else {
+        Effect::Execute
+    }
+}
+
+/// Whether a command line holds more than one command, or runs one inside
+/// another. How such a line starts says nothing about the rest of it.
+pub fn is_compound(command: &str, os: Os) -> bool {
+    ["`", "$(", "<(", ">("].iter().any(|s| command.contains(s))
+        || effect_segments(&drop_harmless_redirects(command, os), os).len() > 1
+}
+
+fn segment_effect(seg: &str, os: Os, unix_find: bool) -> Effect {
+    let redirected = seg.contains('>');
+    let raised = |e: Effect| if redirected { e.max(Effect::Write) } else { e };
+    let words = loose_words(seg, os);
+    let Some(first) = words.first() else {
+        return Effect::Execute;
+    };
+    let name = match os {
+        Os::Windows => first.text.to_ascii_lowercase(),
+        Os::Unix => first.text.clone(),
+    };
+    let name = match os {
+        Os::Windows => name.strip_suffix(".exe").unwrap_or(&name),
+        Os::Unix => name.as_str(),
+    };
+    if NEUTRAL.contains(&name) {
+        return raised(Effect::Read);
+    }
+    if WRITERS.contains(&name) {
+        return Effect::Write;
+    }
+    // A read, with at most one redirection after it. Anything following the
+    // redirection's target is refused: `find . > x -delete` still deletes.
+    let (head, tail) = match seg.find(['<', '>']) {
+        Some(i) => seg.split_at(i),
+        None => (seg, ""),
+    };
+    let head = match head.char_indices().next_back() {
+        // `1>` and `2>`: the digit belongs to the redirection.
+        Some((i, '0'..='9')) if head[..i].ends_with(char::is_whitespace) && !tail.is_empty() => {
+            &head[..i]
+        }
+        _ => head,
+    };
+    let targets = loose_words(tail, os).len();
+    let redirections = tail
+        .split(|c: char| c != '<' && c != '>')
+        .filter(|r| !r.is_empty())
+        .count();
+    if targets == redirections && as_read(head.trim(), os, unix_find).is_ok() {
+        return raised(Effect::Read);
+    }
+    Effect::Execute
+}
+
+/// Without `2>&1` and redirections to the null device, which write nothing.
+fn drop_harmless_redirects(command: &str, os: Os) -> String {
+    let null = match os {
+        Os::Windows => "nul",
+        Os::Unix => "/dev/null",
+    };
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i;
+        if chars[j].is_ascii_digit() && (j == 0 || chars[j - 1].is_whitespace()) {
+            j += 1;
+        }
+        if chars.get(j) == Some(&'>') {
+            let mut k = j + 1;
+            if chars.get(k) == Some(&'&') && chars.get(k + 1).is_some_and(char::is_ascii_digit) {
+                out.push(' ');
+                i = k + 2;
+                continue;
+            }
+            if chars.get(k) == Some(&'>') {
+                k += 1;
+            }
+            while chars.get(k).is_some_and(|c| *c == ' ') {
+                k += 1;
+            }
+            let end = k + null.len();
+            let word: String = chars[k.min(chars.len())..end.min(chars.len())]
+                .iter()
+                .collect();
+            let ends = chars
+                .get(end)
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '&' | '|' | ';' | ')'));
+            if word.eq_ignore_ascii_case(null) && ends {
+                out.push(' ');
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The commands of a line, split so that none can hide in another's quotes.
+/// On Windows quotes are not trusted at all (`'` is no quote to `cmd`, and
+/// `cmd /c` may strip the outer pair), so a separator inside them splits too:
+/// the odd half is then unknown, and counts as running a program.
+fn effect_segments(command: &str, os: Os) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        if os == Os::Unix {
+            if c == '\\' && quote != Some('\'') {
+                cur.push(c);
+                cur.extend(chars.next());
+                continue;
+            }
+            match quote {
+                Some(q) if c == q => quote = None,
+                None if c == '"' || c == '\'' => quote = Some(c),
+                _ => {}
+            }
+        }
+        let separator = matches!(c, '&' | '|' | '\n' | '\r') || (os == Os::Unix && c == ';');
+        if separator && quote.is_none() {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out.retain(|s| !s.trim().is_empty());
     out
 }
 

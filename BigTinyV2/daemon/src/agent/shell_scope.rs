@@ -173,6 +173,22 @@ pub fn judge(args: &Value, scope: &Scope) -> Judgement {
     primary
 }
 
+/// What the call's command can do (`shell_policy::effect`). A command judged a
+/// read is one, whichever `find` it means here.
+pub fn effect(args: &Value, judgement: &Judgement) -> shell_policy::Effect {
+    if judgement.kind == Kind::Read {
+        return shell_policy::Effect::Read;
+    }
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+    // Windows' `find` and Git's differ in what they can do; the one that can
+    // do more decides, as in `judge`.
+    [*UNIX_FIND, !*UNIX_FIND]
+        .into_iter()
+        .map(|unix| shell_policy::effect(command, Os::current(), unix))
+        .max()
+        .unwrap_or(shell_policy::Effect::Execute)
+}
+
 fn is_windows_find_switch_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let tail = lower

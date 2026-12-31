@@ -510,6 +510,11 @@ pub async fn update_config(
     let result = sessions::update_metadata_with(&state.db, &id, move |mut merged| {
         if let Some(obj) = merged.as_object_mut() {
             for (k, v) in &patch_obj {
+                // The engine's own: what the session that started this one
+                // could do. A client may read it, not lift it.
+                if k == crate::agent::access::META_CEILING {
+                    continue;
+                }
                 // These accumulate rather than replace: both feed the session's
                 // approval-free read set (see `sandbox::allowed_dirs_for_session`),
                 // and adding a *new* grant must not silently revoke an earlier
@@ -735,6 +740,8 @@ pub async fn fork_session(
                 // session and are meaningless after copying rows into a fork.
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.remove(crate::plan::META_PLAN);
+                    // Full access was given to that chat, not to this one.
+                    obj.remove(crate::agent::access::META_FULL);
                     obj.remove(crate::agent::context::builder::META_MASKED_THROUGH_ROWID);
                     obj.remove(crate::agent::context::builder::META_MASKED_THROUGH_BUDGET);
                 }
@@ -765,8 +772,8 @@ pub async fn fork_session(
         let res = sqlx::query(
             r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
                                     reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks,
-                                    tool_failed)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                                    tool_failed, no_learn)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&new_msg_id)
         .bind(&new_id)
@@ -785,6 +792,7 @@ pub async fn fork_session(
         .bind(&row.memory_trace)
         .bind(&row.reasoning_blocks)
         .bind(row.tool_failed)
+        .bind(row.no_learn)
         .execute(&mut *tx)
         .await;
         match res {
@@ -922,9 +930,16 @@ pub async fn approve_action(
     // of it) — the shared hitl mutex is held only for the in-memory mutation,
     // never across a storage round-trip, so a single approval can't serialize
     // every concurrent tool call's HITL check behind a DB write.
-    let (decision, rule_to_persist) = {
+    let (decision, rule_to_persist, scope) = {
         let mut hitl = state.agent.hitl().lock().await;
-        hitl.record_decision(&body.action_id, &body.decision, body.message.as_deref())
+        let scope = hitl
+            .get_pending_approvals(&id)
+            .into_iter()
+            .find(|p| p.action_id == body.action_id)
+            .and_then(|p| p.scope.clone());
+        let (decision, rule) =
+            hitl.record_decision(&body.action_id, &body.decision, body.message.as_deref());
+        (decision, rule, scope)
     };
     state.agent.resolve_approval(&body.action_id);
     if let Some(tool_name) = rule_to_persist {
@@ -935,6 +950,7 @@ pub async fn approve_action(
             &tool_name,
             args_pattern,
             "always_allow",
+            scope.as_deref(),
         )
         .await
         {

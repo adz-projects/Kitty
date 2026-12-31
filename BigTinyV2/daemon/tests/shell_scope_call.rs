@@ -30,7 +30,11 @@ async fn test_pool() -> SqlitePool {
     pool
 }
 
-fn orchestrator_on(pool: &SqlitePool, url: &str) -> Arc<Orchestrator> {
+fn agent_on(
+    pool: &SqlitePool,
+    url: &str,
+    access: Option<bigtiny2_protocol::AccessPolicy>,
+) -> (Arc<Agent>, Arc<ProviderRouter>) {
     let config = BigTinyConfig::default();
     let router = Arc::new(ProviderRouter::new(config.cache.clone()));
     router.register_openai(
@@ -39,6 +43,7 @@ fn orchestrator_on(pool: &SqlitePool, url: &str) -> Arc<Orchestrator> {
             provider_type: "openai".into(),
             base_url: url.to_string(),
             model: "gpt-test".into(),
+            access,
             ..Default::default()
         },
     );
@@ -63,6 +68,11 @@ fn orchestrator_on(pool: &SqlitePool, url: &str) -> Arc<Orchestrator> {
         bigtiny2::plugins::test_plugin_host(pool),
         bigtiny2::plugins::test_memorabilia_host(pool),
     ));
+    (agent, router)
+}
+
+fn orchestrator_on(pool: &SqlitePool, url: &str) -> Arc<Orchestrator> {
+    let (agent, router) = agent_on(pool, url, None);
     let orchestrator = Arc::new(Orchestrator::new(pool.clone(), 3, 0.25, vec![], 60));
     orchestrator.attach(&agent);
     orchestrator.attach_router(router);
@@ -93,6 +103,27 @@ fn calls_sse() -> String {
         call(1, "lean_shell_ro", json!({"command": "copy a.txt b.txt"})),
         call(2, "lean_shell", json!({"command": LIST, "cwd": OUTSIDE})),
     ];
+    calls_body(calls)
+}
+
+fn calls_with(shell: &[Value]) -> String {
+    calls_body(
+        shell
+            .iter()
+            .enumerate()
+            .map(|(i, args)| {
+                json!({
+                    "index": i,
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": "lean_shell", "arguments": args.to_string()},
+                })
+            })
+            .collect(),
+    )
+}
+
+fn calls_body(calls: Vec<Value>) -> String {
     let delta = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": calls}, "finish_reason": null}]});
     let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
     format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
@@ -189,4 +220,100 @@ async fn a_read_only_grant_refuses_writes_and_a_read_outside_needs_a_person() {
         "{}",
         results[2]
     );
+}
+
+/// A provider set to ask before running anything, with memory off. The
+/// question about a security-sensitive command covers that command alone,
+/// where another's may be answered for good; and what was said is marked, as
+/// it is saved, not to be learned from, though the turn is then stopped.
+#[tokio::test]
+async fn a_sensitive_command_is_asked_about_each_time_and_the_turn_is_kept_out_of_memory() {
+    let pool = test_pool().await;
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/v1/chat/completions")
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body(calls_with(&[
+            json!({"command": "shutdown /s"}),
+            json!({"command": "python build.py"}),
+        ]))
+        .create_async()
+        .await;
+    let chat = tempfile::tempdir().unwrap();
+    let policy = bigtiny2_protocol::AccessPolicy::from_value(&json!({
+        "levels": {"change_files": "ask", "memory": "off"}, "scope": "p",
+    }));
+    let (agent, _router) = agent_on(&pool, &server.url(), policy);
+    agent
+        .approval_policies()
+        .set(
+            APP,
+            Some(bigtiny2::agent::approval_policy::ApprovalPolicyConfig {
+                auto_allow: true,
+                shell_sensitive_pattern: Some("shutdown".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let dir = chat.path().to_string_lossy().replace('\\', "/");
+    sessions::update_session_config(
+        &pool,
+        "parent",
+        &json!({"chat_dir": dir, "cwd": dir, "provider": "mock"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            agent
+                .run_turn_observed(
+                    "parent",
+                    "build it",
+                    bigtiny2::provider::queue::Priority::Interactive,
+                    Some(tx),
+                )
+                .await
+        })
+    };
+    let mut pauses = std::collections::HashMap::new();
+    while pauses.len() < 2 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
+            .await
+            .expect("both calls pause")
+            .expect("the turn is still running");
+        if event.event_type == bigtiny2_protocol::events::SSEEventType::HitlPause {
+            let command = event.tool_args.as_ref().unwrap()["command"].to_string();
+            pauses.insert(command, event);
+        }
+    }
+    agent.cancel("parent").await;
+    let _ = turn.await;
+
+    let shutdown = &pauses["\"shutdown /s\""];
+    assert!(shutdown.escalated);
+    assert!(
+        shutdown
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("security-sensitive"),
+        "{:?}",
+        shutdown.reason
+    );
+    let build = &pauses["\"python build.py\""];
+    assert!(!build.escalated, "its answer may be kept");
+    assert_eq!(build.access.as_deref(), Some("change_files"));
+
+    let marks: Vec<(String, bool)> =
+        sqlx::query_as("SELECT role, no_learn FROM messages WHERE session_id = 'parent'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(marks.iter().any(|(role, _)| role == "user"), "{marks:?}");
+    assert!(marks.iter().all(|(_, no_learn)| *no_learn), "{marks:?}");
 }

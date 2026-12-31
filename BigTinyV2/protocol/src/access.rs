@@ -1,0 +1,213 @@
+//! What a provider's model may do with an app's tools: one level per
+//! capability, set by the app on the provider row (`config.access`).
+//!
+//! The list of capabilities is open. A policy maps capability ids to levels,
+//! so a new one is a new id: an app that has not heard of it does not set it,
+//! and the engine then applies the rules it had before the capability existed
+//! ([`AccessPolicy::level`] answers `None`). An id the engine does not know is
+//! kept and ignored. A provider row with no policy at all is not limited.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Reading files outside the chat's folder and its attachments, including
+/// with a read-only shell command.
+pub const READ_FILES: &str = "read_files";
+/// Creating or changing files outside the chat's folder.
+pub const WRITE_FILES: &str = "write_files";
+/// Moving or deleting files and running programs or scripts, inside the
+/// chat's folder too.
+pub const CHANGE_FILES: &str = "change_files";
+/// Handing work to specialists.
+pub const SPECIALISTS: &str = "specialists";
+/// Remembering and recalling, both the tools and the automatic recall.
+pub const MEMORY: &str = "memory";
+/// Working in a folder other than the chat's own.
+pub const WORKING_FOLDER: &str = "working_folder";
+
+/// Every capability the engine enforces by id. MCP servers are governed one
+/// by one ([`AccessPolicy::server_level`]), not here.
+pub const CAPABILITIES: [&str; 6] = [
+    READ_FILES,
+    WRITE_FILES,
+    CHANGE_FILES,
+    SPECIALISTS,
+    MEMORY,
+    WORKING_FOLDER,
+];
+
+/// How far a capability is granted. Ordered from least to most, so the
+/// stricter of two is the smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Off,
+    /// A person agrees each time. In a run with nobody to ask, the same as off.
+    Ask,
+    On,
+}
+
+/// One provider's limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessPolicy {
+    /// Capability id to level.
+    #[serde(default)]
+    pub levels: BTreeMap<String, Level>,
+    /// External MCP servers, by server id.
+    #[serde(default)]
+    pub servers: BTreeMap<String, Level>,
+    /// An external MCP server not named in `servers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers_default: Option<Level>,
+    /// Whose saved "always allow" answers count here: an opaque id the app
+    /// chooses, the same for every row that shares one set of answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+fn stricter(a: Option<Level>, b: Option<Level>) -> Option<Level> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+impl AccessPolicy {
+    /// Everything at `level`, any MCP server included.
+    pub fn uniform(level: Level) -> Self {
+        Self {
+            levels: CAPABILITIES
+                .iter()
+                .map(|c| (c.to_string(), level))
+                .collect(),
+            servers: BTreeMap::new(),
+            servers_default: Some(level),
+            scope: None,
+        }
+    }
+
+    /// A policy as an app sent it. One that cannot be read grants nothing:
+    /// a limit the engine does not understand must not become no limit.
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        Some(serde_json::from_value(value.clone()).unwrap_or_else(|_| Self::uniform(Level::Off)))
+    }
+
+    /// The level of `capability`, or `None` when the policy does not say.
+    pub fn level(&self, capability: &str) -> Option<Level> {
+        self.levels.get(capability).copied()
+    }
+
+    /// The level of an external MCP server, or `None` when the policy does
+    /// not say.
+    pub fn server_level(&self, server_id: &str) -> Option<Level> {
+        self.servers
+            .get(server_id)
+            .copied()
+            .or(self.servers_default)
+    }
+
+    /// Whether an on/off capability is switched off. "Ask" has no meaning for
+    /// one, and counts as off.
+    pub fn is_off(&self, capability: &str) -> bool {
+        self.level(capability).is_some_and(|l| l != Level::On)
+    }
+
+    /// What both policies allow. The scope is `self`'s.
+    pub fn stricter(&self, other: &Self) -> Self {
+        let merge = |a: &BTreeMap<String, Level>, b: &BTreeMap<String, Level>| {
+            let mut out = a.clone();
+            for (k, v) in b {
+                out.entry(k.clone())
+                    .and_modify(|l| *l = (*l).min(*v))
+                    .or_insert(*v);
+            }
+            out
+        };
+        // A server named by one side only is under the other side's default.
+        let mut servers = BTreeMap::new();
+        for id in self.servers.keys().chain(other.servers.keys()) {
+            if let Some(l) = stricter(self.server_level(id), other.server_level(id)) {
+                servers.insert(id.clone(), l);
+            }
+        }
+        Self {
+            levels: merge(&self.levels, &other.levels),
+            servers,
+            servers_default: stricter(self.servers_default, other.servers_default),
+            scope: self.scope.clone().or_else(|| other.scope.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_capability_the_policy_does_not_name_is_not_governed() {
+        let p = AccessPolicy::from_value(&json!({"levels": {"read_files": "ask"}})).unwrap();
+        assert_eq!(p.level(READ_FILES), Some(Level::Ask));
+        assert_eq!(p.level(WRITE_FILES), None);
+        assert!(!p.is_off(MEMORY));
+    }
+
+    #[test]
+    fn a_capability_the_engine_does_not_know_is_kept() {
+        let v = json!({"levels": {"teleport": "off"}, "servers": {}});
+        let p = AccessPolicy::from_value(&v).unwrap();
+        assert_eq!(p.level("teleport"), Some(Level::Off));
+        assert_eq!(serde_json::to_value(&p).unwrap(), v);
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_grants_nothing() {
+        let p = AccessPolicy::from_value(&json!({"levels": {"read_files": "sometimes"}})).unwrap();
+        for c in CAPABILITIES {
+            assert_eq!(p.level(c), Some(Level::Off), "{c}");
+        }
+        assert_eq!(p.server_level("any"), Some(Level::Off));
+        assert!(AccessPolicy::from_value(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn two_policies_allow_only_what_both_do() {
+        let a = AccessPolicy::from_value(&json!({
+            "levels": {"read_files": "on", "write_files": "ask"},
+            "servers": {"s1": "on"}, "servers_default": "on", "scope": "a",
+        }))
+        .unwrap();
+        let b = AccessPolicy::from_value(&json!({
+            "levels": {"read_files": "ask", "memory": "off"},
+            "servers": {"s2": "ask"}, "servers_default": "off", "scope": "b",
+        }))
+        .unwrap();
+        let m = a.stricter(&b);
+        assert_eq!(m.level(READ_FILES), Some(Level::Ask));
+        assert_eq!(m.level(WRITE_FILES), Some(Level::Ask));
+        assert_eq!(m.level(MEMORY), Some(Level::Off));
+        // `s1` is on for a, but b allows only the servers it names.
+        assert_eq!(m.server_level("s1"), Some(Level::Off));
+        assert_eq!(m.server_level("s2"), Some(Level::Ask));
+        assert_eq!(m.server_level("s3"), Some(Level::Off));
+        assert_eq!(m.scope.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn full_access_changes_nothing_it_is_merged_with() {
+        let a = AccessPolicy::from_value(&json!({
+            "levels": {"read_files": "ask", "memory": "off"},
+            "servers": {"s": "ask"}, "servers_default": "off",
+        }))
+        .unwrap();
+        let m = AccessPolicy::uniform(Level::On).stricter(&a);
+        assert_eq!(m.level(READ_FILES), Some(Level::Ask));
+        assert!(m.is_off(MEMORY));
+        assert_eq!(m.server_level("s"), Some(Level::Ask));
+        assert_eq!(m.server_level("t"), Some(Level::Off));
+    }
+}

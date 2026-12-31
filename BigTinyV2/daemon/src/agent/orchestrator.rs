@@ -598,6 +598,38 @@ impl Orchestrator {
                 meta[key] = v.clone();
             }
         }
+        // A delegate may do no more than the chat that asked for it, on top of
+        // what its own provider allows (`agent::access`).
+        let parent_policy = match self.router.get() {
+            Some(router) => {
+                let default = crate::storage::apps::get_app(&self.db, &app_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.default_provider_id);
+                router
+                    .resolve_provider_for_app(
+                        &app_id,
+                        parent_provider.as_deref(),
+                        default.as_deref(),
+                    )
+                    .ok()
+                    .and_then(|p| router.access(&p))
+            }
+            None => None,
+        };
+        if let Some(ceiling) = crate::agent::access::for_session(&parent_meta, parent_policy) {
+            // The saved "always allow" answers are the delegate's own
+            // provider's, not the parent's.
+            let ceiling = bigtiny2_protocol::AccessPolicy {
+                scope: None,
+                ..ceiling
+            };
+            if ceiling.is_off(bigtiny2_protocol::access::WORKING_FOLDER) {
+                crate::agent::access::apply_to_session(&ceiling, &mut meta);
+            }
+            meta[crate::agent::access::META_CEILING] = json!(ceiling);
+        }
         // And the parent's chat folder for downloads, saved searches and the
         // scratchpad, so what a delegate fetched is there for the chat.
         crate::agent::sandbox::inherit_tool_scope(&parent_meta, &spec.parent_session_id, &mut meta);

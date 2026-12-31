@@ -362,6 +362,61 @@ creator** — a row every app routes through is not one client's to repoint.
 
 `PATCH /api/providers/{id}`, `DELETE`, `POST /{id}/test`, `GET /{id}/models`.
 
+**What a provider's model may do** (`config.access`, optional). Without it a
+provider is not limited, and everything works as it did before 3.1.6:
+
+```json
+{"access": {
+  "levels": {"read_files": "ask", "write_files": "off", "change_files": "off",
+             "specialists": "off", "memory": "off", "working_folder": "off"},
+  "servers": {"<mcp server id>": "ask"}, "servers_default": "off",
+  "scope": "openrouter-1"}}
+```
+
+A level is `on`, `ask` or `off`. `read_files` and `write_files` are about
+files outside the session's folders, with the file tools or the shell;
+`change_files` is moving, deleting and running programs, inside them too
+(`execute_math_python`, in its sandbox, needs nothing). `memory` off also
+stops automatic recall and learning. `working_folder` off keeps a session to
+its own `chat_dir`. `servers` covers the MCP servers the app added, by id;
+its bundled ones are governed by the capabilities. A capability that is
+absent keeps the older rules, and an unknown one is ignored. `memory` and
+`working_folder` are on or off only: `ask` counts as off for them.
+
+What is said while `memory` is off is marked in the database as each message
+is saved, a cartridge run's included, and never learned from later, even if
+the turn is stopped or the chat moves to a provider with memory on.
+
+- **off**: the tools are left out of the list, and a call is refused with what
+  to do instead.
+- **ask**: the call pauses. Its `hitl_pause` event and its pending approval
+  carry `access` (the capability, or `server:<id>`): a client must put it to
+  the user. In a run nobody attends, a specialist's included, ask means off.
+- **on**: the call runs. A protected folder, a path that cannot be known
+  before the command runs, a command matching `shell_sensitive_pattern` or
+  flagged by the shell screen, and the always-ask tools still pause. So does
+  an MCP server's call that names a path outside the session's folders, unless
+  `read_files` and `write_files` are both on.
+
+A command matching `shell_sensitive_pattern` is asked about each time
+(`escalated`), whichever level led to the question.
+
+An `always_allow` answer to such a pause is saved for the provider's `scope`
+(its own id when absent; an app gives the same one to rows that are one
+service) and never overrides `off`; a rule from before, or without a scope,
+does not answer an `ask`. A specialist gets the stricter of its own provider's
+levels and the calling session's (`access_ceiling` in its metadata, written by
+the engine; a config PATCH that names it is ignored there). A turn does not
+fail over to a provider with other limits, nor change to one when the health of
+its own changes under way.
+
+A file outside the folders that a call was allowed is opened to the tool
+servers for that call alone, and only that path.
+
+`access_full: true` in a session's metadata (`PATCH /api/chat/{id}/config`)
+sets every level to `on` for that session alone. An app sets it only when the
+user asks for it; a fork starts without it.
+
 ## MCP servers
 
 Same model: `GET|POST /api/mcp/servers`, `PATCH|DELETE /{id}`,

@@ -174,6 +174,48 @@ pub fn publish_session(data_dir: &Path, app_id: &str, session_id: &str, dirs: &[
     }
 }
 
+/// Paths the tool servers may reach while one call runs. Dropping it takes
+/// them back, however the call ends.
+pub struct Admitted {
+    data_dir: PathBuf,
+    app_id: String,
+    slot: String,
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        publish_session(&self.data_dir, &self.app_id, &self.slot, &[]);
+    }
+}
+
+/// Let the tool servers reach `paths` for one call the engine has just allowed
+/// outside the session's folders (`agent::access`), without which they would
+/// refuse a file on another drive that the user agreed to. `call` names it
+/// among the app's. `None` when no path is one to grant.
+///
+/// Exactly the paths named: one that does not exist yet is granted as itself,
+/// not as the folder it would be in, which can be a whole drive.
+pub fn admit(data_dir: &Path, app_id: &str, call: &str, paths: &[String]) -> Option<Admitted> {
+    if data_dir.as_os_str().is_empty() || app_id.is_empty() {
+        return None;
+    }
+    let real: Vec<String> = paths
+        .iter()
+        .filter(|p| Path::new(p).is_absolute())
+        .map(|p| crate::agent::sandbox::real_path(p))
+        .collect();
+    if real.is_empty() {
+        return None;
+    }
+    let admitted = Admitted {
+        data_dir: data_dir.to_path_buf(),
+        app_id: app_id.to_string(),
+        slot: format!("{call}+outside"),
+    };
+    publish_session(data_dir, app_id, &admitted.slot, &real);
+    Some(admitted)
+}
+
 /// Legacy single-slot wrapper (tests / callers without a session id).
 pub fn publish(data_dir: &Path, app_id: &str, dirs: &[String]) {
     publish_session(data_dir, app_id, "", dirs);
@@ -326,6 +368,48 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A path allowed outside a session's folders is granted beside them, as
+    /// itself, until its call is over.
+    #[test]
+    fn an_admitted_path_is_granted_for_its_call_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let real = |p: &Path| crate::agent::sandbox::real_path(&text(p));
+        let granted = || -> Vec<String> {
+            let mut all: Vec<String> = serde_json::from_str(
+                &std::fs::read_to_string(grants_file(tmp.path(), "app1")).unwrap(),
+            )
+            .unwrap();
+            all.sort();
+            all
+        };
+        let file = other.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let missing = other.path().join("new").join("b.txt");
+        publish_session(tmp.path(), "app1", "s", &["/a".into()]);
+
+        let one = admit(
+            tmp.path(),
+            "app1",
+            "s+1",
+            &[text(&file), "relative.txt".into()],
+        );
+        let two = admit(tmp.path(), "app1", "s+2", &[text(&missing)]);
+        let mut want = vec!["/a".to_string(), real(&file), real(&missing)];
+        want.sort();
+        assert_eq!(granted(), want);
+        assert!(!granted().contains(&real(other.path())));
+
+        drop(one);
+        let mut want = vec!["/a".to_string(), real(&missing)];
+        want.sort();
+        assert_eq!(granted(), want, "the other call is still running");
+        drop(two);
+        assert_eq!(granted(), vec!["/a".to_string()]);
+        assert!(admit(tmp.path(), "app1", "s+3", &["relative.txt".into()]).is_none());
     }
 
     #[test]

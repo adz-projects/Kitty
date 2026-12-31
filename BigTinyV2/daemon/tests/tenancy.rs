@@ -2032,7 +2032,7 @@ async fn an_approval_granted_by_one_app_does_not_bind_another() {
     use bigtiny2::storage::hitl_rules;
 
     let state = test_state().await;
-    hitl_rules::upsert_rule(&state.db, APP_A, "shell.exec", None, "always_allow")
+    hitl_rules::upsert_rule(&state.db, APP_A, "shell.exec", None, "always_allow", None)
         .await
         .unwrap();
 
@@ -2155,7 +2155,7 @@ async fn no_table_that_requires_an_owner_holds_an_unowned_row() {
     schedules::create_schedule(&state.db, "s1", "S", "0 0 * * *", "do a thing", 1, APP_A)
         .await
         .unwrap();
-    hitl_rules::upsert_rule(&state.db, APP_A, "shell.exec", None, "always_allow")
+    hitl_rules::upsert_rule(&state.db, APP_A, "shell.exec", None, "always_allow", None)
         .await
         .unwrap();
     // A delegate run, which is the path that used to produce ownerless rows.
@@ -2397,10 +2397,17 @@ async fn always_allow_rules_are_listed_and_revoked_per_app() {
     use bigtiny2::storage::hitl_rules;
 
     let state = test_state().await;
-    hitl_rules::upsert_rule(&state.db, APP_A, "shell", Some(r#""command":"git status"#), "always_allow")
-        .await
-        .unwrap();
-    hitl_rules::upsert_rule(&state.db, APP_B, "shell", None, "always_allow")
+    hitl_rules::upsert_rule(
+        &state.db,
+        APP_A,
+        "shell",
+        Some(r#""command":"git status"#),
+        "always_allow",
+        None,
+    )
+    .await
+    .unwrap();
+    hitl_rules::upsert_rule(&state.db, APP_B, "shell", None, "always_allow", None)
         .await
         .unwrap();
 
@@ -2984,4 +2991,38 @@ async fn an_apps_cartridges_and_runs_are_its_own() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!body["problems"].as_array().unwrap().is_empty());
+}
+
+/// What the session that started another could do is the engine's to record:
+/// an app reads it, and a config PATCH neither lifts nor rewrites it.
+#[tokio::test]
+async fn a_config_patch_leaves_the_access_ceiling_alone() {
+    let state = test_state().await;
+    let session = create_session(state.clone(), APP_A).await;
+    let ceiling = json!({"levels": {"read_files": "off"}});
+    let with_ceiling = ceiling.clone();
+    bigtiny2::storage::sessions::update_metadata_with(&state.db, &session, move |mut m| {
+        m["access_ceiling"] = with_ceiling;
+        m
+    })
+    .await
+    .unwrap();
+    for value in [json!(null), json!({"levels": {}})] {
+        let (status, _) = call_as(
+            &state,
+            APP_A,
+            Method::PATCH,
+            &format!("/api/chat/{session}/config"),
+            Some(json!({"access_ceiling": value, "cwd": "/chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = bigtiny2::storage::sessions::get_session(&state.db, &session)
+            .await
+            .unwrap()
+            .unwrap();
+        let meta: Value = serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["access_ceiling"], ceiling);
+        assert_eq!(meta["cwd"], "/chat");
+    }
 }

@@ -89,6 +89,11 @@ pub struct MessageRow {
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_failed: Option<bool>,
+    /// Said while the app had memory off for the model: the learn pass leaves
+    /// it out (`adaptive_pathway::learn::host`). Never sent to a client.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing)]
+    pub no_learn: bool,
 }
 
 /// SQLITE_BUSY (code 5) surfaces as `database is locked` / `database table
@@ -174,8 +179,8 @@ async fn save_messages_once(
             sqlx::query(
                 r#"INSERT INTO messages (id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format,
                                         reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks,
-                                        tool_failed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
+                                        tool_failed, no_learn)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#
             )
             .bind(&msg.id)
             // Bind the *function parameter*, not `msg.session_id`: the dedupe
@@ -197,6 +202,7 @@ async fn save_messages_once(
             .bind(&msg.memory_trace)
             .bind(&msg.reasoning_blocks)
             .bind(msg.tool_failed)
+            .bind(msg.no_learn)
             .execute(&mut *tx)
             .await?;
             inserted_this_batch.insert(msg.id.clone());
@@ -212,7 +218,7 @@ pub async fn get_messages_by_session(
 ) -> Result<Vec<MessageRow>, StorageError> {
     let rows = sqlx::query_as::<_, MessageRow>(
         r#"SELECT rowid, id, session_id, role, content, tool_calls, tool_call_id, token_count, content_format, created_at,
-                  reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks, tool_failed
+                  reasoning, provider_id, model, memory_block, memory_trace, reasoning_blocks, tool_failed, no_learn
            FROM messages WHERE session_id = ? ORDER BY rowid ASC"#
     )
     .bind(session_id)
@@ -402,6 +408,7 @@ mod tests {
             memory_trace: None,
             reasoning_blocks: None,
             tool_failed: None,
+            no_learn: false,
         }
     }
 

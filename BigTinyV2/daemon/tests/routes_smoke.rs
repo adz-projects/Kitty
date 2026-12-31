@@ -721,6 +721,11 @@ async fn fork_remaps_the_compaction_boundary_to_the_new_sessions_own_rowids() {
             .await
             .unwrap();
     }
+    sqlx::query("UPDATE messages SET no_learn = 1 WHERE session_id = ? AND content = 'msg2'")
+        .bind(&session_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     let boundary_rowid: i64 =
         sqlx::query_scalar("SELECT rowid FROM messages WHERE session_id = ? AND content = 'msg2'")
             .bind(&session_id)
@@ -777,6 +782,15 @@ async fn fork_remaps_the_compaction_boundary_to_the_new_sessions_own_rowids() {
             .await
             .unwrap();
     assert_eq!(memory_slots.as_deref(), Some("a summary of msg1"));
+
+    // What was said with memory off stays out of memory in the copy too.
+    let unlearnable: Vec<String> =
+        sqlx::query_scalar("SELECT content FROM messages WHERE session_id = ? AND no_learn = 1")
+            .bind(&new_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(unlearnable, vec!["msg2".to_string()]);
 }
 
 #[tokio::test]

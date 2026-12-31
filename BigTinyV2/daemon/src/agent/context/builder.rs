@@ -42,6 +42,8 @@ pub struct ContextBuilder {
     pool: SqlitePool,
     pub config: TokenManagementConfig,
     reserve_exchanges: i32,
+    /// Memory is off for the turn being saved (`MessageRow::no_learn`).
+    pub no_learn: bool,
 }
 
 impl ContextBuilder {
@@ -50,6 +52,7 @@ impl ContextBuilder {
             pool,
             config,
             reserve_exchanges,
+            no_learn: false,
         }
     }
 
@@ -686,6 +689,7 @@ impl ContextBuilder {
                 memory_trace: private("_memory_trace"),
                 reasoning_blocks: blocks.and_then(|b| serde_json::to_string(b).ok()),
                 tool_failed: msg.get("_tool_failed").and_then(Value::as_bool),
+                no_learn: self.no_learn,
             });
         }
 
@@ -1701,6 +1705,7 @@ mod tests {
             memory_trace: None,
             reasoning_blocks: None,
             tool_failed: None,
+            no_learn: false,
         };
         let msg = row_to_message(&row);
         assert_eq!(msg.get("role").and_then(|r| r.as_str()), Some("user"));

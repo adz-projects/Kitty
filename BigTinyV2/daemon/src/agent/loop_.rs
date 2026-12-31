@@ -290,6 +290,40 @@ fn is_specialist_tool(name: &str) -> bool {
     name == CALL_TOOL || name == AWAIT_TOOL || name == LIST_TOOL || name == DEBATE_ORDER_TOOL
 }
 
+/// Whether two providers' models may do the same, whoever's saved answers they
+/// use.
+fn same_limits(
+    a: Option<&bigtiny2_protocol::AccessPolicy>,
+    b: Option<&bigtiny2_protocol::AccessPolicy>,
+) -> bool {
+    let bare = |p: Option<&bigtiny2_protocol::AccessPolicy>| {
+        p.map(|p| bigtiny2_protocol::AccessPolicy {
+            scope: None,
+            ..p.clone()
+        })
+    };
+    bare(a) == bare(b)
+}
+
+/// The provider a turn goes on with, when the router now answers `now`: that
+/// one if its models may do what those of the provider the turn was set up for
+/// may, else the one it was set up for, whose failure is then reported as
+/// such. `None` when it was set up for none and `now` has limits nothing has
+/// applied.
+fn hold_to_start(
+    started: Option<&str>,
+    now: String,
+    access: impl Fn(&str) -> Option<bigtiny2_protocol::AccessPolicy>,
+) -> Option<String> {
+    match started {
+        Some(s) if s != now && !same_limits(access(s).as_ref(), access(&now).as_ref()) => {
+            Some(s.to_string())
+        }
+        Some(_) => Some(now),
+        None => access(&now).is_none().then_some(now),
+    }
+}
+
 /// Withhold `debate_order` from a chat that has never armed a debate.
 ///
 /// Keyed on the sticky `debate_used` flag rather than on whether *this* turn
@@ -1648,6 +1682,13 @@ pub struct AgentLoop {
     /// shell is offered for reads only (`agent::shell_scope`). Set per turn
     /// in `run_inner`, like `tool_allow`.
     shell_reads_only: bool,
+    /// What this turn's model may do with the app's tools (`agent::access`).
+    /// `None`: not limited. Set per turn in `run_inner`, and again where
+    /// `run_tool_loop` settles which provider answers.
+    access: Option<bigtiny2_protocol::AccessPolicy>,
+    /// The provider this turn's tools, folders and memory were settled for,
+    /// in `run_inner`. `None`: none was healthy then.
+    started_on: Option<String>,
     /// Where this session's shell commands may go without asking
     /// (`agent::shell_scope::session_scope`). Set per turn in `run_inner`.
     shell_scope: Option<shell_policy::Scope>,
@@ -1883,6 +1924,8 @@ impl AgentLoop {
             specialists_off: false,
             hitl_auto_reject: false,
             shell_reads_only: false,
+            access: None,
+            started_on: None,
             shell_scope: None,
             priority: crate::provider::queue::Priority::Interactive,
             app_events: None,
@@ -1932,6 +1975,37 @@ impl AgentLoop {
                     .is_some_and(|v| v.flagged),
                 None => true,
             },
+        }
+    }
+
+    /// Whether a call that needs nobody's word for its paths is also free of
+    /// what always needs it: a command the app calls sensitive, or one the
+    /// decision model's shell screen flags (asked only of one that is not a
+    /// known read, as in `auto_approved`).
+    async fn command_is_safe(
+        &self,
+        caller_app: &str,
+        args: &Value,
+        shell: Option<&shell_policy::Judgement>,
+    ) -> bool {
+        let Some(command) = crate::agent::approval_policy::ApprovalPolicy::command(args) else {
+            return true;
+        };
+        if let Some(policies) = &self.approval_policies {
+            if let Some(policy) = policies.for_app(caller_app).await {
+                if policy.is_sensitive_shell(args) {
+                    return false;
+                }
+            }
+        }
+        if shell.is_some_and(|j| j.kind == shell_policy::Kind::Read) {
+            return true;
+        }
+        match &self.decider {
+            Some(hub) => !crate::decider::shell_screen::screen(hub, caller_app, command)
+                .await
+                .is_some_and(|v| v.flagged),
+            None => true,
         }
     }
 
@@ -1999,11 +2073,40 @@ impl AgentLoop {
             }
         };
 
-        let metadata: Value = session
+        let mut metadata: Value = session
             .metadata
             .as_ref()
             .and_then(|m| serde_json::from_str(m).ok())
             .unwrap_or(json!({}));
+        // What this turn's provider lets its model do. Before anything reads
+        // the metadata: a policy takes memory, specialists or another working
+        // folder out of this turn's copy of it.
+        let resolved_provider_id = {
+            let wanted = provider_override
+                .or_else(|| metadata.get("provider").and_then(|v| v.as_str()))
+                .map(String::from);
+            self.resolve_provider(session_id, wanted.as_deref())
+                .await
+                .ok()
+        };
+        self.access = crate::agent::access::for_session(
+            &metadata,
+            resolved_provider_id
+                .as_deref()
+                .and_then(|p| self.router.access(p)),
+        );
+        if let Some(policy) = &self.access {
+            crate::agent::access::apply_to_session(policy, &mut metadata);
+        }
+        self.started_on = resolved_provider_id.clone();
+        // The learn pass also runs over chats left idle, from the messages
+        // alone: each one says whether it may be learned from, as it is saved,
+        // so a turn stopped half-way is covered too.
+        self.context.no_learn = self
+            .access
+            .as_ref()
+            .is_some_and(|p| p.is_off(bigtiny2_protocol::access::MEMORY));
+        let metadata = metadata;
 
         let persona_override = metadata.get("persona_override").and_then(|v| v.as_str());
         let effective_provider: Option<String> =
@@ -2047,6 +2150,13 @@ impl AgentLoop {
             },
             _ => (false, Vec::new()),
         };
+        // A provider with its own level for reading outside decides that
+        // instead of the app-wide setting.
+        let read_anywhere = read_anywhere
+            && !self
+                .access
+                .as_ref()
+                .is_some_and(|p| p.level(bigtiny2_protocol::access::READ_FILES).is_some());
         self.shell_scope = Some(crate::agent::shell_scope::session_scope(
             &metadata,
             &chat_stores,
@@ -2185,6 +2295,18 @@ impl AgentLoop {
         if withheld > 0 {
             tracing::debug!(session_id, withheld, "specialists are off for this chat");
         }
+        if let Some(policy) = &self.access {
+            let before = active_tools.len();
+            active_tools.retain(|t| {
+                let origin = self.mcp.origin_of(&t.server_id);
+                !crate::agent::access::withheld(policy, &t.name, &origin)
+            });
+            tracing::debug!(
+                session_id,
+                withheld = before - active_tools.len(),
+                "tools the provider's permissions switch off"
+            );
+        }
         let mut active_tools = active_tools;
 
         // The active provider's own `context_length` (Settings → Providers →
@@ -2195,12 +2317,9 @@ impl AgentLoop {
         // hint for context assembly, not the point where an unresolvable
         // provider should abort the turn — `run_tool_loop`'s own
         // `get_provider_id` call does that properly a few lines of control flow
-        // later. Resolved once and reused by the pathway-recall path-pick
-        // below, which also needs to know which provider/model is active.
-        let resolved_provider_id = self
-            .resolve_provider(session_id, effective_provider.as_deref())
-            .await
-            .ok();
+        // later. Resolved once, at the top, and reused by the pathway-recall
+        // path-pick below, which also needs to know which provider/model is
+        // active.
         if let Some(pid) = resolved_provider_id.as_deref() {
             if !self.router.takes_images(pid) {
                 active_tools.retain(|t| t.name != READ_IMAGE_TOOL);
@@ -3457,12 +3576,20 @@ impl AgentLoop {
         // put another app's user behind it.
         let turn_app_id = self.app_scope(session_id).await.0;
 
-        let mut turn_provider_id = match self
+        // Health can change between the turn's start and here, and the router
+        // then answers with another provider. The turn's tools, folders and
+        // memory were settled for the first one: it goes on with that one,
+        // unless the other's models may do exactly the same.
+        let resolved = self
             .resolve_provider(session_id, effective_provider.as_deref())
             .await
-        {
-            Ok(id) => id,
-            Err(_) => {
+            .ok()
+            .and_then(|now| {
+                hold_to_start(self.started_on.as_deref(), now, |p| self.router.access(p))
+            });
+        let mut turn_provider_id = match resolved {
+            Some(id) => id,
+            None => {
                 let _ = event_tx.send(SSEEvent {
                     event_type: SSEEventType::Error,
                     content: Some("No healthy providers available".into()),
@@ -3487,6 +3614,16 @@ impl AgentLoop {
                 ..Default::default()
             });
             return;
+        }
+        // Its permissions can have been edited since the turn started: hold
+        // the turn to both.
+        let settled =
+            crate::agent::access::for_session(metadata, self.router.access(&turn_provider_id));
+        if settled != self.access {
+            self.access = match (self.access.take(), settled) {
+                (Some(was), Some(now)) => Some(now.stricter(&was)),
+                (was, now) => now.or(was),
+            };
         }
         let mut turn_provider_model = self.model_for(
             &turn_provider_id,
@@ -4608,6 +4745,20 @@ impl AgentLoop {
                                     to = %next_id,
                                     "declining a failover onto a denylisted subagent model"
                                 );
+                            } else if next_id != provider_id
+                                && !same_limits(
+                                    self.router.access(&provider_id).as_ref(),
+                                    self.router.access(&next_id).as_ref(),
+                                )
+                            {
+                                // The turn's tools and folders were settled
+                                // for the provider it started on.
+                                tracing::info!(
+                                    session_id,
+                                    from = %provider_id,
+                                    to = %next_id,
+                                    "declining a failover onto a provider with other permissions"
+                                );
                             } else if next_id != provider_id {
                                 let _ = event_tx.send(SSEEvent {
                                     event_type: SSEEventType::ModelFailover,
@@ -4623,6 +4774,12 @@ impl AgentLoop {
                                     ..Default::default()
                                 });
                                 provider_id = next_id;
+                                // Its limits are the same, but not whose
+                                // saved answers count.
+                                let scope = self.router.access(&provider_id).and_then(|p| p.scope);
+                                if let (Some(policy), Some(scope)) = (self.access.as_mut(), scope) {
+                                    policy.scope = Some(scope);
+                                }
                                 // The pin does not follow the failover either —
                                 // same rule, and this site is the one that
                                 // switches providers *mid-turn*, so a carried
@@ -6914,6 +7071,67 @@ impl AgentLoop {
             }
         }
 
+        // Which app owns this session, resolved once for the rest of the call:
+        // it scopes the permission check, the HITL rules consulted below and
+        // the tool registry dispatched into. A primary-key lookup against a
+        // WAL database, next to a tool call that will take orders of magnitude
+        // longer.
+        //
+        // An unresolvable owner falls through to `""`, which matches no app's
+        // private rules and no app's private servers -- so such a call gets
+        // the shared pool and full approval prompts, rather than either
+        // failing outright or inheriting someone else's consent.
+        let caller_app = self.app_scope(session_id).await.0.unwrap_or_default();
+
+        // What the provider's permissions say about this call
+        // (`agent::access`). `NotGoverned`, always when the app set none,
+        // leaves every rule below as it was.
+        let outside = if self.access.is_some() {
+            crate::agent::sandbox::outside_paths(&tool_args, allowed_dirs)
+        } else {
+            Vec::new()
+        };
+        let verdict = match &self.access {
+            None => crate::agent::access::Verdict::NotGoverned,
+            Some(policy) => {
+                let os = shell_policy::Os::current();
+                let command = tool_args.get("command").and_then(Value::as_str);
+                crate::agent::access::judge(
+                    policy,
+                    &crate::agent::access::Call {
+                        tool: &tool_name,
+                        origin: &self.mcp.origin_for_app(&caller_app, &tool_name),
+                        // The shell's paths are in its judgement.
+                        outside: shell_judgement.is_none() && !outside.is_empty(),
+                        protected: self.shell_scope.as_ref().is_some_and(|scope| {
+                            crate::agent::sandbox::reaches_protected(&outside, scope)
+                        }),
+                        writes: is_write_call(&tool_name, &tool_args),
+                        shell: shell_judgement
+                            .as_ref()
+                            .map(|j| (j, crate::agent::shell_scope::effect(&tool_args, j))),
+                        compound: shell_judgement.is_some()
+                            && command.is_some_and(|c| shell_policy::is_compound(c, os)),
+                    },
+                )
+            }
+        };
+        if let crate::agent::access::Verdict::Refused { message } = &verdict {
+            let err = message.clone();
+            let _ = event_tx.send(SSEEvent {
+                event_type: SSEEventType::ToolFinish,
+                tool_name: Some(tool_name),
+                tool_result: Some(err.clone()),
+                tool_call_id: Some(tool_call_id.clone()),
+                session_id: Some(session_id.to_string()),
+                is_error: Some(self.mark_failed(&tool_call_id)),
+                ..Default::default()
+            });
+            return err;
+        }
+        let governed = !matches!(verdict, crate::agent::access::Verdict::NotGoverned);
+        let cleared = matches!(verdict, crate::agent::access::Verdict::Allowed);
+
         // Hard-deny a *write-class* tool that resolves to a path outside the
         // session's allowed directories — checked unconditionally, BEFORE the
         // HITL decision below. It only needs tool_name/args/allowed_dirs,
@@ -6928,8 +7146,11 @@ impl AgentLoop {
         // pending-approvals API for ~1h with no HitlPause ever emitted. This
         // is a policy violation, not an ask-the-human question.
         // Not `lean_shell`: its paths are guessed from text, so outside the
-        // folders it asks (below) rather than being refused.
+        // folders it asks (below) rather than being refused. Nor a call the
+        // provider's permissions speak to: they allow it, or a person is
+        // asked.
         if is_write_call(&tool_name, &tool_args)
+            && !governed
             && shell_judgement.is_none()
             && !check_containment(&tool_args, allowed_dirs, self.sandbox_strict)
         {
@@ -7005,17 +7226,6 @@ impl AgentLoop {
             return err;
         }
 
-        // Which app owns this session, resolved once for the rest of the call:
-        // it scopes both the HITL rules consulted below and the tool registry
-        // dispatched into. A primary-key lookup against a WAL database, next
-        // to a tool call that will take orders of magnitude longer.
-        //
-        // An unresolvable owner falls through to `""`, which matches no app's
-        // private rules and no app's private servers -- so such a call gets
-        // the shared pool and full approval prompts, rather than either
-        // failing outright or inheriting someone else's consent.
-        let caller_app = self.app_scope(session_id).await.0.unwrap_or_default();
-
         // Resolve the HITL decision without holding the shared mutex across
         // `check_tool_call`'s DB rule query: `check_tool_call_with_rules` is
         // synchronous, but the rule lookup itself is an `.await` on the pool —
@@ -7043,15 +7253,64 @@ impl AgentLoop {
                 let hitl = self.hitl.lock().await;
                 hitl.pool().clone()
             };
-            let rules = hitl_rules::list_rules_by_tool(&rules, &caller_app, &tool_name)
+            let mut rules = hitl_rules::list_rules_by_tool(&rules, &caller_app, &tool_name)
                 .await
                 .unwrap_or_default();
+            // An answer saved for one provider's model is not another's. And
+            // where this one must ask, only an answer given for it will do,
+            // and none for a call that goes somewhere new each time.
+            let scope = self.access.as_ref().and_then(|p| p.scope.as_deref());
+            rules.retain(|r| {
+                crate::agent::access::rule_applies(r.scope.as_deref(), scope)
+                    && match &verdict {
+                        crate::agent::access::Verdict::Ask { once, .. } => {
+                            r.decision == "reject" || (r.scope.is_some() && !once)
+                        }
+                        _ => true,
+                    }
+            });
             let mut hitl = self.hitl.lock().await;
             hitl.check_tool_call_with_rules(session_id, &tool_name, &tool_args, &rules)
         };
 
+        // A command the app calls security-sensitive is asked about each time,
+        // whatever else is said about it below.
+        let sensitive = match (&self.approval_policies, &shell_judgement) {
+            (Some(policies), Some(_)) => policies
+                .for_app(&caller_app)
+                .await
+                .is_some_and(|p| p.is_sensitive_shell(&tool_args)),
+            _ => false,
+        };
         let mut escalated_by_containment = false;
-        if let Some(reason) = shell_judgement.as_ref().and_then(|j| j.reason()) {
+        let mut asked_for: Option<String> = None;
+        if let crate::agent::access::Verdict::Ask {
+            capability,
+            reason,
+            once,
+        } = &verdict
+        {
+            let answered = decision.action == "proceed" && !decision.from_default_policy;
+            if decision.action != "rejected" && !answered {
+                let once = *once || sensitive;
+                let reason = if sensitive {
+                    format!("{reason}, and it looks security-sensitive")
+                } else {
+                    reason.clone()
+                };
+                escalated_by_containment = once;
+                asked_for = Some(capability.clone());
+                let mut hitl = self.hitl.lock().await;
+                if let Some(old) = decision.pending_action_id.as_deref() {
+                    hitl.remove_pending(old);
+                }
+                decision = hitl.ask_for_access(
+                    session_id, &tool_name, &tool_args, capability, &reason, once,
+                );
+            }
+        } else if cleared {
+            // The permissions allow it outside the chat's folders too.
+        } else if let Some(reason) = shell_judgement.as_ref().and_then(|j| j.reason()) {
             // Whatever a rule or the default said, short of a rejection: a
             // person sees why, and nothing approves it on their behalf.
             if decision.action != "rejected" {
@@ -7086,21 +7345,22 @@ impl AgentLoop {
         // Still apply `shell_sensitive_pattern` when a stored `always_allow`
         // rule matched a shell command (so an "always allow `git status`" rule
         // cannot silently wave through `git status && ssh box`).
-        if decision.action == "proceed" && shell_judgement.is_some() {
-            if let Some(policies) = &self.approval_policies {
-                if let Some(policy) = policies.for_app(&caller_app).await {
-                    if policy.is_sensitive_shell(&tool_args) {
-                        escalated_by_containment = true;
-                        let mut hitl = self.hitl.lock().await;
-                        decision = hitl.force_approval_because(
-                            session_id,
-                            &tool_name,
-                            &tool_args,
-                            "looks security-sensitive and needs your say-so before it runs",
-                        );
-                    }
-                }
-            }
+        if decision.action == "proceed" && sensitive {
+            escalated_by_containment = true;
+            let mut hitl = self.hitl.lock().await;
+            decision = hitl.force_approval_because(
+                session_id,
+                &tool_name,
+                &tool_args,
+                "looks security-sensitive and needs your say-so before it runs",
+            );
+        }
+        // An "always allow" to this prompt is saved for this provider only.
+        if let (Some(id), Some(policy)) = (decision.pending_action_id.as_deref(), &self.access) {
+            self.hitl
+                .lock()
+                .await
+                .set_pending_scope(id, policy.scope.clone());
         }
 
         if decision.action == "rejected" {
@@ -7214,14 +7474,18 @@ impl AgentLoop {
             && decision.from_default_policy
             && !escalated_by_containment
             && !module_outside(&tool_name, &tool_args, allowed_dirs)
-            && self
-                .auto_approved(
+            && if cleared {
+                self.command_is_safe(&caller_app, &tool_args, shell_judgement.as_ref())
+                    .await
+            } else {
+                self.auto_approved(
                     &caller_app,
                     &tool_args,
                     allowed_dirs,
                     shell_judgement.as_ref(),
                 )
-                .await;
+                .await
+            };
         if auto_approved {
             if let Some(action_id) = decision.pending_action_id.as_deref() {
                 let mut hitl = self.hitl.lock().await;
@@ -7248,7 +7512,7 @@ impl AgentLoop {
                     let mut hitl = self.hitl.lock().await;
                     hitl.remove_pending(&action_id);
                 }
-                let why = if escalated_by_containment {
+                let why = if escalated_by_containment || asked_for.is_some() {
                     decision
                         .reason
                         .as_deref()
@@ -7295,6 +7559,7 @@ impl AgentLoop {
                 content: decision.reason.clone(),
                 reason: decision.reason.clone(),
                 escalated: escalated_by_containment,
+                access: asked_for.clone(),
                 ..Default::default()
             };
             if let Some(hub) = &self.app_events {
@@ -7428,6 +7693,33 @@ Revise what you                          proposed accordingly and call {tool_nam
 
         let _permit = semaphore.acquire_owned().await;
 
+        // Allowed or agreed to outside the session's folders: the file tools
+        // check paths themselves, and would refuse one on another drive. For
+        // this call only. Not the shell, which has no check of its own, nor a
+        // server the user added, which Kitty's grants say nothing to.
+        let admitted = if governed
+            && !outside.is_empty()
+            && !self.cache_dir.is_empty()
+            && shell_judgement.is_none()
+            && self.mcp.origin_for_app(&caller_app, &tool_name)
+                == crate::agent::access::Origin::Bundled
+        {
+            let (dir, app, call, paths) = (
+                self.cache_dir.clone(),
+                caller_app.clone(),
+                format!("{session_id}+{tool_call_id}"),
+                outside.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::mcp::kitty_grants::admit(std::path::Path::new(&dir), &app, &call, &paths)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
         // The pathway MCP server's `record`/`forget` need to know which
         // session they're acting on, but an in-process MCP connection is
         // daemon-lifetime while sessions rotate and stream concurrently --
@@ -7483,6 +7775,10 @@ Revise what you                          proposed accordingly and call {tool_nam
                 },
             )
             .await;
+        if let Some(admitted) = admitted {
+            // Dropping it rewrites the grants file.
+            let _ = tokio::task::spawn_blocking(move || drop(admitted)).await;
+        }
 
         let output = if result.is_error {
             format!("[Tool '{}' error: {}]", tool_name, result.content)
@@ -7555,6 +7851,33 @@ fn reports_tool_error(content: &str) -> bool {
         .ok()
         .and_then(|p| p.status)
         .is_some_and(|s| s == "error")
+}
+
+#[cfg(test)]
+mod hold_to_start_tests {
+    use super::hold_to_start;
+    use bigtiny2_protocol::{access::Level, AccessPolicy};
+
+    #[test]
+    fn a_turn_keeps_the_provider_whose_limits_it_was_set_up_for() {
+        let access = |p: &str| match p {
+            "free" | "free2" => None,
+            "open" | "open2" => Some(AccessPolicy {
+                scope: Some(p.into()),
+                ..AccessPolicy::uniform(Level::On)
+            }),
+            _ => Some(AccessPolicy::uniform(Level::Off)),
+        };
+        let held = |started: Option<&str>, now: &str| hold_to_start(started, now.into(), access);
+        assert_eq!(held(Some("open"), "open").as_deref(), Some("open"));
+        // The same limits under another name: the switch goes ahead.
+        assert_eq!(held(Some("open"), "open2").as_deref(), Some("open2"));
+        assert_eq!(held(Some("free"), "free2").as_deref(), Some("free2"));
+        assert_eq!(held(Some("open"), "strict").as_deref(), Some("open"));
+        assert_eq!(held(Some("strict"), "free").as_deref(), Some("strict"));
+        assert_eq!(held(None, "free").as_deref(), Some("free"));
+        assert_eq!(held(None, "strict"), None);
+    }
 }
 
 #[cfg(test)]
@@ -8655,6 +8978,228 @@ mod containment_order_tests {
             !result.contains("denied"),
             "an approved in-dir write must not be denied: {result}"
         );
+    }
+
+    /// What one call came to under a policy: the pause it raised, or its
+    /// result. The session's only folder is `ours`.
+    async fn call_under(
+        agent_loop: &AgentLoop,
+        tool: &str,
+        args: Value,
+    ) -> Result<String, SSEEvent> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<SSEEvent>();
+        let sink = dashmap::DashMap::new();
+        let dirs = [access_ours()];
+        let call = agent_loop.execute_one_tool_call(
+            "s1",
+            "tc-1".to_string(),
+            tool.to_string(),
+            args,
+            &dirs,
+            Arc::new(Semaphore::new(1)),
+            &tx,
+            &sink,
+        );
+        let paused = async {
+            loop {
+                match rx.recv().await {
+                    Some(ev) if ev.event_type == SSEEventType::HitlPause => return ev,
+                    Some(_) => {}
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            result = call => Ok(result),
+            ev = paused => Err(ev),
+        }
+    }
+
+    fn access_ours() -> String {
+        if cfg!(windows) { "C:/chat" } else { "/chat" }.to_string()
+    }
+
+    /// A loop whose app (`kitty`) approves safe calls itself, with `levels`.
+    async fn loop_with_access(levels: Value) -> AgentLoop {
+        let (mut agent_loop, _) = test_loop().await;
+        sessions::create_session_for_app(&agent_loop.pool, "s1", "t", "kitty")
+            .await
+            .unwrap();
+        let policies = Arc::new(crate::agent::approval_policy::ApprovalPolicies::new(
+            agent_loop.pool.clone(),
+        ));
+        policies
+            .set(
+                "kitty",
+                Some(crate::agent::approval_policy::ApprovalPolicyConfig {
+                    auto_allow: true,
+                    shell_sensitive_pattern: Some(r"\bshutdown\b".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        agent_loop.approval_policies = Some(policies);
+        agent_loop.shell_scope = Some(shell_policy::Scope {
+            write: vec![access_ours()],
+            protected: vec![format!("{}-secret", access_ours())],
+            ..Default::default()
+        });
+        agent_loop.access = bigtiny2_protocol::AccessPolicy::from_value(&json!({
+            "levels": levels, "servers_default": "off", "servers": {"ext-ask": "ask"},
+            "scope": "prov",
+        }));
+        agent_loop
+    }
+
+    fn elsewhere(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:/elsewhere/{name}")
+        } else {
+            format!("/elsewhere/{name}")
+        }
+    }
+
+    /// Off refuses and registers nothing; ask pauses with the capability
+    /// named; on runs, and none of it needs the write hard-deny to have been
+    /// met first.
+    #[tokio::test]
+    async fn a_file_outside_follows_the_provider_s_level() {
+        let args = json!({"path": elsewhere("a.txt"), "content": "x"});
+        for (level, tool) in [("off", "lean_file_write"), ("off", "lean_file_read")] {
+            let l = loop_with_access(json!({"read_files": level, "write_files": level})).await;
+            let out = call_under(&l, tool, args.clone()).await.unwrap();
+            assert!(out.contains("switched") && out.contains("off"), "{out}");
+            assert!(l.hitl.lock().await.get_pending_approvals("s1").is_empty());
+        }
+        let l = loop_with_access(json!({"read_files": "off", "write_files": "ask"})).await;
+        let ev = call_under(&l, "lean_file_write", args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(ev.access.as_deref(), Some("write_files"));
+        assert!(
+            ev.escalated,
+            "a path outside is agreed to one call at a time"
+        );
+        let l = loop_with_access(json!({"write_files": "on"})).await;
+        let out = call_under(&l, "lean_file_write", args).await.unwrap();
+        assert!(out.contains("Unknown tool"), "it ran: {out}");
+        // The protected folder asks all the same.
+        let args = json!({"path": format!("{}-secret/k", access_ours()), "content": "x"});
+        let ev = call_under(&l, "lean_file_write", args).await.unwrap_err();
+        assert!(ev.escalated && ev.reason.unwrap().contains("protected"));
+    }
+
+    /// `~/x` is not a folder named `~` inside the chat's.
+    #[tokio::test]
+    async fn a_home_relative_path_is_outside() {
+        let l = loop_with_access(json!({"read_files": "off"})).await;
+        let out = call_under(&l, "lean_file_read", json!({"path": "~/.ssh/id_rsa"}))
+            .await
+            .unwrap();
+        assert!(out.contains("switched"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn running_a_script_in_the_folder_follows_its_own_level() {
+        let shell = |c: &str| json!({"command": c, "cwd": access_ours()});
+        let l = loop_with_access(json!({"change_files": "off", "read_files": "on"})).await;
+        let out = call_under(&l, "lean_shell", shell("python a.py"))
+            .await
+            .unwrap();
+        assert!(out.contains("Move / delete / execute"), "{out}");
+        // A plain write in the folder is not what the level is about.
+        let out = call_under(&l, "lean_shell", shell("mkdir out"))
+            .await
+            .unwrap();
+        assert!(out.contains("Unknown tool"), "{out}");
+
+        let l = loop_with_access(json!({"change_files": "ask"})).await;
+        let ev = call_under(&l, "lean_shell", shell("python a.py"))
+            .await
+            .unwrap_err();
+        assert_eq!(ev.access.as_deref(), Some("change_files"));
+        assert!(!ev.escalated, "the answer may be saved");
+        // Saved for every provider before there were levels, or for another
+        // provider: neither is this one's answer.
+        for scope in [None, Some("other")] {
+            hitl_rules::upsert_rule(&l.pool, "kitty", "lean_shell", None, "always_allow", scope)
+                .await
+                .unwrap();
+            assert!(call_under(&l, "lean_shell", shell("python a.py"))
+                .await
+                .is_err());
+        }
+        hitl_rules::upsert_rule(
+            &l.pool,
+            "kitty",
+            "lean_shell",
+            Some(r#""command":\s*"python a"#),
+            "always_allow",
+            Some("prov"),
+        )
+        .await
+        .unwrap();
+        let out = call_under(&l, "lean_shell", shell("python a.py"))
+            .await
+            .unwrap();
+        assert!(out.contains("Unknown tool"), "{out}");
+        assert!(
+            call_under(&l, "lean_shell", shell("python a.py & del b.txt"))
+                .await
+                .is_err(),
+            "the saved answer is for the command alone"
+        );
+    }
+
+    /// On clears the folder check, not the app's list of dangerous commands.
+    #[tokio::test]
+    async fn a_dangerous_command_asks_even_when_everything_is_on() {
+        let mut l = loop_with_access(json!({})).await;
+        l.access = Some(bigtiny2_protocol::AccessPolicy::uniform(
+            bigtiny2_protocol::Level::On,
+        ));
+        let shell = |c: &str| json!({"command": c, "cwd": access_ours()});
+        let out = call_under(&l, "lean_shell", shell("python a.py"))
+            .await
+            .unwrap();
+        assert!(out.contains("Unknown tool"), "{out}");
+        assert!(call_under(&l, "lean_shell", shell("shutdown /s"))
+            .await
+            .is_err());
+        assert!(
+            call_under(&l, "propose_schedule", json!({"title": "x"}))
+                .await
+                .is_err(),
+            "a plan is always the user's to approve"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_external_server_follows_its_own_level() {
+        let l = loop_with_access(json!({"read_files": "on"})).await;
+        l.mcp
+            .register_for_test("ext-ask", Some("kitty"), &["ask_tool"]);
+        l.mcp
+            .register_for_test("ext-new", Some("kitty"), &["new_tool"]);
+        l.mcp.register_for_test("own", Some("kitty"), &["own_tool"]);
+        l.mcp.mark_bundled_for_test("own");
+        let ev = call_under(&l, "ask_tool", json!({})).await.unwrap_err();
+        assert_eq!(ev.access.as_deref(), Some("server:ext-ask"));
+        let out = call_under(&l, "new_tool", json!({})).await.unwrap();
+        assert!(out.contains("MCP server"), "{out}");
+        assert!(call_under(&l, "own_tool", json!({})).await.is_ok());
+    }
+
+    /// Nobody can answer for a specialist, so ask is off.
+    #[tokio::test]
+    async fn an_unattended_run_is_refused_what_must_be_asked() {
+        let mut l = loop_with_access(json!({"change_files": "ask"})).await;
+        l.hitl_auto_reject = true;
+        l.tool_allow = Some(["lean_shell".to_string()].into());
+        let args = json!({"command": "python a.py", "cwd": access_ours()});
+        let out = call_under(&l, "lean_shell", args).await.unwrap();
+        assert!(out.contains("requires human approval"), "{out}");
     }
 
     /// Run one call to `tool`, answer its HitlPause with `decision` and

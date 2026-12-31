@@ -144,6 +144,12 @@ pub fn chat_store_dirs<'a>(
     out
 }
 
+/// Where an absolute path leads: normalized, with the part of it that exists
+/// resolved through links and short names.
+pub fn real_path(path: &str) -> String {
+    canonicalize_nearest(&lexical_resolve("", path))
+}
+
 fn canonicalize_nearest(path: &str) -> String {
     let p = std::path::Path::new(path);
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
@@ -562,7 +568,74 @@ pub fn check_containment(args: &Value, allowed_dirs: &[String], strict: bool) ->
         return !strict;
     }
 
-    candidates.iter().all(|p| path_within_any(allowed_dirs, p))
+    // Every app's calls pass here, limited or not: only `~`, which the tool
+    // servers do expand, is set apart. `outside_paths` looks for more.
+    candidates.iter().all(|p| {
+        let home = p == "~" || p.starts_with("~/") || p.starts_with("~\\");
+        !home && path_within_any(allowed_dirs, p)
+    })
+}
+
+/// A path that starts at some home folder or environment variable: `~/x`,
+/// `~name/x`, `%USERPROFILE%\x`, `$HOME/x`. Whoever opens it may expand it, so
+/// it is never the folder of that name that joining it on would make of it.
+/// Not a file that merely starts so (`~$draft.docx`, `$total.csv`).
+fn is_home_relative(path: &str) -> bool {
+    static HOME_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"^(?:~$|~[A-Za-z0-9._-]*[/\\]|%[A-Za-z_][A-Za-z0-9_()]*%|\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*[/\\]|\$\{[^}]+\}|\$(?:HOME|USERPROFILE)$)",
+        )
+        .unwrap()
+    });
+    HOME_RE.is_match(path.trim())
+}
+
+/// The paths a call names that lie outside `allowed_dirs`. A relative one is
+/// taken from the call's own `cwd` when that is absolute, and given back so.
+pub fn outside_paths(args: &Value, allowed_dirs: &[String]) -> Vec<String> {
+    let cwd = ["cwd", "working_dir"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .filter(|c| is_absolute(c));
+    extract_candidate_paths(args)
+        .into_iter()
+        .map(|p| match cwd {
+            Some(base) if !is_absolute(&p) && !is_home_relative(&p) => {
+                lexical_resolve(&norm(base), &p)
+            }
+            _ => p,
+        })
+        .filter(|p| is_home_relative(p) || !path_within_any(allowed_dirs, p))
+        .collect()
+}
+
+fn is_absolute(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    ABSOLUTE_DRIVE_RE.is_match(&path) || path.starts_with('/')
+}
+
+/// Whether a path a call names is in one of `scope`'s protected folders, or
+/// is a folder holding one (which a search or a listing would walk into).
+/// A home-relative path counts: where it leads is not known here.
+pub fn reaches_protected(paths: &[String], scope: &shell_policy::Scope) -> bool {
+    paths.iter().any(|p| {
+        if is_home_relative(p) {
+            return true;
+        }
+        let p = match scope.write.first() {
+            Some(base) if !is_absolute(p) => lexical_resolve(base, p),
+            _ => p.clone(),
+        };
+        if path_within_any(&scope.exempt, &p) {
+            return false;
+        }
+        path_within_any(&scope.protected, &p)
+            || (std::path::Path::new(&p).is_dir()
+                && scope
+                    .protected
+                    .iter()
+                    .any(|prot| path_within_any(std::slice::from_ref(&p), prot)))
+    })
 }
 
 /// Home directory for the current user — `USERPROFILE` on Windows, `HOME`
@@ -1423,6 +1496,49 @@ mod tests {
     /// An absolute or home-relative path is what the model literally meant;
     /// silently reparenting it under the cwd would invent a path nobody asked
     /// for and turn a clear "not found" into a confusing one.
+    /// A path whose start someone else expands leads nobody knows where; a file
+    /// that merely starts with the same character does not.
+    #[test]
+    fn a_path_from_a_home_or_a_variable_is_outside() {
+        let allowed = vec!["/chat".to_string()];
+        let outside = |p: &str| !outside_paths(&json!({ "path": p }), &allowed).is_empty();
+        for p in [
+            "~",
+            "~/x",
+            "~bob/x",
+            "~\\x",
+            "%USERPROFILE%\\x",
+            "%ProgramFiles(x86)%",
+            "$HOME/x",
+            "$HOME",
+            "$env:USERPROFILE\\x",
+            "${HOME}/x",
+        ] {
+            assert!(outside(p), "{p}");
+        }
+        for p in [
+            "~$draft.docx",
+            "$total.csv",
+            "100%.txt",
+            "a/~b",
+            "50% off%.md",
+        ] {
+            assert!(!outside(p), "{p}");
+        }
+        // For an app that sets no limits, only `~` is set apart.
+        let contained = |p: &str| check_containment(&json!({ "path": p }), &allowed, false);
+        assert!(!contained("~/x"));
+        assert!(contained("$HOME/x"));
+    }
+
+    /// A relative path is where the call's own folder puts it.
+    #[test]
+    fn a_relative_path_is_taken_from_the_call_s_own_folder() {
+        let allowed = vec!["/chat".to_string()];
+        let args = json!({"cwd": "/chat/a", "src": "../../etc/x", "dest": "../b"});
+        assert_eq!(outside_paths(&args, &allowed), vec!["/etc/x".to_string()]);
+    }
+
     #[test]
     fn absolute_and_home_relative_paths_are_left_alone() {
         for input in [

@@ -75,6 +75,12 @@ pub struct PendingAction {
     pub escalated: bool,
     /// Why this approval was requested.
     pub reason: Option<String>,
+    /// The capability the chat's provider must ask for (`agent::access`), as
+    /// on the `HitlPause` event.
+    pub access: Option<String>,
+    /// Whose saved answers this one joins if it is "always allow"
+    /// (`AccessPolicy::scope`). `None`: every provider's.
+    pub scope: Option<String>,
 }
 
 impl PendingAction {
@@ -87,6 +93,7 @@ impl PendingAction {
             "created_at": self.created_at_utc.to_rfc3339(),
             "escalated": self.escalated,
             "reason": self.reason,
+            "access": self.access,
         })
     }
 }
@@ -376,6 +383,36 @@ impl HITLManager {
         decision
     }
 
+    /// Ask because the chat's provider must (`agent::access`). `once`: the
+    /// call reaches somewhere no saved answer could describe, so it is
+    /// escalated like any other. Otherwise a client may offer to save the
+    /// answer, though never give it itself.
+    pub fn ask_for_access(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        args: &Value,
+        capability: &str,
+        reason: &str,
+        once: bool,
+    ) -> HITLDecision {
+        let decision = self.create_pending(session_id, tool_name, args, reason);
+        if let Some(id) = decision.pending_action_id.as_deref() {
+            if let Some(p) = self.pending.get_mut(id) {
+                p.escalated = once;
+                p.access = Some(capability.to_string());
+            }
+        }
+        decision
+    }
+
+    /// Record whose saved answers a pending call's "always allow" joins.
+    pub fn set_pending_scope(&mut self, action_id: &str, scope: Option<String>) {
+        if let Some(p) = self.pending.get_mut(action_id) {
+            p.scope = scope;
+        }
+    }
+
     fn create_pending(
         &mut self,
         session_id: &str,
@@ -396,6 +433,8 @@ impl HITLManager {
             max_age: MAX_PENDING_AGE,
             escalated: false,
             reason: Some(full_reason.clone()),
+            access: None,
+            scope: None,
         };
         self.pending.insert(action_id.clone(), pending);
         self.session_pending
@@ -524,9 +563,15 @@ impl HITLManager {
         tool_name: &str,
         args_pattern: Option<&str>,
     ) {
-        if let Err(e) =
-            hitl_rules::upsert_rule(&self.pool, app_id, tool_name, args_pattern, "always_allow")
-                .await
+        if let Err(e) = hitl_rules::upsert_rule(
+            &self.pool,
+            app_id,
+            tool_name,
+            args_pattern,
+            "always_allow",
+            None,
+        )
+        .await
         {
             tracing::error!("Failed to insert always_allow rule: {}", e);
         }
@@ -679,6 +724,8 @@ mod tests {
             max_age: MAX_PENDING_AGE,
             escalated: false,
             reason: None,
+            access: None,
+            scope: None,
         };
         let dict = action.to_dict();
         assert_eq!(
@@ -713,6 +760,7 @@ mod tests {
     fn rule_row(pattern: Option<&str>, decision: &str) -> hitl_rules::HITLRuleRow {
         hitl_rules::HITLRuleRow {
             app_id: "app-a".to_string(),
+            scope: None,
             id: 0,
             tool_name: "tool".to_string(),
             args_pattern: pattern.map(|s| s.to_string()),
@@ -857,6 +905,8 @@ mod tests {
             max_age: MAX_PENDING_AGE,
             escalated: false,
             reason: None,
+            access: None,
+            scope: None,
         }
     }
 

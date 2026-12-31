@@ -47,8 +47,7 @@ fn build_agent_with(
     provider_base_url: Option<&str>,
     orchestrator: Option<Arc<Orchestrator>>,
 ) -> Arc<Agent> {
-    let config = BigTinyConfig::default();
-    let router = Arc::new(ProviderRouter::new(config.cache.clone()));
+    let router = Arc::new(ProviderRouter::new(BigTinyConfig::default().cache));
     if let Some(base_url) = provider_base_url {
         router.register_openai(
             "mock",
@@ -58,6 +57,15 @@ fn build_agent_with(
             },
         );
     }
+    build_agent_on(pool, router, orchestrator)
+}
+
+fn build_agent_on(
+    pool: &SqlitePool,
+    router: Arc<ProviderRouter>,
+    orchestrator: Option<Arc<Orchestrator>>,
+) -> Arc<Agent> {
+    let config = BigTinyConfig::default();
     let mcp = Arc::new(MCPManager::new(pool.clone(), None));
     if let Some(o) = orchestrator {
         mcp.attach_orchestrator(o);
@@ -331,6 +339,7 @@ async fn an_unattended_run_refuses_a_tool_a_stored_rule_rejects() {
         "some_tool_needing_approval",
         None,
         "reject",
+        None,
     )
     .await
     .unwrap();
@@ -487,6 +496,87 @@ async fn a_delegate_inherits_the_parents_filesystem_grants() {
         &dirs,
         "/home/user/somewhere-else/secret.txt"
     ));
+}
+
+/// A specialist may do no more than the chat that called it: it is started
+/// with that chat's limits as a ceiling, and in the chat's own folder where
+/// the chat may not work in others.
+#[tokio::test]
+async fn a_delegate_starts_with_the_calling_chat_s_limits() {
+    let pool = test_pool().await;
+    let mut server = mockito::Server::new_async().await;
+    mock_answer(&mut server, "found it").await;
+    let router = Arc::new(ProviderRouter::new(BigTinyConfig::default().cache));
+    router.register_openai(
+        "mock",
+        bigtiny2::config::ProviderConfig {
+            base_url: server.url(),
+            access: serde_json::from_value(json!({
+                "levels": {
+                    "read_files": "ask",
+                    "change_files": "off",
+                    "working_folder": "off",
+                },
+                "servers_default": "off",
+                "scope": "the-chat-s-provider",
+            }))
+            .unwrap(),
+            ..Default::default()
+        },
+    );
+    let agent = build_agent_on(&pool, router.clone(), None);
+    let orchestrator = Arc::new(Orchestrator::new(pool.clone(), 3, 0.25, vec![], 300));
+    orchestrator.attach_router(router);
+    orchestrator.attach(&agent);
+
+    let child_of = |parent: &'static str| {
+        let (pool, orchestrator) = (pool.clone(), orchestrator.clone());
+        async move {
+            let outcome = orchestrator
+                .run(DelegateRun {
+                    name: "locator".into(),
+                    parent_session_id: parent.into(),
+                    prompt: "find it".into(),
+                    system_prompt: None,
+                    provider: None,
+                    model: None,
+                    tool_allow: vec!["lean_shell_ro".into()],
+                    response_schema: None,
+                    max_steps: 1,
+                    reasoning_cap: None,
+                    max_concurrent: None,
+                    force_host: false,
+                    max_tool_calls: None,
+                })
+                .await;
+            assert!(matches!(outcome, Ok(Ok(_))), "{parent}: {outcome:?}");
+            let children = sessions::children_of(&pool, parent, APP).await.unwrap();
+            let child = sessions::get_session(&pool, &children[0])
+                .await
+                .unwrap()
+                .expect("child session");
+            serde_json::from_str::<serde_json::Value>(child.metadata.as_deref().unwrap()).unwrap()
+        }
+    };
+    let folders = json!({ "chat_dir": "/home/user/chat", "cwd": "/home/user/project" });
+
+    seed_session(&pool, "limited", folders.clone()).await;
+    let meta = child_of("limited").await;
+    let ceiling = &meta["access_ceiling"];
+    assert_eq!(ceiling["levels"]["read_files"], "ask");
+    assert_eq!(ceiling["levels"]["change_files"], "off");
+    assert_eq!(ceiling["servers_default"], "off");
+    // Answers saved for the chat's provider are not the delegate's.
+    assert!(ceiling["scope"].is_null());
+    assert_eq!(meta["cwd"], "/home/user/chat");
+
+    // Full access is the chat's, and so reaches the specialists it calls.
+    let mut full = folders;
+    full["access_full"] = json!(true);
+    seed_session(&pool, "full", full).await;
+    let meta = child_of("full").await;
+    assert_ne!(meta["access_ceiling"]["levels"]["change_files"], "off");
+    assert_eq!(meta["cwd"], "/home/user/project");
 }
 
 /// A session with no owner cannot be a parent.

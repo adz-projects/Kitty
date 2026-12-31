@@ -318,6 +318,10 @@ pub struct ProviderConfig {
     /// the tool that reads them. Absent: not known.
     #[serde(default)]
     pub vision: Option<bool>,
+    /// What this provider's model may do with the app's tools
+    /// (`agent::access`). Absent: not limited.
+    #[serde(default)]
+    pub access: Option<bigtiny2_protocol::AccessPolicy>,
 }
 
 /// A model's list price in dollars per token.

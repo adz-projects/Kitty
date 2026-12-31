@@ -292,6 +292,17 @@ pub struct Runner {
 }
 
 impl Runner {
+    /// Whether what a run adds to `chat` stays out of memory: the chat's
+    /// provider has it off.
+    async fn no_learn(&self, chat: &str) -> bool {
+        let meta = chat_metadata(&self.pool, chat).await;
+        let provider = meta["provider"]
+            .as_str()
+            .and_then(|p| self.agent.router().access(p));
+        crate::agent::access::for_session(&meta, provider)
+            .is_some_and(|p| p.is_off(bigtiny2_protocol::access::MEMORY))
+    }
+
     /// Choose the variant, check the run can happen, record it, and start it.
     pub async fn start(
         &self,
@@ -404,7 +415,14 @@ impl Runner {
                 .filter(|m| !m.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| chat_request(&command, &req.text, &documents));
-            append_message(&self.pool, chat, "user", &message).await
+            append_message(
+                &self.pool,
+                chat,
+                "user",
+                &message,
+                self.no_learn(chat).await,
+            )
+            .await
         };
         if let Err(e) = started.await {
             drop(release);
@@ -693,8 +711,15 @@ impl Runner {
             } else {
                 None
             };
-            if let Err(e) =
-                append_message(&self.pool, &row.session_id, "assistant", &deliverable).await
+            let no_learn = self.no_learn(&row.session_id).await;
+            if let Err(e) = append_message(
+                &self.pool,
+                &row.session_id,
+                "assistant",
+                &deliverable,
+                no_learn,
+            )
+            .await
             {
                 tracing::warn!(run = %row.id, "cartridge: could not add the deliverable to the chat: {e}");
             }
@@ -1055,6 +1080,7 @@ async fn append_message(
     chat: &str,
     role: &str,
     text: &str,
+    no_learn: bool,
 ) -> Result<(), crate::error::StorageError> {
     let row = messages::MessageRow {
         rowid: 0,
@@ -1074,6 +1100,7 @@ async fn append_message(
         memory_trace: None,
         reasoning_blocks: None,
         tool_failed: None,
+        no_learn,
     };
     messages::save_messages(pool, chat, &[row]).await
 }

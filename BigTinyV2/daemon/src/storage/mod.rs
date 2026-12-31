@@ -1392,6 +1392,7 @@ mod tests {
                 memory_trace: None,
                 reasoning_blocks: None,
                 tool_failed: None,
+                no_learn: false,
             },
             messages::MessageRow {
                 rowid: 0,
@@ -1411,6 +1412,7 @@ mod tests {
                 memory_trace: None,
                 reasoning_blocks: None,
                 tool_failed: None,
+                no_learn: false,
             },
         ];
         messages::save_messages(&pool, "msg-session-1", &msgs)
@@ -1703,7 +1705,7 @@ mod tests {
     async fn test_hitl_rule_crud() {
         let pool = get_test_pool().await;
 
-        hitl_rules::upsert_rule(&pool, "app-a", "browser.click", Some(".*"), "reject")
+        hitl_rules::upsert_rule(&pool, "app-a", "browser.click", Some(".*"), "reject", None)
             .await
             .unwrap();
 
@@ -1730,10 +1732,10 @@ mod tests {
         // Same (tool_name, args_pattern) recorded twice — e.g. a user
         // clicking "always allow" for the same tool more than once — must
         // update the one row, not pile up a second.
-        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", None, "allow")
+        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", None, "allow", None)
             .await
             .unwrap();
-        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", None, "always_allow")
+        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", None, "always_allow", None)
             .await
             .unwrap();
 
@@ -1744,13 +1746,31 @@ mod tests {
         assert_eq!(rows[0].decision, "always_allow");
 
         // A different args_pattern for the same tool is a distinct rule.
-        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", Some("^rm "), "reject")
+        hitl_rules::upsert_rule(&pool, "app-a", "shell.exec", Some("^rm "), "reject", None)
             .await
             .unwrap();
         let rows = hitl_rules::list_rules_by_tool(&pool, "app-a", "shell.exec")
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
+
+        // So is one saved for a provider: it must not overwrite the rule that
+        // answers for all of them.
+        hitl_rules::upsert_rule(
+            &pool,
+            "app-a",
+            "shell.exec",
+            None,
+            "always_allow",
+            Some("p1"),
+        )
+        .await
+        .unwrap();
+        let rows = hitl_rules::list_rules_by_tool(&pool, "app-a", "shell.exec")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].scope.as_deref(), Some("p1"));
     }
 
     #[tokio::test]

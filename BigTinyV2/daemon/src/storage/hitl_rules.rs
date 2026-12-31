@@ -15,6 +15,10 @@ pub struct HITLRuleRow {
     pub args_pattern: Option<String>,
     pub decision: String,
     pub created_at: Option<DateTime<Utc>>,
+    /// The provider the rule was saved for (`AccessPolicy::scope`), or `None`
+    /// for one that answers for every provider.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Every rule `app_id` recorded.
@@ -28,7 +32,7 @@ pub async fn list_rules(
     app_id: &str,
 ) -> Result<Vec<HITLRuleRow>, StorageError> {
     let rows = sqlx::query_as::<_, HITLRuleRow>(
-        r#"SELECT id, app_id, tool_name, args_pattern, decision, created_at
+        r#"SELECT id, app_id, tool_name, args_pattern, decision, created_at, scope
            FROM hitl_rules WHERE app_id = ? ORDER BY id ASC"#,
     )
     .bind(app_id)
@@ -43,7 +47,7 @@ pub async fn list_rules_by_tool(
     tool_name: &str,
 ) -> Result<Vec<HITLRuleRow>, StorageError> {
     let rows = sqlx::query_as::<_, HITLRuleRow>(
-        r#"SELECT id, app_id, tool_name, args_pattern, decision, created_at
+        r#"SELECT id, app_id, tool_name, args_pattern, decision, created_at, scope
            FROM hitl_rules WHERE app_id = ? AND tool_name = ?"#,
     )
     .bind(app_id)
@@ -69,6 +73,7 @@ pub async fn upsert_rule(
     tool_name: &str,
     args_pattern: Option<&str>,
     decision: &str,
+    scope: Option<&str>,
 ) -> Result<(), StorageError> {
     // `BEGIN IMMEDIATE`, not the pool's default deferred `BEGIN` (same
     // reasoning as `sessions::update_metadata_with`): the check-then-act
@@ -82,11 +87,13 @@ pub async fn upsert_rule(
 
     let existing: Option<i64> = sqlx::query_scalar(
         r#"SELECT id FROM hitl_rules
-           WHERE app_id = ?1 AND tool_name = ?2 AND args_pattern IS ?3"#,
+           WHERE app_id = ?1 AND tool_name = ?2 AND args_pattern IS ?3
+             AND scope IS ?4"#,
     )
     .bind(app_id)
     .bind(tool_name)
     .bind(args_pattern)
+    .bind(scope)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -100,13 +107,14 @@ pub async fn upsert_rule(
         }
         None => {
             sqlx::query(
-                r#"INSERT INTO hitl_rules (app_id, tool_name, args_pattern, decision)
-                   VALUES (?, ?, ?, ?)"#,
+                r#"INSERT INTO hitl_rules (app_id, tool_name, args_pattern, decision, scope)
+                   VALUES (?, ?, ?, ?, ?)"#,
             )
             .bind(app_id)
             .bind(tool_name)
             .bind(args_pattern)
             .bind(decision)
+            .bind(scope)
             .execute(&mut *tx)
             .await?;
         }

@@ -118,6 +118,12 @@ pub struct SSEEvent {
     /// containment/scope/safety reason so no client may auto-approve it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub escalated: bool,
+    /// On `HitlPause`: the capability the chat's provider must ask for
+    /// (`access::READ_FILES`, ..., or `server:<id>`). No client may
+    /// auto-approve such a call; unless it is also `escalated`, the answer may
+    /// be saved for that provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
     /// On `CartridgeProgress`: the cartridge run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -198,6 +204,7 @@ impl Default for SSEEvent {
             is_error: None,
             reason: None,
             escalated: false,
+            access: None,
             from_provider_id: None,
             schedule_id: None,
             run_id: None,
