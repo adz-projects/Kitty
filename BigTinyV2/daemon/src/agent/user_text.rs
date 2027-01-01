@@ -23,6 +23,20 @@ pub const META_USER_TEXT_TAG: &str = "user_text_tag";
 
 const MAX_TAG_CHARS: usize = 64;
 
+/// How a message starts that the turn adds for the pictures its tools
+/// returned. It has the user's role, and nobody typed it.
+pub const TOOL_IMAGES: &str = "Image(s) returned by the tool call(s) above:";
+
+/// Whether a stored message of the user's role is one of those.
+pub(crate) fn is_tool_images(content: &str) -> bool {
+    content.strip_prefix("[{").is_some_and(|rest| {
+        rest.chars()
+            .take(200)
+            .collect::<String>()
+            .contains(TOOL_IMAGES)
+    })
+}
+
 /// The tag `metadata` names, when it is usable as one.
 pub(crate) fn tag_in(metadata: &Value) -> Option<String> {
     let tag = metadata.get(META_USER_TEXT_TAG)?.as_str()?.trim();

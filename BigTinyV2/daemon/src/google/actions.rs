@@ -402,7 +402,21 @@ fn open_allowed(
     if cfg!(windows) && name.contains(':') {
         return Err(format!("{path} is not a file's path"));
     }
-    let real = sandbox::real_path(path);
+    // A share's path loses its two slashes when it is judged, and would be
+    // looked for on this computer: open what it is, and judge that.
+    let share = cfg!(windows) && {
+        let p = path.replace('\\', "/");
+        p.starts_with("//") && !p.starts_with("//?/") && !p.starts_with("//./")
+    };
+    let (at, real) = if share {
+        let at =
+            std::fs::canonicalize(given).map_err(|e| format!("{path} could not be read: {e}"))?;
+        let real = sandbox::real_path(&at.to_string_lossy());
+        (at, real)
+    } else {
+        let real = sandbox::real_path(path);
+        (std::path::PathBuf::from(&real), real)
+    };
     let inside = sandbox::path_within_any(allowed, &real);
     let free = anywhere
         && protected
@@ -415,11 +429,11 @@ fn open_allowed(
     }
     let read = || -> std::io::Result<Vec<u8>> {
         // Before opening: some things that are no files wait forever.
-        if !std::fs::metadata(&real)?.is_file() {
+        if !std::fs::metadata(&at)?.is_file() {
             return Err(std::io::Error::other("it is not a file"));
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(&real)?
+        std::fs::File::open(&at)?
             .take(MOST_BYTES + 1)
             .read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -461,6 +475,14 @@ fn kind_of(name: &str, is_text: bool) -> &'static str {
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// A small PDF can be all ASCII, and is no text all the same.
+fn never_text(kind: &str) -> bool {
+    kind == "application/pdf"
+        || kind == "application/zip"
+        || kind.contains("openxmlformats")
+        || (kind.starts_with("image/") && kind != "image/svg+xml")
 }
 
 // ---------------------------------------------------------------------------
@@ -740,12 +762,12 @@ impl When {
             .find(|(_, c)| "Zz+-".contains(*c))
             .map_or(t.len(), |(i, _)| i);
         let (local, offset) = t.split_at(at);
-        let local = local.split('.').next().unwrap_or(local);
         let offset = offset.to_ascii_uppercase();
         let real = ["", "Z"].contains(&offset.as_str())
             || chrono::DateTime::parse_from_rfc3339(&format!("2027-01-01T00:00:00{offset}"))
                 .is_ok();
-        ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        // `%.f` is a part of a second, or nothing.
+        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
             .iter()
             .filter(|_| real)
             .find_map(|f| chrono::NaiveDateTime::parse_from_str(local, f).ok())
@@ -845,6 +867,11 @@ async fn answering(
     thread: &str,
     all: bool,
 ) -> Result<Answering, String> {
+    if thread.starts_with(DRAFT) {
+        return Err(
+            "that `ref` is a draft: give the one of an email that was sent or received".into(),
+        );
+    }
     let thread = desk.thread(account, thread).await?;
     let message = write::last_message(&thread).ok_or("there is no email in that conversation")?;
     let (to, cc) = write::reply_to(message, &account.email, all);
@@ -1060,16 +1087,19 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
             list("bccRecipients"),
         );
         let args = json!({"draftId": id});
-        let files = match desk.attachments(account, &now).await {
-            Ok(files) => files.join(", "),
-            Err(_) => "could not be checked; look in Gmail first if it matters".to_string(),
+        let files = names_of(desk.attachments(account, &now).await);
+        let body = match text(&now, "plaintextBody") {
+            b if b.trim().is_empty() => {
+                "(no plain text to show; look in Gmail first if it matters)".to_string()
+            }
+            b => b,
         };
         return finish_send(
             at,
             "send a draft",
             (to, cc, bcc),
             subject(&now),
-            text(&now, "plaintextBody"),
+            body,
             lines([("Attachments", files)]),
             Call::new(gmail, "send_message", args),
         );
@@ -1088,7 +1118,13 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
         )
     } else if let Some(r) = &a.forward {
         let on = answering(desk, account, &id(r)?, false).await?;
-        more = lines([("Passes on", format!("the email from {}", on.from))]);
+        let files = desk
+            .attachments(account, &json!({"messageId": on.message}))
+            .await;
+        more = lines([
+            ("Passes on", format!("the email from {}", on.from)),
+            ("Attachments", names_of(files)),
+        ]);
         let mut args = json!({"messageId": on.message, "to": to, "cc": cc, "bcc": bcc});
         put(&mut args, "forwardText", a.body.clone());
         (
@@ -1111,6 +1147,14 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
     finish_send(at, verb, (to, cc, bcc), subject_line, body, more, call)
 }
 
+/// A card's line about attachments.
+fn names_of(files: Result<Vec<String>, String>) -> String {
+    match files {
+        Ok(files) => files.join(", "),
+        Err(_) => "could not be checked; look in Gmail first if it matters".to_string(),
+    }
+}
+
 fn finish_send(
     at: (Target, Level),
     verb: &str,
@@ -1126,7 +1170,8 @@ fn finish_send(
     }
     let me = at.0.account.email.clone();
     let others = !everyone.iter().all(|a| same_address(a, &me));
-    let what = format!("{} (to {})", one_line(&subject), to.join(", "));
+    let names: Vec<&str> = everyone.iter().map(|a| a.as_str()).collect();
+    let what = format!("{} (to {})", one_line(&subject), names.join(", "));
     Ok(single(
         MAIL_SEND,
         at,
@@ -1233,11 +1278,11 @@ async fn organize(desk: &Desk<'_>, allowed: &[&Row], a: OrganizeArgs) -> Result<
                 add.push(label);
             }
             for name in &a.remove_labels {
-                remove.push(
-                    label_id(&have, name)?.ok_or_else(|| {
-                        format!("there is no label {name:?} in {}", account.label())
-                    })?,
-                );
+                let label = label_id(&have, name)?
+                    .ok_or_else(|| format!("there is no label {name:?} in {}", account.label()))?;
+                if !remove.contains(&label) {
+                    remove.push(label);
+                }
             }
         }
         for id in ids {
@@ -1389,15 +1434,16 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
         }
         None => None,
     };
-    let content = |args: &mut Value, bytes: Vec<u8>, name: &str| match String::from_utf8(bytes) {
-        Ok(text) => {
-            args["contentMimeType"] = json!(kind_of(name, true));
-            args["textContent"] = json!(text);
-        }
-        Err(e) => {
-            args["contentMimeType"] = json!(kind_of(name, false));
-            let all = base64::engine::general_purpose::STANDARD.encode(e.as_bytes());
-            args["base64Content"] = json!(all);
+    let content = |args: &mut Value, bytes: Vec<u8>, name: &str| {
+        let kind = kind_of(name, std::str::from_utf8(&bytes).is_ok());
+        args["contentMimeType"] = json!(kind);
+        match String::from_utf8(bytes) {
+            Ok(text) if !never_text(kind) => args["textContent"] = json!(text),
+            other => {
+                let bytes = other.map_or_else(|e| e.into_bytes(), String::into_bytes);
+                let all = base64::engine::general_purpose::STANDARD.encode(bytes);
+                args["base64Content"] = json!(all);
+            }
         }
     };
     let size = |n: usize| match n {
@@ -1486,6 +1532,14 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
             ("Size", size(length)),
             ("From", a.path.unwrap_or_default()),
             ("Folder", folder_name),
+            (
+                "Saved as",
+                if a.as_google_file == Some(true) {
+                    "a Google file, converted".to_string()
+                } else {
+                    String::new()
+                },
+            ),
         ]),
     ))
 }
@@ -1929,8 +1983,6 @@ async fn task_save(desk: &Desk<'_>, allowed: &[&Row], a: TaskArgs) -> Result<Act
     ))
 }
 
-const IS_FOLDER: &str = " (with everything in it)";
-
 async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action, String> {
     let items = many(&a.refs, allowed)?;
     let (mut targets, mut usable, mut notes) = (Vec::<Target>::new(), Vec::new(), Vec::new());
@@ -1967,6 +2019,7 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
         usable.push((service, account, id));
     }
     let looks = usable.into_iter().map(|(service, account, id)| async move {
+        let mut folder = false;
         let (name, call) = match service {
             Service::Gmail => {
                 let thread = desk.thread(account, &id).await;
@@ -1985,8 +2038,9 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
             Service::Drive => (
                 desk.file(account, &id).await.map(|f| {
                     let mut name = one_line(&text(&f["file"], "title"));
-                    if f["file"]["mimeType"] == FOLDER {
-                        name.push_str(IS_FOLDER);
+                    folder = f["file"]["mimeType"] == FOLDER;
+                    if folder {
+                        name.push_str(" (with everything in it)");
                     }
                     if !write::file_is_private(&f, &account.email) {
                         name.push_str(" (others can see it)");
@@ -2007,13 +2061,21 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
                 Call::new(service, "delete_event", json!({"eventId": id})),
             ),
             _ => (
-                desk.task(account, &id)
-                    .await
-                    .map(|t| one_line(&text(&t, "title"))),
+                desk.task(account, &id).await.map(|t| {
+                    let name = match one_line(&text(&t, "title")) {
+                        n if n.is_empty() => "(no title)".to_string(),
+                        n => n,
+                    };
+                    if write::task_is_private(&t) {
+                        name
+                    } else {
+                        format!("{name} (other people may see it)")
+                    }
+                }),
                 Call::new(service, "delete_task", json!({"taskId": id})),
             ),
         };
-        (service, account, id, name, call)
+        (service, account, id, name, folder, call)
     });
     let found = a_few_at_once(looks.collect()).await;
 
@@ -2024,17 +2086,17 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
     targets.retain(|t| {
         found
             .iter()
-            .any(|(s, a, _, name, _)| name.is_ok() && *s == t.service && a.id == t.account.id)
+            .any(|(s, a, _, name, ..)| name.is_ok() && *s == t.service && a.id == t.account.id)
     });
     let hint = found
         .iter()
         .find_map(|(s, a, ..)| (*s == Service::Drive).then(|| drive_hint(a)).flatten());
-    for (service, account, id, name, call) in found {
+    for (service, account, id, name, folder, call) in found {
         match name {
             Ok(name) => {
                 let label = match service {
                     Service::Gmail => "Email",
-                    Service::Drive if name.contains(IS_FOLDER) => "Folder",
+                    Service::Drive if folder => "Folder",
                     Service::Drive => "File",
                     Service::Calendar => "Event",
                     _ => "Task",
@@ -2141,19 +2203,24 @@ impl Action {
         super::tools::describe(&self.targets)
     }
 
-    fn rules(&self) -> Vec<String> {
-        self.targets.iter().map(Target::rule).collect()
+    /// What an "always allow" would be saved for: the services at Ask.
+    fn rules(&self, policy: Option<&AccessPolicy>) -> Vec<String> {
+        self.targets
+            .iter()
+            .filter(|t| t.level(policy) == Level::Ask)
+            .map(Target::rule)
+            .collect()
     }
 
     /// Kitty's own question about all of it.
-    fn question(&self, model: &str) -> Question {
+    fn question(&self, run: &Run<'_>) -> Question {
         Question {
             reason: format!("wants to {} ({})", self.verb, self.place()),
             card: json!({
                 "by": "kitty",
                 "title": self.verb,
                 "place": self.place(),
-                "model": model,
+                "model": run.model,
                 "lines": self.lines,
                 // What the yes takes away.
                 "danger": self.tool == TRASH,
@@ -2161,16 +2228,20 @@ impl Action {
             rules: if self.others {
                 Vec::new()
             } else {
-                self.rules()
+                self.rules(run.desk.policy)
             },
         }
     }
 
-    /// Ask whoever must be asked, and do it. `Err` when nothing was done.
+    /// Ask whoever must be asked, and do it. `Err` when nothing was done and
+    /// the user did not ask for changes either.
     pub async fn carry_out(mut self, run: &Run<'_>) -> Result<String, String> {
         let must_ask = self.others
             || (self.level == Level::Ask
-                && !self.rules().iter().all(|r| run.desk.saved.contains(r)));
+                && !self
+                    .rules(run.desk.policy)
+                    .iter()
+                    .all(|r| run.desk.saved.contains(r)));
         if must_ask && run.unattended {
             return Err(if self.others {
                 format!(
@@ -2183,10 +2254,11 @@ impl Action {
             });
         }
         if must_ask {
-            match (run.ask)(self.question(&run.model)).await {
+            match (run.ask)(self.question(run)).await {
                 Answered::Yes => {}
                 Answered::No(why) => return Err(said_no(why.as_deref())),
-                Answered::Revise(wish) => return Err(to_revise(&wish)),
+                // The call did what it was for, which was to ask.
+                Answered::Revise(wish) => return Ok(to_revise(&wish)),
                 Answered::Nobody => return Err(format!("Nobody approved it in time. {STOP}")),
             }
         }
@@ -2205,18 +2277,36 @@ impl Action {
     }
 
     async fn make_labels(&mut self, run: &Run<'_>) -> Result<(), String> {
+        let hub = run.desk.hub;
+        let mut made: Vec<String> = Vec::new();
         for (account, name) in std::mem::take(&mut self.new_labels) {
             let call = Call::new(Service::Gmail, "create_label", json!({"displayName": name}));
-            let failed = |why: String| format!("The label {name:?} could not be made: {why}");
-            let id = match run.desk.hub.call(&account, &call, CALL_TIMEOUT).await {
+            let failed = |why: String| {
+                let before = match made.join(", ") {
+                    m if m.is_empty() => String::new(),
+                    m => format!(" The label {m} was made, and no email was changed."),
+                };
+                format!("The label {name:?} could not be made: {why}.{before}")
+            };
+            let id = match hub.call(&account, &call, CALL_TIMEOUT).await {
                 Ok(Reply::Done(r)) if r.failure.is_none() => text(&r.data(), "labelId"),
                 Ok(Reply::Done(r)) => return Err(failed(r.text)),
-                Ok(_) => return Err(failed("Google asked a question about it".into())),
+                Ok(Reply::Asks(form)) => {
+                    let no = hub.answer(&account, *form, Answer::Deny, LOOK_TIMEOUT);
+                    if let Err(e) = no.await {
+                        tracing::debug!("a refusal did not reach Google: {e}");
+                    }
+                    return Err(failed("Google asked a question about it".into()));
+                }
+                Ok(Reply::AsksSomethingElse) => {
+                    return Err(failed("Google asked a question about it".into()))
+                }
                 Err(e) => return Err(failed(e.to_string())),
             };
             if id.is_empty() {
                 return Err(failed("Google did not say its id".into()));
             }
+            made.push(format!("{name:?}"));
             let stand_in = format!("{NEW_LABEL}{name}");
             for step in self.steps.iter_mut().filter(|s| s.account.id == account.id) {
                 for call in &mut step.calls {
@@ -2261,8 +2351,12 @@ impl Action {
                 Ok(Reply::Done(r)) => {
                     break match r.failure {
                         None => Ended::Done(r.into_data().0),
-                        // Without a form nobody here said no.
-                        Some(Failure::Denied) if forms > 0 => Ended::No(None),
+                        // Whoever was asked here said yes: a no ends this
+                        // below.
+                        Some(Failure::Denied) if forms > 0 => Ended::Failed(format!(
+                            "Google refused it after it was approved: {}",
+                            r.text
+                        )),
                         Some(Failure::BlockedByAdmin) => Ended::Failed(format!(
                             "the account's administrator does not allow it: {}",
                             r.text
@@ -2293,6 +2387,8 @@ impl Action {
                      Google itself."
                         .into(),
                 ))
+            } else if asking.stopped.load(Ordering::SeqCst) {
+                Some(Ended::Skipped)
             } else if asking.covered && forms == 1 {
                 None
             } else if run.unattended {
@@ -2352,6 +2448,7 @@ impl Action {
                 "question": visible(&form.question),
                 "allow": visible(&form.allow_label),
                 "deny": visible(&form.deny_label),
+                "danger": self.tool == TRASH,
             }),
             rules: Vec::new(),
         }
@@ -2376,6 +2473,9 @@ impl Action {
                 }
                 end => end,
             };
+            if several && matches!(end, Ended::No(_) | Ended::Revise(_) | Ended::Nobody) {
+                out.push(format!("Not done: {what}."));
+            }
             match end {
                 Ended::Done(data) => {
                     done += 1;
@@ -2424,8 +2524,17 @@ impl Action {
             // Fifty lines that say the same help nobody.
             out = vec![format!("{}: all {done}.", self.did)];
         }
+        let asked_to_revise = revise.is_some();
         if let Some(wish) = revise {
-            out.push(to_revise(&wish));
+            out.push(if done > 0 || in_part {
+                format!(
+                    "For the rest the user asked for changes: {}\nCall again for what is not \
+                     done, changed accordingly.",
+                    wish.trim()
+                )
+            } else {
+                to_revise(&wish)
+            });
         } else if let Some(why) = no {
             out.push(said_no(why.as_deref()));
         } else if nobody {
@@ -2439,7 +2548,7 @@ impl Action {
         out.extend(self.notes);
         out.extend(self.hint.filter(|_| failed).map(str::to_string));
         let out = out.join("\n");
-        if done > 0 || in_part {
+        if done > 0 || in_part || asked_to_revise {
             Ok(out)
         } else {
             Err(out)

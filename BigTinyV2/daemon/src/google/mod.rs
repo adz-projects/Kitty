@@ -68,6 +68,10 @@ pub struct GoogleHub {
     marked: Arc<DashSet<String>>,
     /// The browser sign-in each app has going.
     sign_ins: DashMap<String, sign_in::Running>,
+    /// Sign-ins begin one after the other.
+    starting: tokio::sync::Mutex<()>,
+    /// Held from looking whether a name is free to taking it.
+    naming: tokio::sync::Mutex<()>,
 }
 
 impl GoogleHub {
@@ -93,6 +97,8 @@ impl GoogleHub {
             tokens: DashMap::new(),
             marked: Arc::new(DashSet::new()),
             sign_ins: DashMap::new(),
+            starting: Default::default(),
+            naming: Default::default(),
         }
     }
 
@@ -233,6 +239,13 @@ impl GoogleHub {
                     let only_reads = "the permission to change things was not given";
                     return (service, Some(only_reads.to_string()));
                 }
+                if account.all_files
+                    && service == Service::Drive
+                    && !kitty_google::scopes::can_write_all_files(granted)
+                {
+                    let only_own = "the permission to change all files was not given";
+                    return (service, Some(only_own.to_string()));
+                }
                 let outcome = self
                     .with_token(account, |token| async move {
                         kitty_google::read::check(
@@ -305,7 +318,7 @@ impl GoogleHub {
         F: Fn(Secret) -> Fut,
         Fut: std::future::Future<Output = Result<Reply, Error>>,
     {
-        let no_token = |e: AccountProblem| Error::Forbidden(e.to_string());
+        let no_token = |e: AccountProblem| Error::NotSent(e.to_string());
         let token = self.token(account, None).await.map_err(no_token)?;
         match send(token.clone()).await {
             Err(Error::Unauthorized) => {
@@ -332,8 +345,8 @@ impl GoogleHub {
     }
 
     /// The app's data is being deleted.
-    pub fn forget_app(&self, app_id: &str) {
-        self.sign_ins.remove(app_id);
+    pub async fn forget_app(&self, app_id: &str) {
+        self.cancel_sign_in(app_id).await;
         self.tokens.retain(|(app, _), _| app != app_id);
     }
 

@@ -138,13 +138,26 @@ impl AccessPolicy {
 
     /// Whether what `other` lets a model read at Google may be shown to one
     /// under this policy: every account and service `other` reads is readable
-    /// here too. At Ask counts as readable.
+    /// here too. At Ask counts as readable. Never when `other` reads nothing:
+    /// what was read before it was switched off is then not known.
     pub fn reads_as_much_google_as(&self, other: &Self) -> bool {
-        other
+        other.reads_google()
+            && other
             .levels
             .keys()
             .filter(|id| id.starts_with(GOOGLE) && !id.ends_with("_write"))
             .all(|id| other.google(id) == Level::Off || self.google(id) != Level::Off)
+    }
+
+    /// Whether any service of any Google account may be read.
+    fn reads_google(&self) -> bool {
+        let any = |found: &dyn Fn(&str) -> bool| {
+            self.levels
+                .iter()
+                .any(|(id, l)| *l != Level::Off && found(id))
+        };
+        any(&|id| id.starts_with(GOOGLE_ACCOUNT))
+            && any(&|id| id.starts_with(GOOGLE) && id.ends_with("_read"))
     }
 
     /// Without anything of Google, which is then off.
@@ -292,6 +305,14 @@ mod tests {
         assert!(on.reads_as_much_google_as(&writes));
         assert!(!no_account.reads_as_much_google_as(&on));
         assert!(!AccessPolicy::default().reads_as_much_google_as(&on));
+        // One that reads nothing now may have read anything before.
+        for now_off in [
+            AccessPolicy::default(),
+            on.clone().without_google(),
+            AccessPolicy::uniform(Level::Off),
+        ] {
+            assert!(!on.reads_as_much_google_as(&now_off));
+        }
     }
 
     #[test]

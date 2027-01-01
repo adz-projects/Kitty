@@ -305,6 +305,21 @@ fn same_limits(
     bare(a) == bare(b)
 }
 
+/// Whether a turn on a provider with the limits `from` may go on at one with
+/// `to`. With content from Google in the chat (`google`), only where that may
+/// be read as well.
+fn may_take_over(
+    from: Option<&bigtiny2_protocol::AccessPolicy>,
+    to: Option<&bigtiny2_protocol::AccessPolicy>,
+    google: bool,
+) -> bool {
+    same_limits(from, to)
+        && (!google
+            || from
+                .zip(to)
+                .is_some_and(|(from, to)| to.reads_as_much_google_as(from)))
+}
+
 /// The provider a turn goes on with, when the router now answers `now`: that
 /// one if its models may do what those of the provider the turn was set up for
 /// may, else the one it was set up for, whose failure is then reported as
@@ -313,10 +328,13 @@ fn same_limits(
 fn hold_to_start(
     started: Option<&str>,
     now: String,
+    google: bool,
     access: impl Fn(&str) -> Option<bigtiny2_protocol::AccessPolicy>,
 ) -> Option<String> {
     match started {
-        Some(s) if s != now && !same_limits(access(s).as_ref(), access(&now).as_ref()) => {
+        Some(s)
+            if s != now && !may_take_over(access(s).as_ref(), access(&now).as_ref(), google) =>
+        {
             Some(s.to_string())
         }
         Some(_) => Some(now),
@@ -1730,7 +1748,8 @@ pub struct AgentLoop {
     google_reached_others: std::sync::atomic::AtomicBool,
     /// Changes at Google are made one after the other: what the user is asked
     /// about must not be changed by the next call while they read it.
-    google_change: tokio::sync::Mutex<()>,
+    /// Holds when one of its questions last went unanswered.
+    google_change: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// Questions about reading at Google come one after the other too, since an
     /// answer may cover the next. Holds when one last went unanswered.
     google_question: tokio::sync::Mutex<Option<std::time::Instant>>,
@@ -2925,9 +2944,13 @@ impl AgentLoop {
                 } else {
                     let pairs: Vec<(String, String)> = recent
                         .iter()
-                        // Not what was said about the user's Google content.
+                        // Not what was said about the user's Google content,
+                        // nor pictures a tool returned.
                         .filter(|m| {
-                            m.role == "user"
+                            (m.role == "user"
+                                && !crate::agent::user_text::is_tool_images(
+                                    m.content.as_deref().unwrap_or_default(),
+                                ))
                                 || (m.role == "assistant" && !self.holds_google(session_id))
                         })
                         .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
@@ -3662,7 +3685,12 @@ impl AgentLoop {
             .await
             .ok()
             .and_then(|now| {
-                hold_to_start(self.started_on.as_deref(), now, |p| self.router.access(p))
+                hold_to_start(
+                    self.started_on.as_deref(),
+                    now,
+                    self.holds_google(session_id),
+                    |p| self.router.access(p),
+                )
             });
         let mut turn_provider_id = match resolved {
             Some(id) => id,
@@ -4828,9 +4856,10 @@ impl AgentLoop {
                                     "declining a failover onto a denylisted subagent model"
                                 );
                             } else if next_id != provider_id
-                                && !same_limits(
+                                && !may_take_over(
                                     self.router.access(&provider_id).as_ref(),
                                     self.router.access(&next_id).as_ref(),
+                                    self.holds_google(session_id),
                                 )
                             {
                                 // The turn's tools and folders were settled
@@ -5713,7 +5742,7 @@ impl AgentLoop {
             if !image_parts.is_empty() {
                 let mut content = vec![json!({
                     "type": "text",
-                    "text": "Image(s) returned by the tool call(s) above:"
+                    "text": crate::agent::user_text::TOOL_IMAGES
                 })];
                 content.extend(image_parts);
                 messages.push(json!({ "role": "user", "content": content, "_from_tool": true }));
@@ -7035,9 +7064,15 @@ impl AgentLoop {
         tool_name: &str,
         tool_args: &Value,
         question: crate::google::actions::Question,
+        timed_out: &std::sync::atomic::AtomicBool,
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
     ) -> crate::google::actions::Answered {
         use crate::google::actions::Answered;
+        use std::sync::atomic::Ordering;
+        if timed_out.load(Ordering::SeqCst) {
+            // Nobody was there for the question before this one either.
+            return Answered::Nobody;
+        }
         let scope = self.access.as_ref().and_then(|p| p.scope.as_deref());
         // With nobody to save the answer for, offer no saving.
         let once = scope.is_none() || question.rules.is_empty();
@@ -7082,7 +7117,10 @@ impl AgentLoop {
             }
             Some((d, Some(wish))) if d == "revise" => Answered::Revise(wish),
             Some((_, why)) => Answered::No(why),
-            None => Answered::Nobody,
+            None => {
+                timed_out.store(true, Ordering::SeqCst);
+                Answered::Nobody
+            }
         }
     }
 
@@ -7090,6 +7128,9 @@ impl AgentLoop {
     /// this chat's provider.
     async fn saved_for_google(&self, caller_app: &str) -> HashSet<String> {
         let scope = self.access.as_ref().and_then(|p| p.scope.as_deref());
+        if scope.is_none() {
+            return HashSet::new();
+        }
         hitl_rules::list_rules(&self.pool, caller_app)
             .await
             .unwrap_or_default()
@@ -7097,6 +7138,8 @@ impl AgentLoop {
             .filter(|r| {
                 r.decision == "always_allow"
                     && r.scope.is_some()
+                    // One for some arguments only says nothing about these.
+                    && r.args_pattern.is_none()
                     && crate::agent::access::rule_applies(r.scope.as_deref(), scope)
             })
             .map(|r| r.tool_name)
@@ -7115,19 +7158,25 @@ impl AgentLoop {
         tool_args: &Value,
         allowed_dirs: &[String],
         semaphore: Arc<Semaphore>,
+        timed_out: &std::sync::atomic::AtomicBool,
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
     ) -> Result<String, String> {
         use crate::google::actions::{self, Answered};
+        use std::sync::atomic::Ordering;
+        let came = std::time::Instant::now();
         let ask = |q: actions::Question| -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Answered> + Send + '_>,
         > {
             Box::pin(self.ask_about_google(
-                session_id, caller_app, tool_name, tool_args, q, event_tx,
+                session_id, caller_app, tool_name, tool_args, q, timed_out, event_tx,
             ))
         };
 
         if actions::TOOLS.contains(&tool_name) {
-            let _alone = self.google_change.lock().await;
+            let mut alone = self.google_change.lock().await;
+            if alone.is_some_and(|at| at > came) {
+                timed_out.store(true, Ordering::SeqCst);
+            }
             // As they are now, not before an earlier change was asked about.
             let accounts = hub.accounts(caller_app).await;
             let saved = self.saved_for_google(caller_app).await;
@@ -7156,7 +7205,7 @@ impl AgentLoop {
                 let asker = self.google_asker.lock();
                 asker.unwrap_or_else(|e| e.into_inner()).clone()
             };
-            return action
+            let done = action
                 .carry_out(&actions::Run {
                     desk: &desk,
                     unattended: self.hitl_auto_reject,
@@ -7165,12 +7214,15 @@ impl AgentLoop {
                     model,
                 })
                 .await;
+            if timed_out.load(Ordering::SeqCst) {
+                *alone = Some(std::time::Instant::now());
+            }
+            return done;
         }
 
         let accounts = hub.accounts(caller_app).await;
         let mut job =
             crate::google::tools::Job::plan(tool_name, tool_args, self.access.as_ref(), &accounts)?;
-        let came = std::time::Instant::now();
         let mut unanswered = None;
         if job.question().is_some() {
             unanswered = Some(self.google_question.lock().await);
@@ -7184,6 +7236,7 @@ impl AgentLoop {
                 .is_some_and(|u| u.is_some_and(|at| at > came))
             {
                 // Nobody was there for the question before this one either.
+                timed_out.store(true, Ordering::SeqCst);
                 job.leave_out_asked("Nobody approved it in time.")?;
             } else {
                 let rules = job.rules();
@@ -7200,7 +7253,7 @@ impl AgentLoop {
                         job.leave_out_asked(&format!("The user said no: {why}"))?
                     }
                     Answered::No(None) => job.leave_out_asked("The user said no.")?,
-                    Answered::Revise(wish) => return Err(actions::to_revise(&wish)),
+                    Answered::Revise(wish) => return Ok(actions::to_revise(&wish)),
                     Answered::Nobody => {
                         if let Some(u) = unanswered.as_mut() {
                             **u = Some(std::time::Instant::now());
@@ -7508,6 +7561,7 @@ impl AgentLoop {
                 .tool_is_builtin(&caller_app, &tool_name, crate::google::SERVER)
         {
             let started = std::time::Instant::now();
+            let timed_out = std::sync::atomic::AtomicBool::new(false);
             let outcome = match &self.google {
                 Some(hub) => {
                     // Boxed: the compiler cannot otherwise tell that so deep
@@ -7521,6 +7575,7 @@ impl AgentLoop {
                             &tool_args,
                             allowed_dirs,
                             semaphore,
+                            &timed_out,
                             event_tx,
                         ));
                     run.await
@@ -7537,6 +7592,9 @@ impl AgentLoop {
                 tool_call_id: Some(tool_call_id),
                 session_id: Some(session_id.to_string()),
                 is_error: Some(is_error),
+                error_type: timed_out
+                    .into_inner()
+                    .then(|| "approval_timeout".to_string()),
                 ..Default::default()
             });
             return output;
@@ -8073,9 +8131,8 @@ impl AgentLoop {
                 // call did what it was for, which was to ask.
                 Some("revise") => {
                     let text = format!(
-                        "Not accepted yet. The user asked for revisions: {}
-
-Revise what you                          proposed accordingly and call {tool_name} again.",
+                        "Not accepted yet. The user asked for revisions: {}\n\nRevise what you \
+                         proposed accordingly and call {tool_name} again.",
                         message.as_deref().unwrap_or("(no details given)")
                     );
                     let _ = event_tx.send(SSEEvent {
@@ -8307,7 +8364,8 @@ mod hold_to_start_tests {
             }),
             _ => Some(AccessPolicy::uniform(Level::Off)),
         };
-        let held = |started: Option<&str>, now: &str| hold_to_start(started, now.into(), access);
+        let held =
+            |started: Option<&str>, now: &str| hold_to_start(started, now.into(), false, access);
         assert_eq!(held(Some("open"), "open").as_deref(), Some("open"));
         // The same limits under another name: the switch goes ahead.
         assert_eq!(held(Some("open"), "open2").as_deref(), Some("open2"));
@@ -8316,6 +8374,9 @@ mod hold_to_start_tests {
         assert_eq!(held(Some("strict"), "free").as_deref(), Some("strict"));
         assert_eq!(held(None, "free").as_deref(), Some("free"));
         assert_eq!(held(None, "strict"), None);
+        // What was read at Google stays where it may be read.
+        let marked = |now: &str| hold_to_start(Some("free"), now.into(), true, access);
+        assert_eq!(marked("free2").as_deref(), Some("free"));
     }
 }
 

@@ -407,8 +407,11 @@ impl HITLManager {
             if let Some(p) = self.pending.get_mut(id) {
                 p.escalated = once;
                 p.access = Some(capability.to_string());
-                // As the event says it: a sentence about the model, "wants to".
-                p.reason = Some(reason.to_string());
+                if capability == crate::google::SERVER {
+                    // As the event says it: a sentence about the model, "wants
+                    // to".
+                    p.reason = Some(reason.to_string());
+                }
             }
         }
         decision
@@ -512,14 +515,14 @@ impl HITLManager {
             }
         }
 
-        // A question the provider's permissions put for this call alone: the
-        // yes counts once, whatever was sent, and nothing is saved.
-        let decision =
-            if decision == "always_allow" && pending.escalated && pending.access.is_some() {
-                "allow"
-            } else {
-                decision
-            };
+        let decision = match decision {
+            // Another word for it, which the waiting call need not know.
+            "proceed" => "allow",
+            // A question the provider's permissions put for this call alone:
+            // the yes counts once, whatever was sent, and nothing is saved.
+            "always_allow" if pending.escalated && pending.access.is_some() => "allow",
+            d => d,
+        };
         let message = message
             .map(str::trim)
             .filter(|m| !m.is_empty())

@@ -57,7 +57,14 @@ fn look(tool: &str, args: &Value) -> Option<Value> {
             "id": id("draftId"), "messageId": "m2", "subject": "Hello",
             "toRecipients": ["ana@example.com"], "plaintextBody": "Hi Ana",
         }),
-        "get_message" => json!({"id": id("messageId"), "attachments": []}),
+        "get_message" => {
+            // Only the one from Ana has any.
+            let files = match id("messageId").as_str() {
+                "m1" => json!([{"filename": "menu.pdf"}, {"filename": "map\u{202E}.png"}]),
+                _ => json!([]),
+            };
+            json!({"id": id("messageId"), "attachments": files})
+        }
         "list_drafts" => json!({"drafts": [{"id": "d9", "threadId": "t9"}]}),
         "list_labels" => json!({"labels": [
             {"labelId": "L1", "name": "Bills", "labelType": "USER"}]}),
@@ -629,10 +636,43 @@ async fn files_come_from_the_chat_and_keep_their_bytes() {
     assert_eq!(sent["base64Content"], "iVBORw==".replace("Rw==", "R/8="));
     assert_eq!(sent["disableConversionToGoogleType"], true);
 
+    // A PDF that is all ASCII is a PDF.
+    let path = w.dir.path().join("small.pdf");
+    std::fs::write(&path, "%PDF-1.4").unwrap();
+    let args = json!({"path": path.to_string_lossy(), "as_google_file": true});
+    let t = w.run(with("ask"), actions::DRIVE_SAVE, args).await;
+    let sent = &t.did[0].args;
+    assert_eq!(sent["contentMimeType"], "application/pdf");
+    assert_eq!(sent["base64Content"], "JVBERi0xLjQ=");
+    assert!(sent["textContent"].is_null());
+    assert!(t.card().contains("converted"), "{}", t.card());
+
     let other = tempfile::NamedTempFile::new().unwrap();
     let args = json!({"path": other.path().to_string_lossy()});
     let t = w.run(with("on"), actions::DRIVE_SAVE, args).await;
     assert!(t.did.is_empty() && t.text().contains("not one of this chat's files"));
+}
+
+#[tokio::test]
+async fn a_forward_says_what_goes_along() {
+    let w = World::new(Ways::default()).await;
+    let args = json!({"forward": "gmail/me/t1", "cc": "ana@example.com"});
+    let t = w.run(with("on"), actions::MAIL_SEND, args).await;
+    assert_eq!(t.by(), ["kitty"], "{}", t.text());
+    assert!(t.card().contains("menu.pdf, map.png"), "{}", t.card());
+    assert!(t.result.is_ok() && t.reached, "{}", t.text());
+    assert!(t.text().contains("ana@example.com"), "{}", t.text());
+}
+
+#[tokio::test]
+async fn a_draft_is_not_answered_or_passed_on() {
+    let w = World::new(Ways::default()).await;
+    for way in ["reply_to", "forward"] {
+        let args = json!({way: "gmail/me/draft:d1", "to": "ana@example.com", "body": "x"});
+        let t = w.run(with("on"), actions::MAIL_SEND, args).await;
+        assert!(t.text().contains("is a draft"), "{}", t.text());
+        assert!(t.did.is_empty() && t.asked.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +744,8 @@ async fn changes_asked_for_are_not_a_no() {
         let t = w
             .run(one, actions::MAIL_SEND, mail("ana@example.com"))
             .await;
-        assert!(t.result.is_err() && !t.reached);
+        // Not a failed call: it did ask.
+        assert!(t.result.is_ok() && !t.reached);
         assert!(t.text().contains("make it shorter"), "{}", t.text());
         assert!(!t.text().contains("Stop here"), "{}", t.text());
     }

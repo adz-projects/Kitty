@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::AppState;
-use crate::google::{sign_in, GoogleHub};
+use crate::google::sign_in::{self, Renamed};
+use crate::google::GoogleHub;
 use crate::storage::apps::AppIdentity;
 use crate::storage::google_accounts::{self, Row};
 
@@ -86,7 +87,7 @@ pub async fn rename(
     Path(id): Path<String>,
     Json(body): Json<Rename>,
 ) -> Response {
-    let name: String = body.name.trim().chars().take(60).collect();
+    let name = sign_in::short_name(&body.name);
     if name.is_empty() {
         return err(StatusCode::BAD_REQUEST, "an account needs a name");
     }
@@ -94,13 +95,11 @@ pub async fn rename(
         Ok(h) => h,
         Err(r) => return r,
     };
-    if let Err(e) = sign_in::name_is_free(hub, &identity.app_id, &id, &name).await {
-        return err(StatusCode::CONFLICT, e);
-    }
-    match google_accounts::rename(&state.db, &identity.app_id, &id, &name).await {
-        Ok(true) => Json(json!({"ok": true})).into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such account"),
-        Err(e) => no_storage(e),
+    match hub.rename(&identity.app_id, &id, &name).await {
+        Ok(Renamed::Done) => Json(json!({"ok": true})).into_response(),
+        Ok(Renamed::Taken) => err(StatusCode::CONFLICT, sign_in::name_taken(&name)),
+        Ok(Renamed::NoAccount) => err(StatusCode::NOT_FOUND, "no such account"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -191,7 +190,7 @@ pub async fn sign_in_cancel(
     Extension(identity): Extension<AppIdentity>,
 ) -> Response {
     if let Some(hub) = state.agent.google() {
-        hub.cancel_sign_in(&identity.app_id);
+        hub.cancel_sign_in(&identity.app_id).await;
     }
     Json(json!({"ok": true})).into_response()
 }

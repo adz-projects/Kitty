@@ -82,11 +82,13 @@ pub async fn start(
         // Short: a model copies it with every item it opens.
         req.account = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     }
-    let services: Vec<Service> = req
-        .services
-        .iter()
-        .map(|s| Service::from_id(s).ok_or_else(|| format!("there is no Google service {s:?}")))
-        .collect::<Result<_, _>>()?;
+    let mut services: Vec<Service> = Vec::new();
+    for s in &req.services {
+        let s = Service::from_id(s).ok_or_else(|| format!("there is no Google service {s:?}"))?;
+        if !services.contains(&s) {
+            services.push(s);
+        }
+    }
     if services.is_empty() {
         return Err("Choose at least one Google service.".into());
     }
@@ -95,9 +97,9 @@ pub async fn start(
             .await
             .map_err(not_read)
     };
-    let name = req.name.trim().to_string();
-    if !name.is_empty() {
-        name_is_free(hub, app_id, &req.account, &name).await?;
+    req.name = short_name(&req.name);
+    if !req.name.is_empty() && !name_is_free(hub, app_id, &req.account, &req.name).await? {
+        return Err(name_taken(&req.name));
     }
     let existing = stored(req.account.clone()).await?;
     if !new && existing.is_none() {
@@ -121,11 +123,10 @@ pub async fn start(
     let wanted = scopes::wanted(&services, access);
     let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
 
-    // The port a web client needs must be free of an earlier attempt first.
-    if let Some((_, mut old)) = hub.sign_ins.remove(app_id) {
-        old.task.abort();
-        let _ = (&mut old.task).await;
-    }
+    // The port a web client needs must be free of an earlier attempt first,
+    // and two asked for at once must not both take it.
+    let _one = hub.starting.lock().await;
+    hub.cancel_sign_in(app_id).await;
     let sign_in = SignIn::start(&key, &wanted, existing.as_ref().map(|r| r.email.as_str()))
         .await
         .map_err(|e| e.to_string())?;
@@ -136,12 +137,17 @@ pub async fn start(
         let (hub, app_id) = (hub.clone(), app_id.to_string());
         tokio::spawn(async move {
             let outcome = match sign_in.finish(hub.oauth(), WAIT).await {
-                Ok(tokens) => hub
-                    .keep(&app_id, &req, new, &services, access, &key, tokens)
-                    .await
-                    .map(|()| Outcome::Connected {
+                Ok(tokens) => {
+                    let kept = hub
+                        .keep(&app_id, &req, new, &services, access, &key, tokens)
+                        .await;
+                    if kept.is_err() && new {
+                        hub.tokens.remove(&(app_id.clone(), req.account.clone()));
+                    }
+                    kept.map(|()| Outcome::Connected {
                         account: req.account.clone(),
-                    }),
+                    })
+                }
                 Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(outcome.unwrap_or_else(|message| Outcome::Failed { message }));
@@ -163,23 +169,45 @@ fn not_read(e: crate::error::StorageError) -> String {
     "Kitty could not read or save its Google accounts.".to_string()
 }
 
+/// A name as it is kept: short, on one line, and nothing hidden in it.
+pub fn short_name(given: &str) -> String {
+    let name: String = kitty_google::write::one_line(given)
+        .chars()
+        .take(60)
+        .collect();
+    name.trim_end().to_string()
+}
+
+pub fn name_taken(name: &str) -> String {
+    format!("Another account is already called {name}.")
+}
+
 /// A model tells accounts apart by name, so no two have the same.
-pub async fn name_is_free(
+async fn name_is_free(
     hub: &GoogleHub,
     app_id: &str,
     account: &str,
     name: &str,
-) -> Result<(), String> {
-    let same = |a: &str| a.to_lowercase() == name.trim().to_lowercase();
-    let taken = google_accounts::list(&hub.pool, app_id)
+) -> Result<bool, String> {
+    let accounts = google_accounts::list(&hub.pool, app_id)
         .await
-        .map_err(not_read)?
+        .map_err(not_read)?;
+    Ok(is_free(&accounts, account, name))
+}
+
+fn is_free(accounts: &[Row], account: &str, name: &str) -> bool {
+    let same = |a: &str| a.to_lowercase() == name.to_lowercase();
+    !accounts
         .iter()
-        .any(|r| r.id != account && (same(&r.name) || same(&r.email)));
-    if taken {
-        return Err(format!("Another account is already called {name}."));
-    }
-    Ok(())
+        .any(|r| r.id != account && (same(&r.name) || same(&r.email)))
+}
+
+/// What came of giving an account another name.
+#[derive(Debug, PartialEq)]
+pub enum Renamed {
+    Done,
+    Taken,
+    NoAccount,
 }
 
 impl GoogleHub {
@@ -200,8 +228,31 @@ impl GoogleHub {
         }
     }
 
-    pub fn cancel_sign_in(&self, app_id: &str) {
-        self.sign_ins.remove(app_id);
+    /// Stop the sign-in the app has going, if any. Its port is free after.
+    pub async fn cancel_sign_in(&self, app_id: &str) {
+        let old = self.sign_ins.remove(app_id);
+        if let Some((_, mut old)) = old {
+            old.task.abort();
+            let _ = (&mut old.task).await;
+        }
+    }
+
+    /// Call an account `name` ([`short_name`]).
+    pub async fn rename(&self, app_id: &str, id: &str, name: &str) -> Result<Renamed, String> {
+        let _one = self.naming.lock().await;
+        if !name_is_free(self, app_id, id, name).await? {
+            return Ok(Renamed::Taken);
+        }
+        google_accounts::rename(&self.pool, app_id, id, name)
+            .await
+            .map_err(not_read)
+            .map(|found| {
+                if found {
+                    Renamed::Done
+                } else {
+                    Renamed::NoAccount
+                }
+            })
     }
 
     /// Store a finished sign-in.
@@ -224,6 +275,8 @@ impl GoogleHub {
         // refresh of the old sign-in must not write over this one.
         let slot = self.slot(app_id, &req.account);
         let mut kept = slot.lock().await;
+        // And no other account takes the name or the address meanwhile.
+        let _one = self.naming.lock().await;
         let accounts = google_accounts::list(&self.pool, app_id)
             .await
             .map_err(not_read)?;
@@ -244,6 +297,14 @@ impl GoogleHub {
         {
             return Err(format!("{email} is already connected."));
         }
+        let name = match (req.name.as_str(), existing) {
+            ("", Some(r)) => r.name.clone(),
+            ("", None) => email.clone(),
+            (name, _) => name.to_string(),
+        };
+        if !is_free(&accounts, &req.account, &name) {
+            return Err(name_taken(&name));
+        }
         let refresh = tokens.refresh.as_ref().ok_or(
             "Google gave no lasting sign-in. Remove Kitty's access at \
              myaccount.google.com/connections, then connect again.",
@@ -252,11 +313,7 @@ impl GoogleHub {
         let mut row = Row {
             app_id: app_id.to_string(),
             id: req.account.clone(),
-            name: match (req.name.trim(), existing) {
-                ("", Some(r)) => r.name.clone(),
-                ("", None) => email.clone(),
-                (name, _) => name.chars().take(60).collect(),
-            },
+            name,
             email,
             client_id: String::new(),
             client_secret: None,

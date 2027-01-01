@@ -188,6 +188,10 @@ pub async fn delete_me(
         }
     }
 
+    // Before anything else: a sign-in that ends now would add an account.
+    if let Some(google) = state.agent.google() {
+        google.forget_app(&app_id).await;
+    }
     // Take down what is live before the rows it was built from disappear.
     let owned = |table: &'static str| {
         let db = state.db.clone();
@@ -205,13 +209,30 @@ pub async fn delete_me(
             tracing::warn!("purge: could not stop schedule {id}: {e}");
         }
     }
+    // Each chat's own tool folder, with what was downloaded to it. Known only
+    // while the servers that keep them are connected.
+    let sessions = owned("sessions").await;
+    let mut folders = Vec::new();
+    for id in &sessions {
+        let metadata = crate::storage::sessions::get_session(&state.db, id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.metadata)
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let scope = crate::agent::sandbox::tool_scope(&metadata, id);
+        for dir in state.mcp.chat_store_dirs(&app_id, &scope) {
+            folders.push((scope.clone(), dir));
+        }
+    }
     for id in owned("mcp_servers").await {
         state.mcp.disconnect_server(&id).await;
     }
     let providers = owned("providers").await;
     // The rows go with the purge; the in-memory state built for them (replay
     // buffers, cached workspace listings) would otherwise outlive them.
-    for id in owned("sessions").await {
+    for id in sessions {
         state.agent.forget_session(&id);
         state.replay.forget(&id);
     }
@@ -228,11 +249,22 @@ pub async fn delete_me(
     // Synchronously, before responding, as for a plain revocation.
     state.key_cache.invalidate(&app_id);
     state.agent.decider().evict(&app_id);
-    if let Some(google) = state.agent.google() {
-        google.forget_app(&app_id);
-    }
     state.agent.approval_policies().evict(&app_id);
 
+    for (scope, dir) in folders {
+        if !matches!(
+            crate::storage::sessions::tool_scope_in_use(&state.db, &scope).await,
+            Ok(false)
+        ) {
+            continue;
+        }
+        match tokio::fs::remove_dir_all(&dir).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(dir, "purge: could not remove a chat's tool folder: {e}")
+            }
+            _ => {}
+        }
+    }
     let dir = state.plugins.data_dir().join("apps").join(&app_id);
     let files_removed = remove_dir_with_retry(&dir).await;
     Json(json!({

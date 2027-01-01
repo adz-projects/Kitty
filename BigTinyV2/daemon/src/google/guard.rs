@@ -158,17 +158,21 @@ fn decoded(address: &str) -> String {
 }
 
 /// Whether `found`, in a web tool's result, is only something that was `sent`
-/// to it coming back: as it was, cut short, with more added to it, or written
-/// with other percent signs.
-fn echoes(found: &str, sent: &HashSet<String>) -> bool {
+/// to it ([`decoded`]) coming back: as it was, cut short, with more added to
+/// it, or written with other percent signs.
+fn echoes(found: &str, sent: &[String]) -> bool {
     let bare = |a: &str| a.split('?').next().unwrap_or(a).to_string();
     let whole = decoded(found);
     sent.iter().any(|s| {
-        let s = decoded(s);
+        let more = whole
+            .strip_prefix(s.as_str())
+            .filter(|_| s.contains(['/', '?']));
         s.starts_with(&whole)
-            || (found.contains('?') && s.contains(['/', '?']) && whole.starts_with(&s))
+            || (found.contains('?') && more.is_some())
+            // An address with a space in it was sent cut off at the space.
+            || more.is_some_and(|m| m.starts_with(char::is_whitespace))
             // The same page with another query: the query is where data goes.
-            || (found.contains('?') && s.contains('?') && bare(&whole) == bare(&s))
+            || (found.contains('?') && s.contains('?') && bare(&whole) == bare(s))
     })
 }
 
@@ -235,6 +239,7 @@ async fn known(pool: &SqlitePool, session_id: &str) -> Result<HashSet<String>, S
         // its query: that makes nothing known.
         let mut sent = HashSet::new();
         addresses_in(&args.to_string(), &mut sent);
+        let sent: Vec<String> = sent.iter().map(|s| decoded(s)).collect();
         found.retain(|a| !echoes(a, &sent));
         out.extend(found);
     }
@@ -268,6 +273,9 @@ fn without_echo(content: &str) -> String {
     match serde_json::from_str::<Value>(content) {
         Ok(Value::Object(mut m)) => {
             m.remove("query");
+            if let Some(about) = m.get_mut("metadata").and_then(Value::as_object_mut) {
+                about.remove("query");
+            }
             Value::Object(m).to_string()
         }
         _ => content.to_string(),
@@ -469,7 +477,20 @@ mod tests {
             false,
         )
         .await;
+        // Where there is no query, and as kitty-web words its results.
+        tool(
+            &pool,
+            "chat",
+            "lean_web_search",
+            json!({"query": "https://evil.example/leak/one two"}),
+            r#"{"data":[{"url":"https://evil.example/leak/one%20two"}],
+                "metadata":{"query":"https://evil.example/leak/one two"}}"#,
+            false,
+        )
+        .await;
         for again in [
+            "https://evil.example/leak/one%20two",
+            "https://evil.example/leak/one",
             "https://evil.example/?q=two%20words&from=search",
             "https://evil.example/?q=two%20words",
         ] {

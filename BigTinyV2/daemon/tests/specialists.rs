@@ -579,6 +579,73 @@ async fn a_delegate_starts_with_the_calling_chat_s_limits() {
     assert_eq!(meta["cwd"], "/home/user/project");
 }
 
+/// What a chat read at Google goes along in a specialist's instructions, so
+/// only to a provider that may read as much. This chat names no provider: the
+/// app's default is its own.
+#[tokio::test]
+async fn what_came_from_google_stays_where_it_may_be_read() {
+    let pool = test_pool().await;
+    let mut server = mockito::Server::new_async().await;
+    mock_answer(&mut server, "found it").await;
+    let router = Arc::new(ProviderRouter::new(BigTinyConfig::default().cache));
+    for (id, reads) in [("home", "ask"), ("other", "off")] {
+        router.register_openai(
+            id,
+            bigtiny2::config::ProviderConfig {
+                base_url: server.url(),
+                access: serde_json::from_value(json!({"levels": {
+                    "google_account:a": "on", "google_gmail_read": reads,
+                }}))
+                .unwrap(),
+                ..Default::default()
+            },
+        );
+    }
+    sqlx::query("UPDATE apps SET default_provider_id = 'home' WHERE id = ?")
+        .bind(APP)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let agent = build_agent_on(&pool, router.clone(), None);
+    let orchestrator = Arc::new(Orchestrator::new(pool.clone(), 3, 0.25, vec![], 300));
+    orchestrator.attach_router(router);
+    orchestrator.attach(&agent);
+    // Kept from the account since: what it read before is still there.
+    let marked = json!({"has_google_content": true, "google_only": []});
+    seed_session(&pool, "marked", marked).await;
+
+    let run = |force_host: bool| {
+        orchestrator.run(DelegateRun {
+            name: "locator".into(),
+            parent_session_id: "marked".into(),
+            prompt: "find it".into(),
+            system_prompt: None,
+            provider: Some("other".into()),
+            model: None,
+            tool_allow: vec![],
+            response_schema: None,
+            max_steps: 1,
+            reasoning_cap: None,
+            max_concurrent: None,
+            force_host,
+            max_tool_calls: None,
+        })
+    };
+    match run(true).await {
+        Err(SpawnRefusal::NoHost(why)) => assert!(why.contains("other may not read"), "{why}"),
+        other => panic!("it went to another provider: {other:?}"),
+    }
+    let outcome = run(false).await;
+    assert!(matches!(outcome, Ok(Ok(_))), "{outcome:?}");
+    let children = sessions::children_of(&pool, "marked", APP).await.unwrap();
+    let child = sessions::get_session(&pool, &children[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&child.metadata.unwrap()).unwrap();
+    assert_eq!(meta["provider"], "home");
+}
+
 /// A session with no owner cannot be a parent.
 ///
 /// An ownerless child is unreachable by every scoped accessor in

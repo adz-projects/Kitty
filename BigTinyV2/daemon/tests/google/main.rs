@@ -254,9 +254,36 @@ async fn signing_in_keeps_what_google_granted() {
         "{outcome:?}"
     );
 
+    // Nor by what the first one's address is called.
+    google_accounts::put(
+        &pool,
+        &google_accounts::Row {
+            id: "two".into(),
+            email: "two@example.com".into(),
+            name: "two@example.com".into(),
+            ..row.clone()
+        },
+    )
+    .await
+    .unwrap();
+    for (name, outcome) in [
+        ("WORK", sign_in::Renamed::Taken),
+        ("me@example.com", sign_in::Renamed::Taken),
+        ("Club", sign_in::Renamed::Done),
+    ] {
+        assert_eq!(
+            hub.rename(APP, "two", name).await.unwrap(),
+            outcome,
+            "{name}"
+        );
+    }
+    let nobody = hub.rename(APP, "three", "Else").await.unwrap();
+    assert_eq!(nobody, sign_in::Renamed::NoAccount);
+    assert_eq!(sign_in::short_name(" A\u{202E}b\n c "), "Ab c");
+
     // Cancelled: nothing waits, and the address no longer answers.
     let gone = sign_in::start(&hub, APP, other_name()).await.unwrap();
-    hub.cancel_sign_in(APP);
+    hub.cancel_sign_in(APP).await;
     assert!(hub.sign_in_outcome(APP, &gone.id, wait).await.is_none());
 }
 

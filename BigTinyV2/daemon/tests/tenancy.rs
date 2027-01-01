@@ -2683,6 +2683,24 @@ async fn purging_an_app_removes_its_data_and_only_its_data() {
         .await
         .unwrap();
 
+    // What its chats downloaded, in the folders its web server keeps.
+    let home = tempfile::tempdir().unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_servers (id, name, transport, command, env, enabled, app_id) \
+         VALUES ('web', 'kitty-web', 'in_process', 'kitty-web', ?, 1, ?)",
+    )
+    .bind(serde_json::json!({"KITTY_PLUGIN_HOME": home.path().to_string_lossy()}).to_string())
+    .bind(APP_A)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    state.mcp.connect_server("web").await.unwrap();
+    let store = |chat: &str| home.path().join(".cache/kitty-chats").join(chat);
+    for chat in [&mine, &theirs] {
+        std::fs::create_dir_all(store(chat)).unwrap();
+        std::fs::write(store(chat).join("page.pdf"), "x").unwrap();
+    }
+
     let req = Request::builder()
         .method(Method::DELETE)
         .uri("/api/apps/me?purge=true")
@@ -2714,6 +2732,8 @@ async fn purging_an_app_removes_its_data_and_only_its_data() {
         .await
         .unwrap();
     assert_eq!(theirs_left, 1, "another app's session survives");
+    assert!(!store(&mine).exists(), "its chats' downloads are gone");
+    assert!(store(&theirs).exists());
 }
 
 /// The app-wide pending list answers for the caller's sessions only, and

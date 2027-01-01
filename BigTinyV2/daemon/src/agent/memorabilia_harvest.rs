@@ -442,9 +442,14 @@ async fn extract_file(path: PathBuf) -> Option<String> {
 async fn latest_user_message(pool: &SqlitePool, session_id: &str) -> Option<(i64, String)> {
     sqlx::query_as::<_, (i64, String)>(
         "SELECT rowid, COALESCE(content, '') FROM messages \
-         WHERE session_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 1",
+         WHERE session_id = ? AND role = 'user' \
+           AND NOT (COALESCE(content_format, '') = 'blocks' \
+                    AND instr(substr(content, 1, 200), ?) > 0) \
+         ORDER BY rowid DESC LIMIT 1",
     )
     .bind(session_id)
+    // A message the turn added itself, for what its tools returned.
+    .bind(crate::agent::user_text::TOOL_IMAGES)
     .fetch_optional(pool)
     .await
     .ok()
@@ -738,6 +743,36 @@ fn host_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pictures_a_tool_returned_are_nobodys_message() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, name) VALUES ('s', 's')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let pictures = serde_json::json!([
+            {"type": "text", "text": crate::agent::user_text::TOOL_IMAGES},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ])
+        .to_string();
+        assert!(crate::agent::user_text::is_tool_images(&pictures));
+        for (id, content, format) in [("1", "what I said", "text"), ("2", &pictures, "blocks")] {
+            sqlx::query(
+                "INSERT INTO messages (id, session_id, role, content, content_format) \
+                 VALUES (?, 's', 'user', ?, ?)",
+            )
+            .bind(id)
+            .bind(content)
+            .bind(format)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let (_, said) = latest_user_message(&pool, "s").await.unwrap();
+        assert_eq!(said, "what I said");
+    }
 
     #[test]
     fn each_paste_is_its_own_source() {

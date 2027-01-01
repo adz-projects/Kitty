@@ -435,13 +435,12 @@ impl Orchestrator {
         // same single-slot llama-server the parent is using" (whose KV cache the
         // delegate would evict on every call) apart from "some other
         // single-slot server" (which costs the parent nothing).
-        let parent_provider = parent_meta
+        let pinned = parent_meta
             .get("provider")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-
-        // What the parent may do, and so the most its delegate may.
-        let parent_policy = match self.router.get() {
+        // A chat that names none is on the app's default.
+        let parent_provider = match self.router.get() {
             Some(router) => {
                 let default = crate::storage::apps::get_app(&self.db, &app_id)
                     .await
@@ -449,15 +448,24 @@ impl Orchestrator {
                     .flatten()
                     .and_then(|a| a.default_provider_id);
                 router
-                    .resolve_provider_for_app(
-                        &app_id,
-                        parent_provider.as_deref(),
-                        default.as_deref(),
-                    )
+                    .resolve_provider_for_app(&app_id, pinned.as_deref(), default.as_deref())
                     .ok()
-                    .and_then(|p| router.access(&p))
             }
-            None => None,
+            None => pinned,
+        };
+
+        // What the parent may do, and so the most its delegate may.
+        let parent_policy = self
+            .router
+            .get()
+            .zip(parent_provider.as_deref())
+            .and_then(|(router, p)| router.access(p));
+        // What its chat may have read at Google: also in accounts it has been
+        // kept from since.
+        let may_have_read = {
+            let mut meta = parent_meta.clone();
+            meta[crate::agent::access::META_GOOGLE_ACCOUNTS] = Value::Null;
+            crate::agent::access::for_session(&meta, parent_policy.clone())
         };
         let parent_access = crate::agent::access::for_session(&parent_meta, parent_policy);
 
@@ -466,12 +474,22 @@ impl Orchestrator {
             Some(router) => {
                 let mut candidates =
                     router.subagent_candidates(&app_id, parent_provider.as_deref());
+                let pin = spec
+                    .provider
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (p, spec.model.as_deref().filter(|m| !m.is_empty())));
+                let mut kept_from = None;
                 // What a chat read in Google goes along in the instructions:
                 // only to a provider that may read as much.
                 if crate::google::is_marked(&parent_meta) {
+                    let named = |l: &[crate::agent::subagent_pick::Candidate]| {
+                        pin.filter(|(p, _)| l.iter().any(|c| c.provider_id == *p))
+                    };
+                    let before = named(&candidates);
                     candidates.retain(|c| {
                         c.is_parent_provider
-                            || match (&parent_access, router.access(&c.provider_id)) {
+                            || match (&may_have_read, router.access(&c.provider_id)) {
                                 (Some(here), Some(there)) => there.reads_as_much_google_as(here),
                                 _ => false,
                             }
@@ -483,12 +501,15 @@ impl Orchestrator {
                                 .into(),
                         ));
                     }
+                    if named(&candidates).is_none() {
+                        kept_from = before.map(|(p, _)| {
+                            format!(
+                                "{p} may not read the content from the user's Google account that \
+                                 this chat holds"
+                            )
+                        });
+                    }
                 }
-                let pin = spec
-                    .provider
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| (p, spec.model.as_deref().filter(|m| !m.is_empty())));
                 let decision = match (spec.force_host, pin) {
                     (true, Some((provider, model))) => {
                         subagent_pick::choose_forced(&candidates, provider, model)
@@ -504,12 +525,13 @@ impl Orchestrator {
                         model,
                         note,
                     } => {
-                        if let Some(n) = note {
-                            notes.push(n);
-                        }
+                        notes.extend(kept_from);
+                        notes.extend(note);
                         (Some(provider_id), model)
                     }
-                    Decision::Refused { reason } => return Err(SpawnRefusal::NoHost(reason)),
+                    Decision::Refused { reason } => {
+                        return Err(SpawnRefusal::NoHost(kept_from.unwrap_or(reason)))
+                    }
                 }
             }
             // No router attached (tests). Fall back to whatever the definition

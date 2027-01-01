@@ -57,10 +57,10 @@ pub struct SearchArgs {
     pub query: String,
     /// Any of "gmail", "drive", "calendar", "tasks", "contacts". Left out:
     /// everything but contacts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub sources: Option<Vec<String>>,
     /// Names or addresses of the accounts to search. Left out: all of them.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub accounts: Option<Vec<String>>,
     /// Only from this day on, YYYY-MM-DD.
     #[serde(default)]
@@ -68,6 +68,24 @@ pub struct SearchArgs {
     /// Only before this day, YYYY-MM-DD.
     #[serde(default)]
     pub before: Option<String>,
+}
+
+/// A list, or the one name a model gives in its place.
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        One(String),
+        Many(Vec<String>),
+    }
+    let given = match Option::<Either>::deserialize(d)? {
+        None => return Ok(None),
+        Some(Either::One(s)) => vec![s],
+        Some(Either::Many(l)) => l,
+    };
+    Ok(Some(
+        given.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+    ))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -85,7 +103,7 @@ pub struct AgendaArgs {
     #[serde(default)]
     pub to: Option<String>,
     /// Names or addresses of the accounts to look at. Left out: all of them.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_more")]
     pub accounts: Option<Vec<String>>,
 }
 
@@ -543,6 +561,13 @@ impl Job {
                 if query.words.is_empty() && query.after.is_none() && query.before.is_none() {
                     return Err("give `query` some words, or a day in `after` or `before`".into());
                 }
+                if let (Some(after), Some(before)) = (&query.after, &query.before) {
+                    if before <= after {
+                        return Err(
+                            "`before` must be a later day than `after`; it is not included".into(),
+                        );
+                    }
+                }
                 let sources = sources(a.sources.as_deref())?;
                 let chosen = choose(&allowed, a.accounts.as_deref())?;
                 let targets = spread(&chosen, sources.as_deref(), &mut notes);
@@ -796,7 +821,7 @@ fn sources(given: Option<&[String]>) -> Result<Option<Vec<Service>>, String> {
         return Ok(None);
     };
     let mut out = Vec::new();
-    for name in given {
+    for name in given.iter().flat_map(|g| g.split(',')) {
         let id = name.trim().to_lowercase();
         let service = Service::from_id(match id.as_str() {
             "mail" | "email" => "gmail",
@@ -969,7 +994,7 @@ fn local_time(when: &str) -> Option<chrono::NaiveDateTime> {
     if let Ok(t) = chrono::DateTime::parse_from_rfc3339(when) {
         return Some(t.with_timezone(&chrono::Local).naive_local());
     }
-    ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
         .iter()
         .find_map(|f| chrono::NaiveDateTime::parse_from_str(when, f).ok())
         .or_else(|| {

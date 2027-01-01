@@ -890,14 +890,17 @@ pub async fn approve_action(
     // another session" from "no such action" without iterating its private
     // map, so both are the same 404 here (either way, this session has no
     // such pending action).
+    let gone = || {
+        err_response(
+            StatusCode::NOT_FOUND,
+            format!("no pending action {} for session {id}", body.action_id),
+        )
+    };
     {
         let hitl = state.agent.hitl().lock().await;
         let pending = hitl.get_pending_approvals(&id);
         if !pending.iter().any(|p| p.action_id == body.action_id) {
-            return err_response(
-                StatusCode::NOT_FOUND,
-                format!("no pending action {} for session {id}", body.action_id),
-            );
+            return gone();
         }
     }
 
@@ -933,11 +936,15 @@ pub async fn approve_action(
     // every concurrent tool call's HITL check behind a DB write.
     let (decision, rules_to_persist, scope) = {
         let mut hitl = state.agent.hitl().lock().await;
-        let scope = hitl
+        // Looked up again: it may have run out since.
+        let Some(scope) = hitl
             .get_pending_approvals(&id)
             .into_iter()
             .find(|p| p.action_id == body.action_id)
-            .and_then(|p| p.scope.clone());
+            .map(|p| p.scope.clone())
+        else {
+            return gone();
+        };
         let (decision, rules) =
             hitl.record_decision(&body.action_id, &body.decision, body.message.as_deref());
         (decision, rules, scope)
