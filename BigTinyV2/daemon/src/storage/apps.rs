@@ -300,6 +300,7 @@ pub async fn purge_app(pool: &SqlitePool, app_id: &str) -> Result<PurgeCounts, S
         schedules: delete_owned(&mut tx, "DELETE FROM schedule_jobs WHERE app_id = ?", app_id)
             .await?,
     };
+    delete_owned(&mut tx, "DELETE FROM google_accounts WHERE app_id = ?", app_id).await?;
     delete_owned(&mut tx, "DELETE FROM app_plugins WHERE app_id = ?", app_id).await?;
     delete_owned(&mut tx, "DELETE FROM app_decider WHERE app_id = ?", app_id).await?;
     delete_owned(&mut tx, "DELETE FROM app_approval_policy WHERE app_id = ?", app_id).await?;

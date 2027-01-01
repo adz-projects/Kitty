@@ -746,7 +746,10 @@ pub fn qualify_relative_path_args(tool_name: &str, args: &mut Value, cwd: &str) 
     if SANDBOX_TOOLS.contains(&tool_name) {
         return qualify_sandbox_args(tool_name, args, cwd);
     }
-    if !tool_name.starts_with("lean_") && tool_name != "doc_open" {
+    if !tool_name.starts_with("lean_")
+        && tool_name != "doc_open"
+        && tool_name != crate::google::actions::DRIVE_SAVE
+    {
         return false;
     }
     let Some(obj) = args.as_object_mut() else {

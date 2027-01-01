@@ -9,7 +9,8 @@
 //! A session's policy ([`for_session`]) is its provider's, or everything when
 //! the user gave this one chat full access (`access_full`), and never more
 //! than the session that started it had (`access_ceiling`, which the
-//! orchestrator writes on a specialist's session).
+//! orchestrator writes on a specialist's session). A chat can also be kept to
+//! some of the Google accounts its provider may use (`google_only`).
 //!
 //! Where it is applied:
 //! - [`apply_to_session`], as a turn starts: memory, specialists and another
@@ -18,13 +19,19 @@
 //! - [`withheld`], for the tool list the model is offered;
 //! - [`judge`], for every call. This is the boundary; the list is a hint.
 //!
+//! Google's tools (`crate::google`) are the exception to "a row without one is
+//! not limited": without a policy that names both the account and the service,
+//! they are off. They have their own judge (`google::tools::plan`), since one
+//! search can cover several accounts and services at different levels.
+//!
 //! **To add a capability**: add its id to `bigtiny2_protocol::access`, the
 //! calls that need it to [`needs`] (or its session-wide effect to
 //! [`apply_to_session`]), and its words to [`describe`]. An app shows it by
 //! adding a row to its own list.
 
 use bigtiny2_protocol::access::{
-    AccessPolicy, Level, CHANGE_FILES, MEMORY, READ_FILES, SPECIALISTS, WORKING_FOLDER, WRITE_FILES,
+    AccessPolicy, Level, CHANGE_FILES, GOOGLE_ACCOUNT, MEMORY, READ_FILES, SPECIALISTS,
+    WORKING_FOLDER, WRITE_FILES,
 };
 use serde_json::{json, Value};
 use shell_policy::{Concern, Effect, Judgement};
@@ -34,6 +41,9 @@ pub const META_FULL: &str = "access_full";
 /// Session metadata: the most this session may do, whatever its provider
 /// allows.
 pub const META_CEILING: &str = "access_ceiling";
+/// Session metadata: the ids of the only Google accounts this chat may use.
+/// It narrows what the provider allows and never adds to it.
+pub const META_GOOGLE_ACCOUNTS: &str = "google_only";
 
 /// The policy a session runs under, or `None` when nothing limits it.
 pub fn for_session(metadata: &Value, provider: Option<AccessPolicy>) -> Option<AccessPolicy> {
@@ -41,18 +51,42 @@ pub fn for_session(metadata: &Value, provider: Option<AccessPolicy>) -> Option<A
     let own = match (full, provider) {
         // The scope stays the provider's: an answer saved while a chat had
         // full access is still that provider's.
-        (true, p) => Some(AccessPolicy {
-            scope: p.and_then(|p| p.scope),
-            ..AccessPolicy::uniform(Level::On)
-        }),
+        // And a Google account switched off for it stays off.
+        (true, p) => {
+            let p = p.unwrap_or_default();
+            let mut all = AccessPolicy::uniform(Level::On);
+            all.levels.extend(p.google_accounts());
+            all.scope = p.scope;
+            Some(all)
+        }
         (false, p) => p,
     };
     let ceiling = metadata
         .get(META_CEILING)
         .and_then(AccessPolicy::from_value);
-    match (own, ceiling) {
+    let mut policy = match (own, ceiling) {
         (Some(own), Some(ceiling)) => Some(own.stricter(&ceiling)),
         (own, ceiling) => own.or(ceiling),
+    };
+    if let Some(policy) = &mut policy {
+        keep_to_accounts(metadata, policy);
+    }
+    policy
+}
+
+fn keep_to_accounts(metadata: &Value, policy: &mut AccessPolicy) {
+    let Some(only) = metadata.get(META_GOOGLE_ACCOUNTS).filter(|v| !v.is_null()) else {
+        return;
+    };
+    // A list that cannot be read allows none.
+    let kept = |id: &str| {
+        only.as_array()
+            .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id)))
+    };
+    for (key, level) in policy.levels.iter_mut() {
+        if key.strip_prefix(GOOGLE_ACCOUNT).is_some_and(|id| !kept(id)) {
+            *level = Level::Off;
+        }
     }
 }
 
@@ -312,6 +346,29 @@ pub fn rule_applies(rule_scope: Option<&str>, scope: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_chat_can_be_kept_to_some_accounts_and_never_given_more() {
+        let provider = AccessPolicy::from_value(&json!({"levels": {
+            "google_account:a": "on", "google_account:b": "on", "google_account:c": "off",
+            "google_gmail_read": "on",
+        }}));
+        let levels = |meta: Value| {
+            let p = for_session(&meta, provider.clone()).unwrap();
+            ["a", "b", "c"].map(|id| p.google(&format!("google_account:{id}")) == Level::On)
+        };
+        assert_eq!(levels(json!({})), [true, true, false]);
+        assert_eq!(levels(json!({"google_only": null})), [true, true, false]);
+        assert_eq!(
+            levels(json!({"google_only": ["a", "c"]})),
+            [true, false, false]
+        );
+        assert_eq!(levels(json!({"google_only": []})), [false; 3]);
+        assert_eq!(levels(json!({"google_only": "a"})), [false; 3]);
+        // Full access does not undo it.
+        let full = json!({"google_only": ["b"], "access_full": true});
+        assert_eq!(levels(full), [false, true, false]);
+    }
+
     fn policy(v: Value) -> AccessPolicy {
         AccessPolicy::from_value(&v).unwrap()
     }
@@ -515,7 +572,10 @@ mod tests {
             panic!("asks");
         };
         assert!(once);
-        assert!(reason.contains("Read files and Write files are not both on"), "{reason}");
+        assert!(
+            reason.contains("Read files and Write files are not both on"),
+            "{reason}"
+        );
         assert_eq!(judge(&policy("on"), &call), Verdict::Allowed);
     }
 

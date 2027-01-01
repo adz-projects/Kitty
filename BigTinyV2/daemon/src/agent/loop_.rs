@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1596,6 +1596,15 @@ mod repeat_nudge_tests {
 type ScopeEntry = (String, Option<String>, Option<String>);
 
 /// Core agent loop: manages LLM turns, tool execution, HITL, and compaction.
+/// Why a call waits for the user, as it is shown to them.
+struct Pause {
+    reason: Option<String>,
+    escalated: bool,
+    access: Option<String>,
+    /// What to show instead of the arguments.
+    card: Option<Value>,
+}
+
 pub struct AgentLoop {
     /// Used only to resolve which app owns the session being run, and
     /// that app's default provider. Provider selection is per-app now, and
@@ -1712,6 +1721,18 @@ pub struct AgentLoop {
     /// Per-app decision models (`crate::decider`). `None` in loops built
     /// without an `Agent` (some tests), which behave as if no app had one.
     decider: Option<Arc<crate::decider::DeciderHub>>,
+    google: Option<Arc<crate::google::GoogleHub>>,
+    /// This turn's chat held something from Google when the turn began.
+    google_marked: bool,
+    /// This turn has sent, shared or trashed something at Google, or may
+    /// have. Another provider's model must not take it from there: it could
+    /// do it again.
+    google_reached_others: std::sync::atomic::AtomicBool,
+    /// Changes at Google are made one after the other: what the user is asked
+    /// about must not be changed by the next call while they read it.
+    google_change: tokio::sync::Mutex<()>,
+    /// The model at work, as a question about Google names it.
+    google_asker: std::sync::Mutex<String>,
     /// Per-app automatic approval (`agent::approval_policy`).
     approval_policies: Option<Arc<crate::agent::approval_policy::ApprovalPolicies>>,
     /// The session's owner and that app's default provider, read once per
@@ -1931,6 +1952,11 @@ impl AgentLoop {
             app_events: None,
             hitl_timeout: HITL_APPROVAL_TIMEOUT,
             decider: None,
+            google: None,
+            google_marked: false,
+            google_reached_others: Default::default(),
+            google_change: Default::default(),
+            google_asker: Default::default(),
             approval_policies: None,
             scope_cache: std::sync::Mutex::new(None),
             previous_user_cache: tokio::sync::OnceCell::new(),
@@ -2010,6 +2036,12 @@ impl AgentLoop {
     }
 
     /// Give this loop the per-app decision models.
+    pub fn with_google(mut self, hub: Option<Arc<crate::google::GoogleHub>>) -> Self {
+        self.context.no_learn_replies = hub.as_ref().map(|h| h.marks());
+        self.google = hub;
+        self
+    }
+
     pub fn with_decider(mut self, hub: Arc<crate::decider::DeciderHub>) -> Self {
         self.decider = Some(hub);
         self
@@ -2106,6 +2138,11 @@ impl AgentLoop {
             .access
             .as_ref()
             .is_some_and(|p| p.is_off(bigtiny2_protocol::access::MEMORY));
+        self.google_marked = crate::google::is_marked(&metadata);
+        *self.google_reached_others.get_mut() = false;
+        if let Some(hub) = &self.google {
+            hub.load_mark(session_id, &metadata);
+        }
         let metadata = metadata;
 
         let persona_override = metadata.get("persona_override").and_then(|v| v.as_str());
@@ -2306,6 +2343,27 @@ impl AgentLoop {
                 withheld = before - active_tools.len(),
                 "tools the provider's permissions switch off"
             );
+        }
+        // Google's: only with an account and a service this model may use.
+        if active_tools
+            .iter()
+            .any(|t| crate::google::tools::is_ours(&t.name))
+        {
+            let (app, _) = self.app_scope(session_id).await;
+            let accounts = match (&self.google, app) {
+                (Some(hub), Some(app)) => hub.accounts(&app).await,
+                _ => Vec::new(),
+            };
+            let offered = crate::google::tools::offered(
+                self.access.as_ref(),
+                &accounts,
+                self.hitl_auto_reject,
+            );
+            active_tools.retain(|t| {
+                !crate::google::tools::is_ours(&t.name)
+                    || offered.contains(t.name.as_str())
+                    || self.mcp.origin_of(&t.server_id) != crate::agent::access::Origin::Bundled
+            });
         }
         let mut active_tools = active_tools;
 
@@ -2852,7 +2910,11 @@ impl AgentLoop {
                 } else {
                     let pairs: Vec<(String, String)> = recent
                         .iter()
-                        .filter(|m| m.role == "user" || m.role == "assistant")
+                        // Not what was said about the user's Google content.
+                        .filter(|m| {
+                            m.role == "user"
+                                || (m.role == "assistant" && !self.holds_google(session_id))
+                        })
                         .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
                         .collect();
                     tool_gate::recent_state(&pairs, user_message)
@@ -4721,7 +4783,12 @@ impl AgentLoop {
                         // reintroduce the cross-provider switch through the
                         // back door, since the router is free to return a
                         // different id.
-                        if !self.fallback_cfg.enabled || host_pinned.is_some() {
+                        if !self.fallback_cfg.enabled
+                            || host_pinned.is_some()
+                            || self
+                                .google_reached_others
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             continue;
                         }
                         if let Ok(next_id) = self.resolve_provider(session_id, None).await {
@@ -5360,6 +5427,10 @@ impl AgentLoop {
                     real_notes.push(note);
                 }
             }
+            *self
+                .google_asker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = provider_model.clone();
             let step_started = std::time::SystemTime::now();
             let real_results = if real_calls.is_empty() {
                 Vec::new()
@@ -5912,6 +5983,7 @@ impl AgentLoop {
         };
         let mem_pool = pool.clone();
         let mem_session_id = session_id.to_string();
+        let holds_google = self.holds_google(session_id);
         // Which shown items the model used this turn: looked up by id, cited,
         // or carried into the answer (`Engine::used_items`).
         let mem_use = self.memorabilia_shown.take().map(|(event, shown)| {
@@ -5937,8 +6009,14 @@ impl AgentLoop {
                     engine.record_use(&event, &used).await;
                 }
             }
-            crate::agent::memorabilia_harvest::harvest_turn(&engine, &mem_pool, &mem_session_id)
-                .await;
+            crate::agent::memorabilia_harvest::harvest_turn(
+                &engine,
+                &mem_pool,
+                &mem_session_id,
+                // What was searched for may say what an email did.
+                !holds_google,
+            )
+            .await;
         });
     }
 
@@ -6824,6 +6902,309 @@ impl AgentLoop {
         self.failed_call_ids.remove(id).is_some()
     }
 
+    /// Put one pending call to the user and wait: their decision and message,
+    /// or `None` when nobody answered within the time also returned.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_person(
+        &self,
+        session_id: &str,
+        caller_app: &str,
+        tool_name: &str,
+        tool_args: &Value,
+        action_id: &str,
+        pause: Pause,
+        event_tx: &mpsc::UnboundedSender<SSEEvent>,
+    ) -> (Option<(String, Option<String>)>, Duration) {
+        let Pause {
+            reason,
+            escalated,
+            access,
+            card,
+        } = pause;
+        // Register the Notify *before* emitting HitlPause — Kitty's own
+        // frontend races to auto-decide/approve the instant it sees this
+        // event (see `stream.rs`'s `hitl_pause` handler), so if the
+        // `/approve` call's `resolve_approval` ran before this entry
+        // existed, its `notify_one()` would be lost (no entry to find),
+        // and the fresh `Notify` inserted afterward would then wait
+        // forever with nothing left to wake it.
+        let notify = self
+            .hitl_notifies
+            .entry(action_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone();
+
+        let pause = SSEEvent {
+            event_type: SSEEventType::HitlPause,
+            tool_name: Some(tool_name.to_string()),
+            tool_args: Some(tool_args.clone()),
+            session_id: Some(session_id.to_string()),
+            action_id: Some(action_id.to_string()),
+            content: reason.clone(),
+            reason,
+            escalated,
+            access,
+            card,
+            ..Default::default()
+        };
+        if let Some(hub) = &self.app_events {
+            hub.publish(caller_app, pause.clone());
+        }
+        let _ = event_tx.send(pause);
+
+        // Bounded wait, not an unconditional one: nothing guarantees a
+        // live approver is watching this session (recipe/scheduled runs
+        // call `run_turn_and_wait` with the SSE receiver discarded, so
+        // `HitlPause` above has no listener that could ever call
+        // `/approve`) — an unconditional `.await` here deadlocked those
+        // runs permanently, with no way to cancel a `run_turn_and_wait`
+        // call even from `shutdown()`. Timing out and falling through to
+        // the "denied" branch below fails safe rather than silently
+        // auto-executing an unattended tool call.
+        // A call that is itself a question for the user (a proposed task)
+        // waits as long as a checkpoint should, not an interruption.
+        let wait = {
+            let hitl = self.hitl.lock().await;
+            if crate::hitl::manager::is_always_ask(tool_name, &hitl.config) {
+                crate::hitl::manager::ALWAYS_ASK_TIMEOUT.max(self.hitl_timeout)
+            } else {
+                self.hitl_timeout
+            }
+        };
+        let timed_out = tokio::time::timeout(wait, notify.notified())
+            .await
+            .is_err();
+        self.hitl_notifies.remove(action_id);
+
+        let resolved: Option<(String, Option<String>)> = if timed_out {
+            // Remove the pending record AND any decision that raced in
+            // after the timeout: the pending-approvals API would
+            // otherwise show an approval no waiter will ever honor for
+            // ~1h (until `sweep_stale` reaps it), and a late decision
+            // must not resolve a call that has already failed closed.
+            let mut hitl = self.hitl.lock().await;
+            hitl.remove_pending(action_id);
+            None
+        } else {
+            let mut hitl = self.hitl.lock().await;
+            hitl.pop_decision(action_id)
+        };
+
+        let resolved_event = SSEEvent {
+            event_type: SSEEventType::HitlResolved,
+            tool_name: Some(tool_name.to_string()),
+            session_id: Some(session_id.to_string()),
+            action_id: Some(action_id.to_string()),
+            content: resolved.as_ref().map(|(d, _)| d.clone()),
+            // The user's message with a `revise` or `reject`.
+            reason: resolved.as_ref().and_then(|(_, m)| m.clone()),
+            // Lets a client that is showing this approval tell "answered
+            // elsewhere" from "nobody answered in time".
+            error_type: timed_out.then(|| "approval_timeout".to_string()),
+            ..Default::default()
+        };
+        if let Some(hub) = &self.app_events {
+            hub.publish(caller_app, resolved_event.clone());
+        }
+        let _ = event_tx.send(resolved_event);
+        (resolved, wait)
+    }
+
+    /// Put a question about Google to the user.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_about_google(
+        &self,
+        session_id: &str,
+        caller_app: &str,
+        tool_name: &str,
+        tool_args: &Value,
+        question: crate::google::actions::Question,
+        event_tx: &mpsc::UnboundedSender<SSEEvent>,
+    ) -> crate::google::actions::Answered {
+        use crate::google::actions::Answered;
+        let scope = self.access.as_ref().and_then(|p| p.scope.as_deref());
+        // With nobody to save the answer for, offer no saving.
+        let once = scope.is_none() || question.rules.is_empty();
+        let card = (!question.card.is_null()).then_some(question.card);
+        let action_id = {
+            let mut hitl = self.hitl.lock().await;
+            let decision = hitl.ask_for_access(
+                session_id,
+                tool_name,
+                tool_args,
+                crate::google::SERVER,
+                &question.reason,
+                once,
+            );
+            let id = decision.pending_action_id.unwrap_or_default();
+            hitl.set_pending_scope(&id, scope.map(String::from));
+            hitl.set_pending_rules(&id, question.rules);
+            if let Some(card) = &card {
+                hitl.set_pending_card(&id, card.clone());
+            }
+            id
+        };
+        let (answer, _) = self
+            .ask_person(
+                session_id,
+                caller_app,
+                tool_name,
+                tool_args,
+                &action_id,
+                Pause {
+                    reason: Some(question.reason),
+                    escalated: once,
+                    access: Some(crate::google::SERVER.to_string()),
+                    card,
+                },
+                event_tx,
+            )
+            .await;
+        match answer {
+            Some((d, _)) if ["allow", "proceed", "always_allow"].contains(&d.as_str()) => {
+                Answered::Yes
+            }
+            Some((_, why)) => Answered::No(why),
+            None => Answered::Nobody,
+        }
+    }
+
+    /// The names of the "always allow" answers about Google that count for
+    /// this chat's provider.
+    async fn saved_for_google(&self, caller_app: &str) -> HashSet<String> {
+        let scope = self.access.as_ref().and_then(|p| p.scope.as_deref());
+        hitl_rules::list_rules(&self.pool, caller_app)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                r.decision == "always_allow"
+                    && r.scope.is_some()
+                    && crate::agent::access::rule_applies(r.scope.as_deref(), scope)
+            })
+            .map(|r| r.tool_name)
+            .collect()
+    }
+
+    /// Run one of Google's tools: judge each account and service it touches,
+    /// ask about those at Ask in one question, then do what is allowed.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_google_tool(
+        &self,
+        hub: &crate::google::GoogleHub,
+        session_id: &str,
+        caller_app: &str,
+        tool_name: &str,
+        tool_args: &Value,
+        allowed_dirs: &[String],
+        semaphore: Arc<Semaphore>,
+        event_tx: &mpsc::UnboundedSender<SSEEvent>,
+    ) -> Result<String, String> {
+        use crate::google::actions::{self, Answered};
+        let accounts = hub.accounts(caller_app).await;
+        let ask = |q: actions::Question| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Answered> + Send + '_>,
+        > {
+            Box::pin(self.ask_about_google(
+                session_id, caller_app, tool_name, tool_args, q, event_tx,
+            ))
+        };
+
+        if actions::TOOLS.contains(&tool_name) {
+            let _alone = self.google_change.lock().await;
+            let desk = actions::Desk {
+                hub,
+                session: session_id,
+                policy: self.access.as_ref(),
+                accounts: &accounts,
+                files: actions::Files {
+                    allowed: allowed_dirs,
+                    anywhere: self.access.as_ref().is_some_and(|p| {
+                        p.level(bigtiny2_protocol::access::READ_FILES)
+                            == Some(bigtiny2_protocol::access::Level::On)
+                    }),
+                    protected: self.shell_scope.as_ref(),
+                },
+            };
+            // Not held while the user thinks, and that can be at any point
+            // from here on: the calls are few and small.
+            let action = {
+                let _permit = semaphore.acquire_owned().await;
+                actions::prepare(&desk, tool_name, tool_args).await?
+            };
+            let model = {
+                let asker = self.google_asker.lock();
+                asker.unwrap_or_else(|e| e.into_inner()).clone()
+            };
+            return action
+                .carry_out(&actions::Run {
+                    desk: &desk,
+                    saved: self.saved_for_google(caller_app).await,
+                    unattended: self.hitl_auto_reject,
+                    ask: &ask,
+                    reached_others: &self.google_reached_others,
+                    model,
+                })
+                .await;
+        }
+
+        let mut job =
+            crate::google::tools::Job::plan(tool_name, tool_args, self.access.as_ref(), &accounts)?;
+        if job.question().is_some() {
+            job.allow_saved(&self.saved_for_google(caller_app).await);
+        }
+        if let Some(reason) = job.question() {
+            if self.hitl_auto_reject {
+                job.leave_out_asked("It needs the user's approval, and nobody is here to give it.")?;
+            } else {
+                let rules = job.rules();
+                let card = Value::Null;
+                match ask(actions::Question {
+                    reason,
+                    card,
+                    rules,
+                })
+                .await
+                {
+                    Answered::Yes => job.allow_asked(),
+                    Answered::No(Some(why)) => {
+                        job.leave_out_asked(&format!("The user said no: {why}"))?
+                    }
+                    Answered::No(None) => job.leave_out_asked("The user said no.")?,
+                    Answered::Nobody => job.leave_out_asked("Nobody approved it in time.")?,
+                }
+            }
+        }
+        let _permit = semaphore.acquire_owned().await;
+        let chat = self
+            .chat_scopes
+            .get(session_id)
+            .map(|s| s.value().clone())
+            .unwrap_or_else(|| crate::agent::sandbox::safe_scope(session_id));
+        let downloads = self
+            .mcp
+            .chat_store_dirs(caller_app, &chat)
+            .into_iter()
+            .next()
+            .map(|d| std::path::PathBuf::from(d).join("downloads"));
+        let result = job.run(hub, downloads).await?;
+        // Before the model sees any of it.
+        hub.mark(session_id).await.map_err(|e| {
+            tracing::error!(session_id, "could not mark a chat with Google content: {e}");
+            "the result was not used: this chat could not be marked as holding it".to_string()
+        })?;
+        Ok(result)
+    }
+
+    /// Whether something from Google is in `session_id`.
+    fn holds_google(&self, session_id: &str) -> bool {
+        self.google_marked
+            || self
+                .google
+                .as_ref()
+                .is_some_and(|hub| hub.is_marked(session_id))
+    }
+
     /// Sandbox + HITL + execution for a single tool call. Never panics or
     /// returns an `Err` — every outcome is folded into the returned result
     /// string, since this runs inside a `join_all` alongside sibling calls.
@@ -7083,6 +7464,48 @@ impl AgentLoop {
         // failing outright or inheriting someone else's consent.
         let caller_app = self.app_scope(session_id).await.0.unwrap_or_default();
 
+        // Google's tools are judged and run on their own: one call can touch
+        // several accounts at different levels (`crate::google::tools`).
+        if crate::google::tools::is_ours(&tool_name)
+            && self
+                .mcp
+                .tool_is_builtin(&caller_app, &tool_name, crate::google::SERVER)
+        {
+            let started = std::time::Instant::now();
+            let outcome = match &self.google {
+                Some(hub) => {
+                    // Boxed: the compiler cannot otherwise tell that so deep
+                    // a future may move between threads.
+                    let run: futures::future::BoxFuture<'_, Result<String, String>> =
+                        Box::pin(self.run_google_tool(
+                            hub,
+                            session_id,
+                            &caller_app,
+                            &tool_name,
+                            &tool_args,
+                            allowed_dirs,
+                            semaphore,
+                            event_tx,
+                        ));
+                    run.await
+                }
+                None => Err("Google is not available".to_string()),
+            };
+            let is_error = outcome.is_err() && self.mark_failed(&tool_call_id);
+            let output = outcome.unwrap_or_else(|e| format!("[Tool '{tool_name}' error: {e}]"));
+            let _ = event_tx.send(SSEEvent {
+                event_type: SSEEventType::ToolFinish,
+                tool_name: Some(tool_name),
+                tool_result: Some(output.clone()),
+                duration_ms: Some(started.elapsed().as_millis() as i64),
+                tool_call_id: Some(tool_call_id),
+                session_id: Some(session_id.to_string()),
+                is_error: Some(is_error),
+                ..Default::default()
+            });
+            return output;
+        }
+
         // What the provider's permissions say about this call
         // (`agent::access`). `NotGoverned`, always when the app set none,
         // leaves every rule below as it was.
@@ -7130,6 +7553,52 @@ impl AgentLoop {
             return err;
         }
         let governed = !matches!(verdict, crate::agent::access::Verdict::NotGoverned);
+        // A chat with something from Google in it: what could carry it out is
+        // asked about each time (`crate::google::guard`).
+        let verdict = if self.holds_google(session_id) {
+            if crate::mcp::builtin::PATHWAY_TOOLS.contains(&tool_name.as_str())
+                && self.mcp.tool_is_builtin(&caller_app, &tool_name, "pathway")
+                && tool_name != "forget"
+            {
+                let err = "Nothing was remembered: this chat holds content from the user's \
+                           Google account, which is never learned from."
+                    .to_string();
+                let _ = event_tx.send(SSEEvent {
+                    event_type: SSEEventType::ToolFinish,
+                    tool_name: Some(tool_name),
+                    tool_result: Some(err.clone()),
+                    tool_call_id: Some(tool_call_id.clone()),
+                    session_id: Some(session_id.to_string()),
+                    is_error: Some(self.mark_failed(&tool_call_id)),
+                    ..Default::default()
+                });
+                return err;
+            }
+            let call = crate::google::guard::Call {
+                tool: &tool_name,
+                args: &tool_args,
+                origin: &self.mcp.origin_for_app(&caller_app, &tool_name),
+                runs_program: shell_judgement.as_ref().is_some_and(|j| {
+                    crate::agent::shell_scope::effect(&tool_args, j)
+                        == shell_policy::Effect::Execute
+                }),
+            };
+            match crate::google::guard::question(&self.pool, session_id, &call).await {
+                Some(why) => crate::agent::access::Verdict::Ask {
+                    capability: crate::google::META_MARK.to_string(),
+                    reason: match &verdict {
+                        crate::agent::access::Verdict::Ask { reason, .. } => {
+                            format!("{reason}; it {why}")
+                        }
+                        _ => why,
+                    },
+                    once: true,
+                },
+                None => verdict,
+            }
+        } else {
+            verdict
+        };
         let cleared = matches!(verdict, crate::agent::access::Verdict::Allowed);
 
         // Hard-deny a *write-class* tool that resolves to a path outside the
@@ -7537,91 +8006,23 @@ impl AgentLoop {
                 return err;
             }
 
-            // Register the Notify *before* emitting HitlPause — Kitty's own
-            // frontend races to auto-decide/approve the instant it sees this
-            // event (see `stream.rs`'s `hitl_pause` handler), so if the
-            // `/approve` call's `resolve_approval` ran before this entry
-            // existed, its `notify_one()` would be lost (no entry to find),
-            // and the fresh `Notify` inserted afterward would then wait
-            // forever with nothing left to wake it.
-            let notify = self
-                .hitl_notifies
-                .entry(action_id.clone())
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone();
-
-            let pause = SSEEvent {
-                event_type: SSEEventType::HitlPause,
-                tool_name: Some(tool_name.clone()),
-                tool_args: Some(tool_args.clone()),
-                session_id: Some(session_id.to_string()),
-                action_id: Some(action_id.clone()),
-                content: decision.reason.clone(),
-                reason: decision.reason.clone(),
-                escalated: escalated_by_containment,
-                access: asked_for.clone(),
-                ..Default::default()
-            };
-            if let Some(hub) = &self.app_events {
-                hub.publish(&caller_app, pause.clone());
-            }
-            let _ = event_tx.send(pause);
-
-            // Bounded wait, not an unconditional one: nothing guarantees a
-            // live approver is watching this session (recipe/scheduled runs
-            // call `run_turn_and_wait` with the SSE receiver discarded, so
-            // `HitlPause` above has no listener that could ever call
-            // `/approve`) — an unconditional `.await` here deadlocked those
-            // runs permanently, with no way to cancel a `run_turn_and_wait`
-            // call even from `shutdown()`. Timing out and falling through to
-            // the "denied" branch below fails safe rather than silently
-            // auto-executing an unattended tool call.
-            // A call that is itself a question for the user (a proposed task)
-            // waits as long as a checkpoint should, not an interruption.
-            let wait = {
-                let hitl = self.hitl.lock().await;
-                if crate::hitl::manager::is_always_ask(&tool_name, &hitl.config) {
-                    crate::hitl::manager::ALWAYS_ASK_TIMEOUT.max(self.hitl_timeout)
-                } else {
-                    self.hitl_timeout
-                }
-            };
-            let timed_out = tokio::time::timeout(wait, notify.notified())
-                .await
-                .is_err();
-            self.hitl_notifies.remove(&action_id);
-
-            let resolved: Option<(String, Option<String>)> = if timed_out {
-                // Remove the pending record AND any decision that raced in
-                // after the timeout: the pending-approvals API would
-                // otherwise show an approval no waiter will ever honor for
-                // ~1h (until `sweep_stale` reaps it), and a late decision
-                // must not resolve a call that has already failed closed.
-                let mut hitl = self.hitl.lock().await;
-                hitl.remove_pending(&action_id);
-                None
-            } else {
-                let mut hitl = self.hitl.lock().await;
-                hitl.pop_decision(&action_id)
-            };
-
-            let resolved_event = SSEEvent {
-                event_type: SSEEventType::HitlResolved,
-                tool_name: Some(tool_name.clone()),
-                session_id: Some(session_id.to_string()),
-                action_id: Some(action_id.clone()),
-                content: resolved.as_ref().map(|(d, _)| d.clone()),
-                // The user's message with a `revise` or `reject`.
-                reason: resolved.as_ref().and_then(|(_, m)| m.clone()),
-                // Lets a client that is showing this approval tell "answered
-                // elsewhere" from "nobody answered in time".
-                error_type: timed_out.then(|| "approval_timeout".to_string()),
-                ..Default::default()
-            };
-            if let Some(hub) = &self.app_events {
-                hub.publish(&caller_app, resolved_event.clone());
-            }
-            let _ = event_tx.send(resolved_event);
+            let (resolved, wait) = self
+                .ask_person(
+                    session_id,
+                    &caller_app,
+                    &tool_name,
+                    &tool_args,
+                    &action_id,
+                    Pause {
+                        reason: decision.reason.clone(),
+                        escalated: escalated_by_containment,
+                        access: asked_for.clone(),
+                        card: None,
+                    },
+                    event_tx,
+                )
+                .await;
+            let timed_out = resolved.is_none();
 
             let (resolved, message) = match resolved {
                 Some((d, m)) => (Some(d), m),

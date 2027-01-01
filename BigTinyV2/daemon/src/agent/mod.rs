@@ -128,6 +128,9 @@ pub struct Agent {
     decider: Arc<crate::decider::DeciderHub>,
     /// Per-app automatic approval policies (`approval_policy`).
     approval_policies: Arc<approval_policy::ApprovalPolicies>,
+    /// The users' Google accounts (`crate::google`). `None` only when no HTTP
+    /// client could be made.
+    google: Option<Arc<crate::google::GoogleHub>>,
 }
 
 /// Removes the turn's `tasks` entry when the turn task ends — normally *or*
@@ -223,6 +226,7 @@ impl Agent {
             workspace_snapshots: Arc::new(DashMap::new()),
             background_tasks: Arc::new(DashMap::new()),
             app_events: Arc::new(crate::server::app_events::AppEvents::new()),
+            google: crate::google::GoogleHub::new(db_for_decider.clone()).map(Arc::new),
             decider: Arc::new(crate::decider::DeciderHub::new(db_for_decider)),
             approval_policies: Arc::new(approval_policy::ApprovalPolicies::new(db_for_policies)),
         }
@@ -231,6 +235,17 @@ impl Agent {
     /// The per-app automatic approval policies.
     pub fn approval_policies(&self) -> &Arc<approval_policy::ApprovalPolicies> {
         &self.approval_policies
+    }
+
+    pub fn google(&self) -> Option<&Arc<crate::google::GoogleHub>> {
+        self.google.as_ref()
+    }
+
+    /// Use another hub: for tests, which call no Google.
+    #[doc(hidden)]
+    pub fn with_google(mut self, hub: crate::google::GoogleHub) -> Self {
+        self.google = Some(Arc::new(hub));
+        self
     }
 
     /// The per-app decision models (`crate::decider`).
@@ -344,6 +359,7 @@ impl Agent {
         )
         .with_app_events(self.app_events.clone())
         .with_decider(self.decider.clone())
+        .with_google(self.google.clone())
         .with_approval_policies(self.approval_policies.clone())
     }
 

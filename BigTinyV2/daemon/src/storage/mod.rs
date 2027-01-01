@@ -5,6 +5,7 @@ pub mod apps;
 pub mod cartridge_runs;
 pub mod cartridges;
 pub mod execution;
+pub mod google_accounts;
 pub mod hitl_rules;
 pub mod jobs;
 pub mod mcp_servers;

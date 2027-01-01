@@ -124,6 +124,12 @@ pub struct SSEEvent {
     /// be saved for that provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    /// On `HitlPause`: what to show instead of the bare arguments, when the
+    /// engine knows better. From a Google tool: `by` ("kitty" or "google"),
+    /// `title`, `place`, `model`, and `lines` (pairs of label and text) or
+    /// Google's own `message` (Markdown), `question`, `allow` and `deny`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<serde_json::Value>,
     /// On `CartridgeProgress`: the cartridge run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -205,6 +211,7 @@ impl Default for SSEEvent {
             reason: None,
             escalated: false,
             access: None,
+            card: None,
             from_provider_id: None,
             schedule_id: None,
             run_id: None,

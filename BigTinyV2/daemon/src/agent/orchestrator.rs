@@ -593,7 +593,14 @@ impl Orchestrator {
         // reach anything its parent could not, and because these are copied at
         // spawn rather than shared, a grant revoked on the parent mid-run does
         // not retroactively change what an in-flight delegate may touch.
-        for key in ["chat_dir", "cwd", "working_dirs", "attached_paths"] {
+        for key in [
+            "chat_dir",
+            "cwd",
+            "working_dirs",
+            "attached_paths",
+            // Its instructions may hold what the chat read in Google.
+            crate::google::META_MARK,
+        ] {
             if let Some(v) = parent_meta.get(key) {
                 meta[key] = v.clone();
             }

@@ -26,8 +26,26 @@ pub const MEMORY: &str = "memory";
 /// Working in a folder other than the chat's own.
 pub const WORKING_FOLDER: &str = "working_folder";
 
-/// Every capability the engine enforces by id. MCP servers are governed one
-/// by one ([`AccessPolicy::server_level`]), not here.
+/// Everything about Google starts with this. Unlike the other capabilities,
+/// one of these that a policy does not name is off ([`AccessPolicy::google`]).
+pub const GOOGLE: &str = "google_";
+/// Reading and changing, per Google service.
+pub const GOOGLE_CAPABILITIES: [&str; 9] = [
+    "google_gmail_read",
+    "google_gmail_write",
+    "google_drive_read",
+    "google_drive_write",
+    "google_calendar_read",
+    "google_calendar_write",
+    "google_tasks_read",
+    "google_tasks_write",
+    "google_contacts_read",
+];
+/// Followed by an account's id: whether the model may use that account at all.
+pub const GOOGLE_ACCOUNT: &str = "google_account:";
+
+/// Every other capability the engine enforces by id. MCP servers are governed
+/// one by one ([`AccessPolicy::server_level`]), not here.
 pub const CAPABILITIES: [&str; 6] = [
     READ_FILES,
     WRITE_FILES,
@@ -74,11 +92,13 @@ fn stricter(a: Option<Level>, b: Option<Level>) -> Option<Level> {
 }
 
 impl AccessPolicy {
-    /// Everything at `level`, any MCP server included.
+    /// Everything at `level`, any MCP server included. Not Google accounts:
+    /// each has to be named.
     pub fn uniform(level: Level) -> Self {
         Self {
             levels: CAPABILITIES
                 .iter()
+                .chain(&GOOGLE_CAPABILITIES)
                 .map(|c| (c.to_string(), level))
                 .collect(),
             servers: BTreeMap::new(),
@@ -101,6 +121,21 @@ impl AccessPolicy {
         self.levels.get(capability).copied()
     }
 
+    /// The level of a Google capability, or of an account
+    /// (`google_account:<id>`). Off when the policy does not say.
+    pub fn google(&self, id: &str) -> Level {
+        self.level(id).unwrap_or(Level::Off)
+    }
+
+    /// The levels set for Google accounts, which full access does not widen.
+    pub fn google_accounts(&self) -> BTreeMap<String, Level> {
+        self.levels
+            .iter()
+            .filter(|(k, _)| k.starts_with(GOOGLE_ACCOUNT))
+            .map(|(k, l)| (k.clone(), *l))
+            .collect()
+    }
+
     /// The level of an external MCP server, or `None` when the policy does
     /// not say.
     pub fn server_level(&self, server_id: &str) -> Option<Level> {
@@ -118,15 +153,19 @@ impl AccessPolicy {
 
     /// What both policies allow. The scope is `self`'s.
     pub fn stricter(&self, other: &Self) -> Self {
-        let merge = |a: &BTreeMap<String, Level>, b: &BTreeMap<String, Level>| {
-            let mut out = a.clone();
-            for (k, v) in b {
-                out.entry(k.clone())
-                    .and_modify(|l| *l = (*l).min(*v))
-                    .or_insert(*v);
+        // A capability one side does not name is limited by the other alone,
+        // except Google's: not naming one means off.
+        let mut levels = BTreeMap::new();
+        for id in self.levels.keys().chain(other.levels.keys()) {
+            let level = if id.starts_with(GOOGLE) {
+                Some(self.google(id).min(other.google(id)))
+            } else {
+                stricter(self.level(id), other.level(id))
+            };
+            if let Some(l) = level {
+                levels.insert(id.clone(), l);
             }
-            out
-        };
+        }
         // A server named by one side only is under the other side's default.
         let mut servers = BTreeMap::new();
         for id in self.servers.keys().chain(other.servers.keys()) {
@@ -135,7 +174,7 @@ impl AccessPolicy {
             }
         }
         Self {
-            levels: merge(&self.levels, &other.levels),
+            levels,
             servers,
             servers_default: stricter(self.servers_default, other.servers_default),
             scope: self.scope.clone().or_else(|| other.scope.clone()),
@@ -209,5 +248,25 @@ mod tests {
         assert!(m.is_off(MEMORY));
         assert_eq!(m.server_level("s"), Some(Level::Ask));
         assert_eq!(m.server_level("t"), Some(Level::Off));
+    }
+
+    #[test]
+    fn google_is_off_unless_both_sides_name_it() {
+        let with = |pairs: &[(&str, Level)]| AccessPolicy {
+            levels: pairs.iter().map(|(k, l)| (k.to_string(), *l)).collect(),
+            ..Default::default()
+        };
+        let a = with(&[("google_gmail_read", Level::On), ("google_account:1", Level::On)]);
+        let b = with(&[("google_gmail_read", Level::Ask), (READ_FILES, Level::On)]);
+        assert_eq!(a.google("google_drive_read"), Level::Off);
+        for both in [a.stricter(&b), b.stricter(&a)] {
+            assert_eq!(both.google("google_gmail_read"), Level::Ask);
+            assert_eq!(both.google("google_account:1"), Level::Off);
+            // Not Google's: one side's silence is no limit.
+            assert_eq!(both.level(READ_FILES), Some(Level::On));
+        }
+        let all = AccessPolicy::uniform(Level::On);
+        assert_eq!(all.google("google_tasks_write"), Level::On);
+        assert_eq!(all.google("google_account:1"), Level::Off);
     }
 }

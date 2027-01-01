@@ -56,7 +56,16 @@ pub async fn get(pool: &SqlitePool, app_id: &str) -> SummarizerModel {
 /// its app is unknown.
 pub async fn for_session(pool: &SqlitePool, session_id: &str) -> SummarizerModel {
     match crate::storage::sessions::owner_of(pool, session_id).await {
-        Ok(Some(app_id)) => get(pool, &app_id).await,
+        Ok(Some(app_id)) => match get(pool, &app_id).await {
+            // What came from the user's Google account goes to this computer
+            // or the chat's own provider, never to a third.
+            SummarizerModel::Provider { .. }
+                if crate::google::session_is_marked(pool, session_id).await =>
+            {
+                SummarizerModel::Chat
+            }
+            choice => choice,
+        },
         _ => SummarizerModel::default(),
     }
 }

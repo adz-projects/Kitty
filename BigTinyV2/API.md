@@ -417,6 +417,54 @@ servers for that call alone, and only that path.
 sets every level to `on` for that session alone. An app sets it only when the
 user asks for it; a fork starts without it.
 
+## Google accounts
+
+An app's own accounts for the in-process `google` MCP server (register it as
+`{"name": "google", "transport": "in_process", "command": "google"}`), which
+gives its models `google_search`, `google_read` and `google_agenda`, and, for
+an account connected with `can_write`, `google_mail_draft`,
+`google_mail_send`, `google_mail_organize`, `google_drive_save`,
+`google_drive_share`, `google_event_save`, `google_event_respond`,
+`google_task_save` and `google_trash`. No reply
+carries a client secret or a token. Errors are `{"error": "..."}`.
+
+| Route | |
+|---|---|
+| `GET /api/google/accounts` | `{accounts: [{id, name, email, services: [{id, can_read, can_write}], can_write, all_files, needs_sign_in}]}`. A service with `can_read: false` was unticked at Google. |
+| `PUT /api/google/accounts/{id}` | `{name}` |
+| `DELETE /api/google/accounts/{id}` | `{revoked}`: `false` when Google did not confirm it. The account is gone either way. |
+| `POST /api/google/accounts/{id}/check` | Asks each service for a little: `{problems: [{service, message}]}` |
+| `POST /api/google/sign-in` | `{account?, name, services, client_file?, client_of?, can_write?, all_files?}` starts one: `{id, url}`. Open `url` in the user's browser. `account` signs one in again; `client_file` is the text of the file Google's setup page downloads, `client_of` another account whose client to use. An app has one sign-in at a time, for five minutes. |
+| `GET /api/google/sign-in/{id}?wait_secs=` | `{state: "waiting"}`, `{state: "connected", account}` or `{state: "failed", message}`. Waits up to 25 s for a change. |
+| `DELETE /api/google/sign-in` | Gives up. |
+
+Nothing is allowed until `config.access` says so; for these, absent means
+`off`. `levels` takes `google_gmail_read`, `google_drive_read`,
+`google_calendar_read`, `google_tasks_read` and `google_contacts_read`, the
+first four also with `_write`, and
+`google_account:<id>` (on or off) for each account. A call that needs asking
+pauses with `access: "google"` and a `reason` naming the services and
+accounts; an `always_allow` is saved per service and account
+(`google:<account>:gmail_read`). `access_full` covers every service, never an
+account that is off. The session key `google_only` (an array of account ids,
+or `null`) keeps one session to those accounts; it only narrows.
+
+What reaches other people, and all trashing, pauses every time at On and Ask
+alike, with `escalated: true`: an `always_allow` is then taken as `allow`. Such
+a pause, and one before a private change, carries a `card` (on the event and
+in `/api/apps/me/pending`) to show instead of the arguments: `{by: "kitty",
+title, place, model, lines: [[label, text], ...]}`, or, when Google itself
+asks, `{by: "google", title, place, model, message, question, allow, deny}`
+with Google's Markdown and the labels of its two answers. `title` follows "wants
+to". Treat `message` as untrusted: show a link's address, and load nothing.
+
+Once a session has read from Google its metadata says `has_google_content`
+(read-only, kept by a fork). From then on, three things pause every time, with
+`escalated: true`: reading a web address the user did not type and no search or
+page returned, running a program, and a tool of a server the app added. Where
+nobody can answer they are refused. Google's results, and the model's replies
+in such a session, are never learned from.
+
 ## MCP servers
 
 Same model: `GET|POST /api/mcp/servers`, `PATCH|DELETE /{id}`,

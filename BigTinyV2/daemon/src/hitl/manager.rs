@@ -81,6 +81,11 @@ pub struct PendingAction {
     /// Whose saved answers this one joins if it is "always allow"
     /// (`AccessPolicy::scope`). `None`: every provider's.
     pub scope: Option<String>,
+    /// The names an "always allow" is saved under, when not the tool's: one
+    /// Google search can cover several accounts (`crate::google::tools`).
+    pub rules: Vec<String>,
+    /// What to show instead of the arguments, as on the `HitlPause` event.
+    pub card: Option<Value>,
 }
 
 impl PendingAction {
@@ -94,6 +99,7 @@ impl PendingAction {
             "escalated": self.escalated,
             "reason": self.reason,
             "access": self.access,
+            "card": self.card,
         })
     }
 }
@@ -413,6 +419,20 @@ impl HITLManager {
         }
     }
 
+    /// Record the names a pending call's "always allow" is saved under.
+    pub fn set_pending_rules(&mut self, action_id: &str, rules: Vec<String>) {
+        if let Some(p) = self.pending.get_mut(action_id) {
+            p.rules = rules;
+        }
+    }
+
+    /// Record what a client should show for a pending call.
+    pub fn set_pending_card(&mut self, action_id: &str, card: Value) {
+        if let Some(p) = self.pending.get_mut(action_id) {
+            p.card = Some(card);
+        }
+    }
+
     fn create_pending(
         &mut self,
         session_id: &str,
@@ -435,6 +455,8 @@ impl HITLManager {
             reason: Some(full_reason.clone()),
             access: None,
             scope: None,
+            rules: Vec::new(),
+            card: None,
         };
         self.pending.insert(action_id.clone(), pending);
         self.session_pending
@@ -465,7 +487,7 @@ impl HITLManager {
         action_id: &str,
         decision: &str,
         message: Option<&str>,
-    ) -> (HITLDecision, Option<String>) {
+    ) -> (HITLDecision, Vec<String>) {
         let pending = match self.pending.remove(action_id) {
             Some(p) => p,
             None => {
@@ -476,7 +498,7 @@ impl HITLManager {
                         pending_action_id: None,
                         from_default_policy: false,
                     },
-                    None,
+                    Vec::new(),
                 );
             }
         };
@@ -505,7 +527,7 @@ impl HITLManager {
                     pending_action_id: None,
                     from_default_policy: false,
                 },
-                None,
+                Vec::new(),
             ),
             "always_allow" => (
                 HITLDecision {
@@ -514,7 +536,11 @@ impl HITLManager {
                     pending_action_id: None,
                     from_default_policy: false,
                 },
-                Some(pending.tool_name),
+                if pending.rules.is_empty() {
+                    vec![pending.tool_name]
+                } else {
+                    pending.rules
+                },
             ),
             // Not run: the user's message goes back to the model as the
             // call's result, so it can change the call and ask again.
@@ -525,7 +551,7 @@ impl HITLManager {
                     pending_action_id: None,
                     from_default_policy: false,
                 },
-                None,
+                Vec::new(),
             ),
             "allow" | "proceed" => (
                 HITLDecision {
@@ -534,7 +560,7 @@ impl HITLManager {
                     pending_action_id: None,
                     from_default_policy: false,
                 },
-                None,
+                Vec::new(),
             ),
             // An unrecognized decision string must fail CLOSED — the old
             // catch-all mapped it to "proceed", silently approving the call.
@@ -548,7 +574,7 @@ impl HITLManager {
                     pending_action_id: None,
                     from_default_policy: false,
                 },
-                None,
+                Vec::new(),
             ),
         }
     }
@@ -726,6 +752,8 @@ mod tests {
             reason: None,
             access: None,
             scope: None,
+            rules: Vec::new(),
+            card: None,
         };
         let dict = action.to_dict();
         assert_eq!(
@@ -907,6 +935,8 @@ mod tests {
             reason: None,
             access: None,
             scope: None,
+            rules: Vec::new(),
+            card: None,
         }
     }
 
@@ -975,7 +1005,7 @@ mod tests {
             "reason should name the bad input, got {:?}",
             outcome.reason
         );
-        assert!(rule.is_none());
+        assert!(rule.is_empty());
 
         // The explicit approvals still map the way the route relies on.
         let decision = mgr.create_pending("sess-1", "tool", &json!({}), "test");
@@ -987,7 +1017,13 @@ mod tests {
         let action_id = decision.pending_action_id.unwrap();
         let (outcome, rule) = mgr.record_decision(&action_id, "always_allow", None);
         assert_eq!(outcome.action, "always_allow");
-        assert_eq!(rule.as_deref(), Some("tool"));
+        assert_eq!(rule, ["tool"]);
+
+        // One answer can cover several things, each saved under its own name.
+        let decision = mgr.create_pending("sess-1", "tool", &json!({}), "test");
+        let action_id = decision.pending_action_id.unwrap();
+        mgr.set_pending_rules(&action_id, vec!["a".into(), "b".into()]);
+        assert_eq!(mgr.record_decision(&action_id, "always_allow", None).1, ["a", "b"]);
     }
 
     /// `remove_pending` backs the approval-timeout path in `agent::loop_`:
@@ -1044,7 +1080,7 @@ mod tests {
             .unwrap();
         let (d, rule) = mgr.record_decision(&id, "revise", Some("  add radio drama "));
         assert_eq!(d.action, "revise");
-        assert!(rule.is_none());
+        assert!(rule.is_empty());
         assert_eq!(
             mgr.pop_decision(&id),
             Some(("revise".to_string(), Some("add radio drama".to_string())))

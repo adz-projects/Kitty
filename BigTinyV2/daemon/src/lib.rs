@@ -10,6 +10,7 @@ pub mod decider;
 pub mod embed_cache;
 pub mod env_contract;
 pub mod error;
+pub mod google;
 pub mod hitl;
 pub mod import;
 #[cfg(feature = "litert-embed")]

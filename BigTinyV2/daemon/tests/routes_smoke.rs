@@ -1420,3 +1420,87 @@ async fn create_provider_with_a_pinned_id_conflicts_cleanly_on_a_second_post() {
         .unwrap();
     assert_eq!(second.status(), axum::http::StatusCode::CONFLICT);
 }
+
+/// An app's Google accounts: its own alone, and never with a secret.
+#[tokio::test]
+async fn google_accounts_are_private_and_carry_no_secret() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bigtiny2::storage::google_accounts;
+    use kitty_google::oauth::{ClientKey, ClientKind};
+    use kitty_google::Secret;
+
+    let state = test_state().await;
+    let mut row = google_accounts::Row {
+        app_id: TEST_APP.into(),
+        id: "a1".into(),
+        name: "Me".into(),
+        email: "me@example.com".into(),
+        client_id: String::new(),
+        client_secret: None,
+        client_kind: String::new(),
+        refresh_token: String::new(),
+        services: r#"["gmail","drive"]"#.into(),
+        can_write: false,
+        all_files: false,
+        scopes: r#"["https://www.googleapis.com/auth/drive.readonly"]"#.into(),
+        needs_sign_in: false,
+        asks: String::new(),
+    };
+    row.set_key(&ClientKey {
+        id: "client".into(),
+        secret: Some(Secret::new("hush-client")),
+        kind: ClientKind::Desktop,
+    });
+    row.set_refresh(&Secret::new("hush-refresh"));
+    google_accounts::put(&state.db, &row).await.unwrap();
+
+    let ask = |app: &str, method: &str, path: &str, body: &str| {
+        let router = router_as(state.clone(), app);
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, mine) = ask(TEST_APP, "GET", "/api/google/accounts", "").await;
+    assert_eq!(status, StatusCode::OK);
+    let v: Value = serde_json::from_str(&mine).unwrap();
+    let services = &v["accounts"][0]["services"];
+    assert_eq!(services[0]["can_read"], false, "Gmail was not granted");
+    assert_eq!(services[1]["can_read"], true);
+    for secret in ["hush", "token", "client", &row.refresh_token] {
+        assert!(!mine.contains(secret), "{secret}: {mine}");
+    }
+
+    let (_, theirs) = ask("other-app", "GET", "/api/google/accounts", "").await;
+    assert_eq!(theirs, r#"{"accounts":[]}"#);
+    for (method, path, body) in [
+        ("PUT", "/api/google/accounts/a1", r#"{"name":"x"}"#),
+        ("POST", "/api/google/accounts/a1/check", ""),
+        ("DELETE", "/api/google/accounts/a1", ""),
+    ] {
+        let (status, _) = ask("other-app", method, path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    let (status, _) = ask(TEST_APP, "PUT", "/api/google/accounts/a1", r#"{"name":"Home"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A file that is not Google's is refused, without repeating it.
+    let (status, said) = ask(
+        TEST_APP,
+        "POST",
+        "/api/google/sign-in",
+        r#"{"account":"a2","services":["gmail"],"client_file":"hush"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!said.contains("hush"), "{said}");
+}

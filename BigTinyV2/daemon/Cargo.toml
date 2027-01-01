@@ -88,6 +88,8 @@ futures = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
+# The name of this computer's time zone, for Google Tasks.
+iana-time-zone = "0.1"
 regex = "1"
 bytes = "1"
 async-trait = "0.1"
@@ -154,6 +156,8 @@ shell-policy = { path = "../../plugins/shell-policy" }
 office-check = { path = "../../plugins/office-check" }
 kitty-web = { path = "../../plugins/kitty-web" }
 kitty-wasm = { path = "../../plugins/kitty-wasm" }
+# Google's own MCP servers: signing in, searching, reading (`src/google`).
+kitty-google = { path = "../../plugins/kitty-google" }
 # Behavioral memory engine, linked in-process (see docs/adaptive-pathway-v2.md).
 # Path dep so its crate is built with this crate's profile; it must stay
 # sqlx = "0.8" to keep a single libsqlite3-sys across this workspace.

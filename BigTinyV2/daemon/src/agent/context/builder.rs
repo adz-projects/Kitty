@@ -44,6 +44,9 @@ pub struct ContextBuilder {
     reserve_exchanges: i32,
     /// Memory is off for the turn being saved (`MessageRow::no_learn`).
     pub no_learn: bool,
+    /// Sessions holding something from Google (`crate::google`): there, what
+    /// is not the user's own message is never learned from.
+    pub no_learn_replies: Option<std::sync::Arc<dashmap::DashSet<String>>>,
 }
 
 impl ContextBuilder {
@@ -53,6 +56,7 @@ impl ContextBuilder {
             config,
             reserve_exchanges,
             no_learn: false,
+            no_learn_replies: None,
         }
     }
 
@@ -607,6 +611,10 @@ impl ContextBuilder {
     ) -> Result<(), String> {
         use crate::storage::messages::MessageRow;
 
+        let replies_stay = self
+            .no_learn_replies
+            .as_ref()
+            .is_some_and(|s| s.contains(session_id));
         let mut rows = Vec::new();
         let mut ids: Vec<(usize, String, i32)> = Vec::new();
         for (idx, msg) in message_dicts.iter().enumerate() {
@@ -689,7 +697,7 @@ impl ContextBuilder {
                 memory_trace: private("_memory_trace"),
                 reasoning_blocks: blocks.and_then(|b| serde_json::to_string(b).ok()),
                 tool_failed: msg.get("_tool_failed").and_then(Value::as_bool),
-                no_learn: self.no_learn,
+                no_learn: self.no_learn || (role != "user" && replies_stay),
             });
         }
 

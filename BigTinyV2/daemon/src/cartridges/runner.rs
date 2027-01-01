@@ -293,9 +293,12 @@ pub struct Runner {
 
 impl Runner {
     /// Whether what a run adds to `chat` stays out of memory: the chat's
-    /// provider has it off.
+    /// provider has it off, or the chat holds something from Google.
     async fn no_learn(&self, chat: &str) -> bool {
         let meta = chat_metadata(&self.pool, chat).await;
+        if crate::google::is_marked(&meta) {
+            return true;
+        }
         let provider = meta["provider"]
             .as_str()
             .and_then(|p| self.agent.router().access(p));

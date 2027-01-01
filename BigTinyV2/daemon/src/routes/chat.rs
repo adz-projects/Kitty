@@ -512,7 +512,8 @@ pub async fn update_config(
             for (k, v) in &patch_obj {
                 // The engine's own: what the session that started this one
                 // could do. A client may read it, not lift it.
-                if k == crate::agent::access::META_CEILING {
+                // The same for what marks a chat that read from Google.
+                if k == crate::agent::access::META_CEILING || k == crate::google::META_MARK {
                     continue;
                 }
                 // These accumulate rather than replace: both feed the session's
@@ -930,19 +931,19 @@ pub async fn approve_action(
     // of it) — the shared hitl mutex is held only for the in-memory mutation,
     // never across a storage round-trip, so a single approval can't serialize
     // every concurrent tool call's HITL check behind a DB write.
-    let (decision, rule_to_persist, scope) = {
+    let (decision, rules_to_persist, scope) = {
         let mut hitl = state.agent.hitl().lock().await;
         let scope = hitl
             .get_pending_approvals(&id)
             .into_iter()
             .find(|p| p.action_id == body.action_id)
             .and_then(|p| p.scope.clone());
-        let (decision, rule) =
+        let (decision, rules) =
             hitl.record_decision(&body.action_id, &body.decision, body.message.as_deref());
-        (decision, rule, scope)
+        (decision, rules, scope)
     };
     state.agent.resolve_approval(&body.action_id);
-    if let Some(tool_name) = rule_to_persist {
+    for tool_name in rules_to_persist {
         // Write directly to SQLite without re-acquiring the shared `hitl` mutex.
         if let Err(e) = crate::storage::hitl_rules::upsert_rule(
             &state.db,

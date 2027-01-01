@@ -5,6 +5,7 @@ pub mod approval_policy;
 pub mod decider;
 pub mod embeddings;
 pub mod events;
+pub mod google;
 pub mod health;
 pub mod hitl;
 pub mod jobs;
@@ -144,6 +145,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .put(summarizer_model::put)
                 .delete(summarizer_model::clear),
         )
+        .route("/api/google/accounts", get(google::list))
+        .route(
+            "/api/google/accounts/{id}",
+            axum::routing::put(google::rename).delete(google::remove),
+        )
+        .route("/api/google/accounts/{id}/check", post(google::check))
+        .route(
+            "/api/google/sign-in",
+            post(google::sign_in_start).delete(google::sign_in_cancel),
+        )
+        .route("/api/google/sign-in/{id}", get(google::sign_in_state))
         .route("/api/apps/me/overnight/run", post(overnight::run_now))
         .route(
             "/api/apps/me/memorabilia/screen-log",

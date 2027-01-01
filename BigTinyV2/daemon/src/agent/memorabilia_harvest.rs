@@ -166,7 +166,12 @@ pub(crate) fn topic_query(text: &str) -> Option<String> {
 
 /// Harvest and ingest this turn's documents. Called fire-and-forget from the
 /// agent loop's turn-end hook, after the pause check.
-pub async fn harvest_turn(engine: &Engine, pool: &SqlitePool, session_id: &str) {
+pub async fn harvest_turn(
+    engine: &Engine,
+    pool: &SqlitePool,
+    session_id: &str,
+    learn_queries: bool,
+) {
     let Some((user_rowid, user_content)) = latest_user_message(pool, session_id).await else {
         return;
     };
@@ -179,7 +184,11 @@ pub async fn harvest_turn(engine: &Engine, pool: &SqlitePool, session_id: &str) 
     let mut ingested_any = false;
 
     // The demand signal: what the model searched for this turn.
-    let queries = search_queries(pool, session_id, user_rowid).await;
+    let queries = if learn_queries {
+        search_queries(pool, session_id, user_rowid).await
+    } else {
+        Vec::new()
+    };
     if !queries.is_empty() {
         engine.record_demand(session_id, user_rowid, &queries, &now).await;
     }

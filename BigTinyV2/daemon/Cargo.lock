@@ -360,8 +360,10 @@ dependencies = [
  "edgefirst-tflite",
  "futures",
  "http-body-util",
+ "iana-time-zone",
  "ipnet",
  "jsonschema",
+ "kitty-google",
  "kitty-tools",
  "kitty-wasm",
  "kitty-web",
@@ -2703,6 +2705,20 @@ dependencies = [
  "rust-stemmers",
  "serde_json",
  "spellbook",
+]
+
+[[package]]
+name = "kitty-google"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "rand 0.8.7",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.19",
+ "tokio",
+ "url",
 ]
 
 [[package]]
