@@ -228,6 +228,9 @@ pub async fn delete_me(
     // Synchronously, before responding, as for a plain revocation.
     state.key_cache.invalidate(&app_id);
     state.agent.decider().evict(&app_id);
+    if let Some(google) = state.agent.google() {
+        google.forget_app(&app_id);
+    }
     state.agent.approval_policies().evict(&app_id);
 
     let dir = state.plugins.data_dir().join("apps").join(&app_id);

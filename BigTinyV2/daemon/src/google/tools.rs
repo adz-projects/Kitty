@@ -326,27 +326,50 @@ impl Target {
     }
 
     pub(super) fn level(&self, policy: Option<&AccessPolicy>) -> Level {
-        let Some(p) = policy else { return Level::Off };
-        p.google(&format!("{GOOGLE_ACCOUNT}{}", self.account.id))
-            .min(p.google(&capability(self.service, self.write)))
+        level(policy, &self.account, self.service, self.write)
     }
 
     /// Why Google itself would not answer, known without asking it.
     pub(super) fn obstacle(&self) -> Option<&'static str> {
-        let granted = self.account.scopes();
-        if self.account.needs_sign_in {
-            Some("has to be connected again in Settings \u{2192} Google")
-        } else if self.write && !kitty_google::scopes::can_write(self.service, &granted) {
-            Some(
-                "is connected for reading only; the user can change that in Settings \u{2192} \
-                 Google",
-            )
-        } else if !kitty_google::scopes::can_read(self.service, &granted) {
-            Some("has no permission for it; the user can give it in Settings \u{2192} Google")
-        } else {
-            None
-        }
+        obstacle(
+            &self.account,
+            &self.account.scopes(),
+            self.service,
+            self.write,
+        )
     }
+}
+
+fn level(policy: Option<&AccessPolicy>, account: &Row, service: Service, write: bool) -> Level {
+    let Some(p) = policy else { return Level::Off };
+    p.google(&format!("{GOOGLE_ACCOUNT}{}", account.id))
+        .min(p.google(&capability(service, write)))
+}
+
+fn obstacle(
+    account: &Row,
+    granted: &BTreeSet<String>,
+    service: Service,
+    write: bool,
+) -> Option<&'static str> {
+    if account.needs_sign_in {
+        Some("has to be connected again in Settings \u{2192} Google")
+    } else if write && !kitty_google::scopes::can_write(service, granted) {
+        Some("is connected for reading only; the user can change that in Settings \u{2192} Google")
+    } else if !kitty_google::scopes::can_read(service, granted) {
+        Some("has no permission for it; the user can give it in Settings \u{2192} Google")
+    } else {
+        None
+    }
+}
+
+/// Whether `policy` lets a model know of any Google account at all.
+pub fn allows_any(policy: Option<&AccessPolicy>) -> bool {
+    policy.is_some_and(|p| {
+        p.levels
+            .iter()
+            .any(|(id, l)| id.starts_with(GOOGLE_ACCOUNT) && *l != Level::Off)
+    })
 }
 
 /// The Google tools worth offering under `policy`: none of them without an
@@ -356,23 +379,24 @@ pub fn offered(
     accounts: &[Row],
     unattended: bool,
 ) -> BTreeSet<&'static str> {
-    let usable = |services: &[Service], write: bool| {
-        accounts.iter().any(|a| {
-            a.services().into_iter().any(|service| {
-                let target = Target {
-                    account: a.clone(),
-                    service,
-                    write,
-                };
-                let level = target.level(policy);
-                services.contains(&service)
-                    && (level == Level::On || (level == Level::Ask && !unattended))
+    let mut can: BTreeSet<(Service, bool)> = BTreeSet::new();
+    for a in accounts {
+        let granted = a.scopes();
+        for service in a.services() {
+            for write in [false, true] {
+                let level = level(policy, a, service, write);
+                if (level == Level::On || (level == Level::Ask && !unattended))
                     // A model told of a tool tries it; one that cannot work
                     // in any account is not offered.
-                    && !(write && target.obstacle().is_some())
-            })
-        })
-    };
+                    && !(write && obstacle(a, &granted, service, write).is_some())
+                {
+                    can.insert((service, write));
+                }
+            }
+        }
+    }
+    let usable =
+        |services: &[Service], write: bool| services.iter().any(|s| can.contains(&(*s, write)));
     let mut out = BTreeSet::new();
     if usable(&Service::ALL, false) {
         out.extend([SEARCH, READ]);
@@ -584,6 +608,12 @@ impl Job {
         }
         if job.on.is_empty() && job.ask.is_empty() {
             return Err(if job.notes.is_empty() {
+                // Left out of a search that names no source.
+                if tool == SEARCH && allowed.iter().any(|a| a.services() == [Service::Contacts]) {
+                    return Err("only Google Contacts is switched on: give `sources` \
+                                [\"contacts\"]"
+                        .into());
+                }
                 "no Google service is switched on for that".into()
             } else {
                 job.notes.join("\n")
@@ -793,12 +823,18 @@ pub(super) fn choose<'a>(
     let mut out: Vec<&Row> = Vec::new();
     for name in given {
         let wanted = name.trim();
-        let hit = allowed.iter().find(|a| {
-            a.id == wanted
-                || a.name.eq_ignore_ascii_case(wanted)
-                || a.email.eq_ignore_ascii_case(wanted)
-                || a.label().eq_ignore_ascii_case(wanted)
-        });
+        let same = |a: &str| a.to_lowercase() == wanted.to_lowercase();
+        // An address or an id is one account's. A name may be two's.
+        let sure = allowed
+            .iter()
+            .find(|a| a.id == wanted || same(&a.email) || same(&a.label()));
+        let mut named = allowed.iter().filter(|a| same(&a.name));
+        let hit = sure.or_else(|| named.next());
+        if sure.is_none() && named.next().is_some() {
+            return Err(format!(
+                "several accounts are called {name:?}: give the address instead"
+            ));
+        }
         match hit {
             Some(a) if out.iter().any(|o| o.id == a.id) => {}
             Some(a) => out.push(a),
@@ -878,7 +914,7 @@ async fn agenda(
             (t, found)
         }
     });
-    let mut all: Vec<(String, String)> = Vec::new();
+    let mut all: Vec<(Option<chrono::NaiveDateTime>, String)> = Vec::new();
     let mut failed = 0;
     let several = on
         .iter()
@@ -897,10 +933,18 @@ async fn agenda(
                 if several {
                     kind = format!("[{}] {kind}", t.account.label());
                 }
+                if items.len() >= read::MAX_AGENDA {
+                    notes.push(format!(
+                        "Only the first {} from {} in {}: ask for fewer days to see the rest.",
+                        read::MAX_AGENDA,
+                        t.service.label(),
+                        t.account.label()
+                    ));
+                }
                 all.extend(
                     items
                         .iter()
-                        .map(|(when, item)| (when.clone(), line(t, item, &kind))),
+                        .map(|(when, item)| (local_time(when), line(t, item, &kind))),
                 );
             }
             Err(e) => {
@@ -909,7 +953,8 @@ async fn agenda(
             }
         }
     }
-    all.sort();
+    // By the hour it is here, whatever zone it was written in.
+    all.sort_by_key(|(when, _)| (when.is_none(), *when));
     if all.is_empty() && failed < on.len() {
         notes.insert(
             0,
@@ -918,6 +963,19 @@ async fn agenda(
     }
     let text: String = all.into_iter().map(|(_, l)| l).collect();
     finish(text, notes, failed == on.len())
+}
+
+fn local_time(when: &str) -> Option<chrono::NaiveDateTime> {
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(when) {
+        return Some(t.with_timezone(&chrono::Local).naive_local());
+    }
+    ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(when, f).ok())
+        .or_else(|| {
+            let day = chrono::NaiveDate::parse_from_str(when, "%Y-%m-%d").ok()?;
+            day.and_hms_opt(0, 0, 0)
+        })
 }
 
 /// The text of one thing, with what does not fit saved beside it.
@@ -1004,8 +1062,8 @@ async fn save(dir: PathBuf, name: &str, bytes: Vec<u8>) -> Result<PathBuf, Strin
     let name = file_name(name);
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)?;
-        let path = free_path(&dir, &name);
-        std::fs::write(&path, bytes)?;
+        let (path, mut file) = new_file(&dir, &name)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
         Ok(path)
     })
     .await
@@ -1036,16 +1094,23 @@ fn file_name(raw: &str) -> String {
     format!("google-{}{ext}", stem.trim_end_matches([' ', '.']))
 }
 
-fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
+/// A file nobody had before: "name.txt", else "name-2.txt" and so on.
+fn new_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (name, String::new()),
+    };
+    let mut n = 1;
+    loop {
+        let path = dir.join(match n {
+            1 => name.to_string(),
+            n => format!("{stem}-{n}{ext}"),
+        });
+        match std::fs::File::create_new(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            other => return other.map(|f| (path, f)),
+        }
     }
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, "txt"));
-    (2..)
-        .map(|n| dir.join(format!("{stem}-{n}.{ext}")))
-        .find(|p| !p.exists())
-        .unwrap_or(first)
 }
 
 #[cfg(test)]
@@ -1070,7 +1135,6 @@ mod tests {
             all_files: false,
             scopes: json!(wanted(services, Access::default())).to_string(),
             needs_sign_in: false,
-            asks: "{}".into(),
         }
     }
 
@@ -1154,6 +1218,28 @@ mod tests {
         )
         .unwrap();
         assert!(job.leave_out_asked("No.").is_err());
+    }
+
+    #[test]
+    fn two_accounts_of_one_name_are_told_apart() {
+        let (mut a, mut b) = (
+            account("me", &[Service::Gmail]),
+            account("work", &[Service::Gmail]),
+        );
+        a.name = "Home".into();
+        b.name = "home".into();
+        let all = [&a, &b];
+        let chosen = |name: &str| choose(&all, Some(&[name.to_string()]));
+        assert!(chosen("HOME").err().unwrap().contains("address"));
+        assert_eq!(chosen("work@example.com").unwrap()[0].id, "work");
+    }
+
+    #[test]
+    fn an_agenda_goes_by_the_time_it_is_here() {
+        let at = |t: &str| local_time(t).unwrap();
+        assert!(at("2027-01-04T09:00:00+09:00") < at("2027-01-04T08:00:00-05:00"));
+        assert!(at("2027-01-04") < at("2027-01-04T07:30:00"));
+        assert!(local_time("soon").is_none());
     }
 
     #[test]
@@ -1281,6 +1367,12 @@ mod tests {
             text: text.clone(),
             link: String::new(),
         });
+        let again = new_file(dir.path(), "plain").unwrap().0;
+        assert!(again.ends_with("plain"));
+        assert!(new_file(dir.path(), "plain")
+            .unwrap()
+            .0
+            .ends_with("plain-2"));
         let out = document(doc, Some(dir.path().to_path_buf())).await.unwrap();
         assert!(out.len() < READ_BYTES + 1000, "{}", out.len());
         assert!(out.contains("google-Notes.txt"));

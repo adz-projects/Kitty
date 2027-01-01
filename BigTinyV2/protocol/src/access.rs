@@ -136,6 +136,23 @@ impl AccessPolicy {
             .collect()
     }
 
+    /// Whether what `other` lets a model read at Google may be shown to one
+    /// under this policy: every account and service `other` reads is readable
+    /// here too. At Ask counts as readable.
+    pub fn reads_as_much_google_as(&self, other: &Self) -> bool {
+        other
+            .levels
+            .keys()
+            .filter(|id| id.starts_with(GOOGLE) && !id.ends_with("_write"))
+            .all(|id| other.google(id) == Level::Off || self.google(id) != Level::Off)
+    }
+
+    /// Without anything of Google, which is then off.
+    pub fn without_google(mut self) -> Self {
+        self.levels.retain(|id, _| !id.starts_with(GOOGLE));
+        self
+    }
+
     /// The level of an external MCP server, or `None` when the policy does
     /// not say.
     pub fn server_level(&self, server_id: &str) -> Option<Level> {
@@ -251,6 +268,33 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_goes_only_where_it_could_be_read() {
+        let with = |pairs: &[(&str, Level)]| AccessPolicy {
+            levels: pairs.iter().map(|(k, l)| (k.to_string(), *l)).collect(),
+            ..Default::default()
+        };
+        let on = with(&[
+            ("google_gmail_read", Level::On),
+            ("google_account:1", Level::On),
+        ]);
+        let asks = with(&[
+            ("google_gmail_read", Level::Ask),
+            ("google_account:1", Level::On),
+        ]);
+        let writes = with(&[
+            ("google_gmail_read", Level::On),
+            ("google_gmail_write", Level::On),
+            ("google_account:1", Level::On),
+        ]);
+        let no_account = with(&[("google_gmail_read", Level::On)]);
+        assert!(asks.reads_as_much_google_as(&on));
+        // What it may change there shows nothing more.
+        assert!(on.reads_as_much_google_as(&writes));
+        assert!(!no_account.reads_as_much_google_as(&on));
+        assert!(!AccessPolicy::default().reads_as_much_google_as(&on));
+    }
+
+    #[test]
     fn google_is_off_unless_both_sides_name_it() {
         let with = |pairs: &[(&str, Level)]| AccessPolicy {
             levels: pairs.iter().map(|(k, l)| (k.to_string(), *l)).collect(),
@@ -265,6 +309,10 @@ mod tests {
             // Not Google's: one side's silence is no limit.
             assert_eq!(both.level(READ_FILES), Some(Level::On));
         }
+        assert_eq!(
+            a.clone().without_google().google("google_gmail_read"),
+            Level::Off
+        );
         let all = AccessPolicy::uniform(Level::On);
         assert_eq!(all.google("google_tasks_write"), Level::On);
         assert_eq!(all.google("google_account:1"), Level::Off);

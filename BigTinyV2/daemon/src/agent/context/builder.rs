@@ -697,7 +697,8 @@ impl ContextBuilder {
                 memory_trace: private("_memory_trace"),
                 reasoning_blocks: blocks.and_then(|b| serde_json::to_string(b).ok()),
                 tool_failed: msg.get("_tool_failed").and_then(Value::as_bool),
-                no_learn: self.no_learn || (role != "user" && replies_stay),
+                no_learn: self.no_learn
+                    || (replies_stay && (role != "user" || msg.get("_from_tool").is_some())),
             });
         }
 

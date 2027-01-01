@@ -10,11 +10,12 @@
 //!   have too, and every trashing. A person agrees to each one, whatever the
 //!   level, and no answer is saved. In a run with nobody to ask it is refused.
 //!
-//! For the second kind Google itself often asks, with a form that comes back
-//! instead of a result. Then that form is the question and Kitty adds none of
-//! its own ([`asks_itself`]). Google does not do so for every account and
-//! tool, so Kitty keeps what it has seen (`google_accounts.asks`) and asks
-//! first wherever it cannot count on it.
+//! For the second kind Kitty always asks first, with what it read at Google.
+//! Google often asks too, with a form that comes back instead of a result, but
+//! not for every account and tool, so nothing may count on it. The yes to
+//! Kitty's question answers Google's first form as well, which is about the
+//! same call. Any further form, and one about a change Kitty did not ask
+//! about, is a new question and is shown in Google's words.
 //!
 //! The answer never passes through the model: it goes from the approval to
 //! [`Action::carry_out`].
@@ -36,7 +37,7 @@ use serde_json::{json, Value};
 
 use super::tools::{allowed_accounts, choose, parse_ref, Target};
 use super::GoogleHub;
-use crate::storage::google_accounts::{self, Row};
+use crate::storage::google_accounts::Row;
 
 pub const MAIL_DRAFT: &str = "google_mail_draft";
 pub const MAIL_SEND: &str = "google_mail_send";
@@ -348,6 +349,8 @@ pub struct Question {
 pub enum Answered {
     Yes,
     No(Option<String>),
+    /// Not like this: what the user wants changed.
+    Revise(String),
     Nobody,
 }
 
@@ -367,46 +370,78 @@ pub struct Files<'a> {
 
 impl Files<'_> {
     async fn open(&self, path: &str) -> Result<(String, Vec<u8>), String> {
-        use crate::agent::sandbox;
-        let real = sandbox::real_path(path);
-        let paths = [real.clone()];
-        let inside = sandbox::path_within_any(self.allowed, path);
-        let free = self.anywhere
-            && self
-                .protected
-                .is_some_and(|scope| !sandbox::reaches_protected(&paths, scope));
-        if !inside && !free {
-            return Err(format!(
-                "{path} is not one of this chat's files, so it was not read. Copy it into the \
-                 chat's folder first if the user wants it in Drive."
-            ));
-        }
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("{path} is not a file"))?;
-        let bytes = tokio::task::spawn_blocking(move || {
-            let about = std::fs::metadata(&real)?;
-            if !about.is_file() {
-                return Err(std::io::Error::other("it is not a file"));
-            }
-            if about.len() > MOST_BYTES {
-                return Err(std::io::Error::other("it is larger than 10 MB"));
-            }
-            std::fs::read(&real)
+        let (allowed, scope) = (self.allowed.to_vec(), self.protected.cloned());
+        let (anywhere, asked) = (self.anywhere, path.to_string());
+        tokio::task::spawn_blocking(move || {
+            open_allowed(&asked, &allowed, anywhere, scope.as_ref())
         })
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{path} could not be read: {e}"))?;
-        Ok((name, bytes))
     }
 }
 
-/// From a name's ending.
-fn kind_of(name: &str) -> &'static str {
+fn open_allowed(
+    path: &str,
+    allowed: &[String],
+    anywhere: bool,
+    protected: Option<&shell_policy::Scope>,
+) -> Result<(String, Vec<u8>), String> {
+    use crate::agent::sandbox;
+    use std::io::Read;
+    let given = std::path::Path::new(path);
+    // The loop has made it whole already where the chat has a folder. What is
+    // judged and what is read must be one place.
+    if !given.is_absolute() {
+        return Err(format!("{path}: give the file's whole path"));
+    }
+    let name = given
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{path} is not a file"))?;
+    // "notes.txt:hidden" is a second file inside the first.
+    if cfg!(windows) && name.contains(':') {
+        return Err(format!("{path} is not a file's path"));
+    }
+    let real = sandbox::real_path(path);
+    let inside = sandbox::path_within_any(allowed, &real);
+    let free = anywhere
+        && protected
+            .is_some_and(|scope| !sandbox::reaches_protected(std::slice::from_ref(&real), scope));
+    if !inside && !free {
+        return Err(format!(
+            "{path} is not one of this chat's files, so it was not read. Copy it into the \
+             chat's folder first if the user wants it in Drive."
+        ));
+    }
+    let read = || -> std::io::Result<Vec<u8>> {
+        // Before opening: some things that are no files wait forever.
+        if !std::fs::metadata(&real)?.is_file() {
+            return Err(std::io::Error::other("it is not a file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&real)?
+            .take(MOST_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read().map_err(|e| format!("{path} could not be read: {e}"))?;
+    small_enough(bytes.len()).map_err(|e| format!("{path}: {e}"))?;
+    Ok((name, bytes))
+}
+
+fn small_enough(bytes: usize) -> Result<(), String> {
+    if bytes as u64 > MOST_BYTES {
+        return Err("it is larger than 10 MB, the most that can be saved from here".into());
+    }
+    Ok(())
+}
+
+/// From a name's ending, or without one from whether it is text.
+fn kind_of(name: &str, is_text: bool) -> &'static str {
     let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     match ending.as_deref() {
-        None | Some("txt") | Some("log") => "text/plain",
+        None if is_text => "text/plain",
+        Some("txt" | "log") => "text/plain",
         Some("md") => "text/markdown",
         Some("csv") => "text/csv",
         Some("tsv") => "text/tab-separated-values",
@@ -455,6 +490,8 @@ pub struct Action {
     lines: Vec<(String, String)>,
     level: Level,
     notes: Vec<String>,
+    /// For the model, when something did not work.
+    hint: Option<&'static str>,
     /// Labels to make first, per account.
     new_labels: Vec<(Row, String)>,
 }
@@ -462,6 +499,8 @@ pub struct Action {
 /// Everything a call is worked out from.
 pub struct Desk<'a> {
     pub hub: &'a GoogleHub,
+    /// Names of the saved "always allow" answers that count here.
+    pub saved: &'a HashSet<String>,
     pub session: &'a str,
     pub policy: Option<&'a AccessPolicy>,
     pub accounts: &'a [Row],
@@ -532,7 +571,10 @@ impl Desk<'_> {
                         write::draft_of_thread(self.hub.client(), &token, id, LOOK_TIMEOUT).await
                     })
                     .await?
-                    .ok_or("there is no draft in that email conversation")?
+                    .ok_or(
+                        "no draft was found in that email conversation, among the newest 50. \
+                         The user can look in Gmail.",
+                    )?
             }
         };
         let args = json!({"draftId": id, "messageFormat": "PLAIN_TEXT"});
@@ -540,6 +582,24 @@ impl Desk<'_> {
             .look(account, Service::Gmail, "get_draft", args)
             .await?;
         Ok((id, draft))
+    }
+
+    /// The names of a draft's attachments, which the draft itself leaves out.
+    async fn attachments(&self, account: &Row, draft: &Value) -> Result<Vec<String>, String> {
+        let args = json!({"messageId": draft["messageId"], "messageFormat": "PLAIN_TEXT"});
+        let message = self
+            .look(account, Service::Gmail, "get_message", args)
+            .await?;
+        Ok(["attachments", "attachmentIds"]
+            .iter()
+            .find_map(|f| message[f].as_array().filter(|l| !l.is_empty()))
+            .into_iter()
+            .flatten()
+            .map(|a| match one_line(&text(a, "filename")) {
+                n if n.is_empty() => "a file".to_string(),
+                n => n,
+            })
+            .collect())
     }
 
     /// One service of one account, to be changed.
@@ -677,20 +737,32 @@ impl When {
         let at = t
             .char_indices()
             .skip(11)
-            .find(|(_, c)| "Z+-".contains(*c))
+            .find(|(_, c)| "Zz+-".contains(*c))
             .map_or(t.len(), |(i, _)| i);
         let (local, offset) = t.split_at(at);
         let local = local.split('.').next().unwrap_or(local);
+        let offset = offset.to_ascii_uppercase();
+        let real = ["", "Z"].contains(&offset.as_str())
+            || chrono::DateTime::parse_from_rfc3339(&format!("2027-01-01T00:00:00{offset}"))
+                .is_ok();
         ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
             .iter()
+            .filter(|_| real)
             .find_map(|f| chrono::NaiveDateTime::parse_from_str(local, f).ok())
-            .map(|l| Self::Time(l, offset.to_string()))
+            .map(|l| Self::Time(l, offset))
             .ok_or_else(|| {
                 format!(
                     "`{name}` must be a time as 2027-01-31T14:00 or a day as 2027-01-31, \
                      not {given:?}"
                 )
             })
+    }
+
+    fn shown(&self) -> String {
+        match self {
+            Self::Day(d) => d.to_string(),
+            Self::Time(t, offset) => format!("{}{offset}", t.format("%Y-%m-%d %H:%M")),
+        }
     }
 
     fn for_google(&self) -> String {
@@ -753,6 +825,7 @@ fn single(
         lines,
         level,
         notes: Vec::new(),
+        hint: None,
         new_labels: Vec::new(),
     }
 }
@@ -760,6 +833,7 @@ fn single(
 /// The message a reply answers, and who the reply goes to.
 struct Answering {
     message: String,
+    from: String,
     subject: String,
     to: Vec<String>,
     cc: Vec<String>,
@@ -776,10 +850,43 @@ async fn answering(
     let (to, cc) = write::reply_to(message, &account.email, all);
     Ok(Answering {
         message: text(message, "id"),
+        from: one_line(&text(message, "sender")),
         subject: subject(message),
         to,
         cc,
     })
+}
+
+/// Who a reply goes to. With "everyone", the addresses the model names come on
+/// top; otherwise they are instead of the sender.
+fn recipients(
+    on: &Answering,
+    all: bool,
+    to: Vec<String>,
+    cc: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    if !all {
+        return if to.is_empty() {
+            (
+                on.to.clone(),
+                if cc.is_empty() { on.cc.clone() } else { cc },
+            )
+        } else {
+            (to, cc)
+        };
+    }
+    let add = |have: &mut Vec<String>, more: Vec<String>, besides: &[String]| {
+        for a in more {
+            if !have.iter().chain(besides).any(|h| same_address(h, &a)) {
+                have.push(a);
+            }
+        }
+    };
+    let (mut all_to, mut all_cc) = (on.to.clone(), Vec::new());
+    add(&mut all_to, to, &[]);
+    add(&mut all_cc, on.cc.clone(), &all_to);
+    add(&mut all_cc, cc, &all_to);
+    (all_to, all_cc)
 }
 
 fn re(subject: &str) -> String {
@@ -809,14 +916,8 @@ async fn draft(desk: &Desk<'_>, allowed: &[&Row], a: DraftArgs) -> Result<Action
         let (account, id) = one_ref(item, allowed, gmail)?;
         let at = desk.target(account, gmail)?;
         let (id, now) = desk.draft(account, &id).await?;
-        // Google drops a draft's attachments when it is changed, and the
-        // draft itself does not say whether it has any.
-        let args = json!({"messageId": now["messageId"], "messageFormat": "PLAIN_TEXT"});
-        let message = desk.look(account, gmail, "get_message", args).await?;
-        if ["attachments", "attachmentIds"]
-            .iter()
-            .any(|f| message[f].as_array().is_some_and(|l| !l.is_empty()))
-        {
+        // Google drops a draft's attachments when it is changed.
+        if !desk.attachments(account, &now).await?.is_empty() {
             return Err(
                 "this draft has attachments, which changing it here would remove. The user can \
                  change it in Gmail."
@@ -870,8 +971,8 @@ async fn draft(desk: &Desk<'_>, allowed: &[&Row], a: DraftArgs) -> Result<Action
         .or_else(|| reply.as_ref().map(|r| re(&r.subject)))
         .unwrap_or_default();
     let (to, cc) = match &reply {
-        Some(r) if to.is_empty() => (r.to.clone(), if cc.is_empty() { r.cc.clone() } else { cc }),
-        _ => (to, cc),
+        Some(r) => recipients(r, a.reply_all == Some(true), to, cc),
+        None => (to, cc),
     };
     let body = a.body.ok_or("a draft needs a `body`")?;
     let mut args = json!({"to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body});
@@ -927,6 +1028,14 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
     };
     let at = desk.target(account, gmail)?;
     let id = |r: &str| one_ref(r, allowed, gmail).map(|(_, id)| id);
+    if a.subject.is_some() && (a.reply_to.is_some() || a.forward.is_some()) {
+        return Err(
+            "a reply or a forwarded email keeps its subject: leave `subject` out, or send a new \
+             email"
+                .into(),
+        );
+    }
+    let mut more = Vec::new();
 
     let (verb, subject_line, body, call) = if let Some(r) = &a.item {
         if a.subject.is_some()
@@ -951,23 +1060,24 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
             list("bccRecipients"),
         );
         let args = json!({"draftId": id});
+        let files = match desk.attachments(account, &now).await {
+            Ok(files) => files.join(", "),
+            Err(_) => "could not be checked; look in Gmail first if it matters".to_string(),
+        };
         return finish_send(
             at,
             "send a draft",
             (to, cc, bcc),
             subject(&now),
             text(&now, "plaintextBody"),
+            lines([("Attachments", files)]),
             Call::new(gmail, "send_message", args),
         );
     } else if let Some(r) = &a.reply_to {
         let body = a.body.ok_or("a reply needs a `body`")?;
-        let on = answering(desk, account, &id(r)?, a.reply_all == Some(true)).await?;
-        if to.is_empty() {
-            to = on.to;
-            if cc.is_empty() {
-                cc = on.cc;
-            }
-        }
+        let all = a.reply_all == Some(true);
+        let on = answering(desk, account, &id(r)?, all).await?;
+        (to, cc) = recipients(&on, all, to, cc);
         // Everybody is named, so that what was checked is what is sent.
         let args = json!({"messageId": on.message, "to": to, "cc": cc, "bcc": bcc, "body": body});
         (
@@ -978,6 +1088,7 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
         )
     } else if let Some(r) = &a.forward {
         let on = answering(desk, account, &id(r)?, false).await?;
+        more = lines([("Passes on", format!("the email from {}", on.from))]);
         let mut args = json!({"messageId": on.message, "to": to, "cc": cc, "bcc": bcc});
         put(&mut args, "forwardText", a.body.clone());
         (
@@ -997,7 +1108,7 @@ async fn send(desk: &Desk<'_>, allowed: &[&Row], a: SendArgs) -> Result<Action, 
             Call::new(gmail, "send_message", args),
         )
     };
-    finish_send(at, verb, (to, cc, bcc), subject_line, body, call)
+    finish_send(at, verb, (to, cc, bcc), subject_line, body, more, call)
 }
 
 fn finish_send(
@@ -1006,6 +1117,7 @@ fn finish_send(
     (to, cc, bcc): (Vec<String>, Vec<String>, Vec<String>),
     subject: String,
     body: String,
+    more: Vec<(String, String)>,
     call: Call,
 ) -> Result<Action, String> {
     let everyone: Vec<&String> = to.iter().chain(&cc).chain(&bcc).collect();
@@ -1024,7 +1136,7 @@ fn finish_send(
         what,
         vec![call],
         None,
-        mail_lines(&to, &cc, &bcc, &subject, &body),
+        [mail_lines(&to, &cc, &bcc, &subject, &body), more].concat(),
     ))
 }
 
@@ -1101,13 +1213,24 @@ async fn organize(desk: &Desk<'_>, allowed: &[&Row], a: OrganizeArgs) -> Result<
                 .look(account, Service::Gmail, "list_labels", json!({}))
                 .await?;
             for name in &a.add_labels {
-                add.push(match label_id(&have, name)? {
+                let label = match label_id(&have, name)? {
                     Some(id) => id,
-                    None => {
-                        new_labels.push((account.clone(), name.clone()));
-                        format!("{NEW_LABEL}{name}")
-                    }
-                });
+                    // The name as first written stands for every spelling.
+                    None => format!(
+                        "{NEW_LABEL}{}",
+                        a.add_labels
+                            .iter()
+                            .find(|n| n.to_lowercase() == name.to_lowercase())
+                            .unwrap_or(name)
+                    ),
+                };
+                if add.contains(&label) {
+                    continue;
+                }
+                if let Some(new) = label.strip_prefix(NEW_LABEL) {
+                    new_labels.push((account.clone(), new.to_string()));
+                }
+                add.push(label);
             }
             for name in &a.remove_labels {
                 remove.push(
@@ -1137,7 +1260,7 @@ async fn organize(desk: &Desk<'_>, allowed: &[&Row], a: OrganizeArgs) -> Result<
     for (_, name) in &new_labels {
         shown.push(("New label".into(), visible(name)));
     }
-    if level == Level::Ask {
+    if level == Level::Ask && !targets.iter().all(|t| desk.saved.contains(&t.rule())) {
         // The card names each one as Google has it.
         let looks = steps.iter().map(|s| {
             let id = s.calls[0].args["threadId"].as_str().unwrap_or_default();
@@ -1172,6 +1295,7 @@ async fn organize(desk: &Desk<'_>, allowed: &[&Row], a: OrganizeArgs) -> Result<
         lines: shown,
         level,
         notes: Vec::new(),
+        hint: None,
         new_labels,
     })
 }
@@ -1207,6 +1331,13 @@ fn label_id(have: &Value, name: &str) -> Result<Option<String>, String> {
 
 const GOOGLE_FILE: &str = "application/vnd.google-apps.";
 const FOLDER: &str = "application/vnd.google-apps.folder";
+const ONLY_OWN_FILES: &str = "(This account lets Kitty change only the files Kitty made. The \
+                              user can widen that in Settings \u{2192} Google.)";
+
+/// What to tell a model when Drive refuses a change.
+fn drive_hint(account: &Row) -> Option<&'static str> {
+    (!account.all_files).then_some(ONLY_OWN_FILES)
+}
 
 async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Result<Action, String> {
     let drive = Service::Drive;
@@ -1230,7 +1361,10 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
     let at = desk.target(account, drive)?;
     let (own_name, bytes) = match (a.text, &a.path) {
         (Some(_), Some(_)) => return Err("give `text` or `path`, not both".into()),
-        (Some(text), None) => (None, Some(text.into_bytes())),
+        (Some(text), None) => {
+            small_enough(text.len())?;
+            (None, Some(text.into_bytes()))
+        }
         (None, Some(path)) => {
             let (name, bytes) = desk.files.open(path).await?;
             (Some(name), Some(bytes))
@@ -1255,14 +1389,15 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
         }
         None => None,
     };
-    let content = |args: &mut Value, bytes: Vec<u8>, name: &str| {
-        args["contentMimeType"] = json!(kind_of(name));
-        match String::from_utf8(bytes) {
-            Ok(text) => args["textContent"] = json!(text),
-            Err(e) => {
-                let all = base64::engine::general_purpose::STANDARD.encode(e.as_bytes());
-                args["base64Content"] = json!(all);
-            }
+    let content = |args: &mut Value, bytes: Vec<u8>, name: &str| match String::from_utf8(bytes) {
+        Ok(text) => {
+            args["contentMimeType"] = json!(kind_of(name, true));
+            args["textContent"] = json!(text);
+        }
+        Err(e) => {
+            args["contentMimeType"] = json!(kind_of(name, false));
+            let all = base64::engine::general_purpose::STANDARD.encode(e.as_bytes());
+            args["base64Content"] = json!(all);
         }
     };
     let size = |n: usize| match n {
@@ -1272,6 +1407,9 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
     };
 
     if let Some((_, id)) = &existing {
+        if a.as_google_file.is_some() {
+            return Err("`as_google_file` is for a new file".into());
+        }
         let found = desk.file(account, id).await?;
         let file = &found["file"];
         let now = one_line(&text(file, "title"));
@@ -1288,7 +1426,7 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
             }
             shown.push(("New contents".into(), size(bytes.len())));
             let mut args = json!({"fileId": id});
-            content(&mut args, bytes, &now);
+            content(&mut args, bytes, a.name.as_deref().unwrap_or(&now));
             calls.push(Call::new(drive, "upload_file_revision", args));
         }
         if a.name.is_some() || parent.is_some() {
@@ -1318,13 +1456,7 @@ async fn drive_save(desk: &Desk<'_>, allowed: &[&Row], a: DriveSaveArgs) -> Resu
             Some(""),
             shown,
         );
-        if !account.all_files {
-            action.notes.push(
-                "(This account lets Kitty change only the files Kitty made. The user can widen \
-                 that in Settings \u{2192} Google.)"
-                    .into(),
-            );
-        }
+        action.hint = drive_hint(account);
         return Ok(action);
     }
 
@@ -1372,7 +1504,14 @@ async fn share(desk: &Desk<'_>, allowed: &[&Row], a: ShareArgs) -> Result<Action
         let who = addresses("with", std::slice::from_ref(&a.with))?.remove(0);
         args["emailAddress"] = json!(who);
         who
-    } else if a.with.to_ascii_lowercase().starts_with("anyone") {
+    } else if [
+        "anyone",
+        "anyone with link",
+        "anyone with the link",
+        "anyone who has the link",
+    ]
+    .contains(&a.with.trim().to_ascii_lowercase().as_str())
+    {
         args["permissionId"] = json!("anyoneWithLink");
         "anyone who has the link".to_string()
     } else {
@@ -1381,7 +1520,7 @@ async fn share(desk: &Desk<'_>, allowed: &[&Row], a: ShareArgs) -> Result<Action
     let found = desk.file(account, &id).await?;
     let name = one_line(&text(&found["file"], "title"));
     let folder = found["file"]["mimeType"] == FOLDER;
-    Ok(single(
+    let mut action = single(
         DRIVE_SHARE,
         at,
         true,
@@ -1397,9 +1536,18 @@ async fn share(desk: &Desk<'_>, allowed: &[&Row], a: ShareArgs) -> Result<Action
         lines([
             (if folder { "Folder" } else { "File" }, name),
             ("With", with),
-            ("They can", may.to_string()),
+            (
+                "They can",
+                if folder {
+                    format!("{may}, and everything in it")
+                } else {
+                    may.to_string()
+                },
+            ),
         ]),
-    ))
+    );
+    action.hint = drive_hint(account);
+    Ok(action)
 }
 
 async fn event_save(desk: &Desk<'_>, allowed: &[&Row], a: EventArgs) -> Result<Action, String> {
@@ -1439,7 +1587,7 @@ async fn event_save(desk: &Desk<'_>, allowed: &[&Row], a: EventArgs) -> Result<A
     } else if let Some(end) = &end {
         if a.item.is_some() && matches!(end, When::Time(..)) {
             args["endTime"] = json!(end.for_google());
-            when = format!("until {}", end.for_google());
+            when = format!("until {}", end.shown());
         } else {
             return Err("give `start` too".into());
         }
@@ -1463,6 +1611,19 @@ async fn event_save(desk: &Desk<'_>, allowed: &[&Row], a: EventArgs) -> Result<A
         }
         args["eventId"] = json!(id);
         let now = desk.event(account, &id).await?;
+        let all_day = now["start"]["date"].is_string() && now["start"]["dateTime"].is_null();
+        if all_day && start.is_none() && end.is_some() {
+            return Err("this event is all day: give `start` too".into());
+        }
+        if let Some(from @ When::Time(..)) = &start {
+            if all_day {
+                // It had no length in hours to keep.
+                args["allDay"] = json!(false);
+                args["endTime"] = json!(span(from, end.as_ref())?.1);
+            } else if end.is_none() {
+                when = format!("{}, as long as it was", from.shown());
+            }
+        }
         let private = write::event_is_private(&now);
         let name = event_name(&now);
         let mut shown = lines([
@@ -1577,11 +1738,7 @@ fn span(start: &When, end: Option<&When>) -> Result<(String, String, String), St
                     return Err("give `start` and `end` both as times or both as days".into())
                 }
             };
-            let day = |w: &When| match w {
-                When::Time(t, o) => format!("{}{o}", t.format("%Y-%m-%d %H:%M")),
-                When::Day(d) => d.to_string(),
-            };
-            let shown = format!("{} to {}", day(start), day(&to));
+            let shown = format!("{} to {}", start.shown(), to.shown());
             Ok((start.for_google(), to.for_google(), shown))
         }
         (When::Day(_), Some(When::Time(..))) => {
@@ -1772,6 +1929,8 @@ async fn task_save(desk: &Desk<'_>, allowed: &[&Row], a: TaskArgs) -> Result<Act
     ))
 }
 
+const IS_FOLDER: &str = " (with everything in it)";
+
 async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action, String> {
     let items = many(&a.refs, allowed)?;
     let (mut targets, mut usable, mut notes) = (Vec::<Target>::new(), Vec::new(), Vec::new());
@@ -1825,13 +1984,14 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
             }
             Service::Drive => (
                 desk.file(account, &id).await.map(|f| {
-                    let shared = !write::file_is_private(&f, &account.email);
-                    let name = one_line(&text(&f["file"], "title"));
-                    if shared {
-                        format!("{name} (others can see it)")
-                    } else {
-                        name
+                    let mut name = one_line(&text(&f["file"], "title"));
+                    if f["file"]["mimeType"] == FOLDER {
+                        name.push_str(IS_FOLDER);
                     }
+                    if !write::file_is_private(&f, &account.email) {
+                        name.push_str(" (others can see it)");
+                    }
+                    name
                 }),
                 Call::new(service, "trash_file", json!({"fileId": id})),
             ),
@@ -1858,16 +2018,35 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
     let found = a_few_at_once(looks.collect()).await;
 
     let (mut steps, mut shown) = (Vec::new(), Vec::new());
+    let accounts: HashSet<&str> = found.iter().map(|(_, a, ..)| a.id.as_str()).collect();
+    let several = accounts.len() > 1;
+    // What could not be looked at is not deleted, and not in the question.
+    targets.retain(|t| {
+        found
+            .iter()
+            .any(|(s, a, _, name, _)| name.is_ok() && *s == t.service && a.id == t.account.id)
+    });
+    let hint = found
+        .iter()
+        .find_map(|(s, a, ..)| (*s == Service::Drive).then(|| drive_hint(a)).flatten());
     for (service, account, id, name, call) in found {
         match name {
             Ok(name) => {
                 let label = match service {
                     Service::Gmail => "Email",
+                    Service::Drive if name.contains(IS_FOLDER) => "Folder",
                     Service::Drive => "File",
                     Service::Calendar => "Event",
                     _ => "Task",
                 };
-                shown.push((label.to_string(), name.clone()));
+                shown.push((
+                    label.to_string(),
+                    if several {
+                        format!("{name} [{}]", account.label())
+                    } else {
+                        name.clone()
+                    },
+                ));
                 steps.push(Step {
                     account: account.clone(),
                     what: name,
@@ -1895,6 +2074,7 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
         lines: shown,
         level,
         notes,
+        hint,
         new_labels: Vec::new(),
     })
 }
@@ -1902,39 +2082,35 @@ async fn trash(desk: &Desk<'_>, allowed: &[&Row], a: TrashArgs) -> Result<Action
 // ---------------------------------------------------------------------------
 // Asking and doing
 
-/// Google's tools that raise a form for a personal account: sending was seen
-/// to, and its rules say every trashing does. Any other tool is asked about by
-/// Kitty until Google has been seen to ask.
-const GOOGLE_ASKS: [&str; 7] = [
-    "send_message",
-    "reply",
-    "forward",
-    "trash_thread",
-    "trash_file",
-    "delete_event",
-    "delete_task",
-];
-
-/// Whether Google can be counted on to ask about `call` in this account. Not
-/// for a work account until it has been seen: its administrator may have
-/// switched the questions off.
-fn asks_itself(account: &Row, call: &Call) -> bool {
-    account
-        .google_asks(&call.tool)
-        .unwrap_or_else(|| account.is_personal() && GOOGLE_ASKS.contains(&call.tool.as_str()))
-}
-
 /// How one step ended.
 enum Ended {
     Done(Value),
     /// The user said no, perhaps why.
     No(Option<String>),
+    Revise(String),
     Nobody,
     Failed(String),
+    /// The calls that were made, and how the next one ended.
+    Part(Vec<&'static str>, Box<Ended>),
     /// Google's answer was lost after the call was sent.
     Unknown(String),
     /// Not begun: an earlier one was refused.
     Skipped,
+}
+
+/// What a call did, for a thing that takes several.
+fn did(call: &Call) -> &'static str {
+    match call.tool.as_str() {
+        "label_thread" => "labels put on",
+        "unlabel_thread" => "labels taken off",
+        "upload_file_revision" => "new contents saved",
+        "update_file" => "name or folder changed",
+        "update_task" => "details changed",
+        "move_task" => "moved to the list",
+        "complete_task" => "checked off",
+        "uncomplete_task" => "opened again",
+        _ => "one part done",
+    }
 }
 
 const STOP: &str = "Stop here. Do not try to do the same thing another way; ask the user what \
@@ -1943,14 +2119,21 @@ const STOP: &str = "Stop here. Do not try to do the same thing another way; ask 
 /// What a running action needs besides itself.
 pub struct Run<'a> {
     pub desk: &'a Desk<'a>,
-    /// Names of the saved "always allow" answers that count here.
-    pub saved: HashSet<String>,
     /// Nobody is there to ask.
     pub unattended: bool,
     pub ask: &'a Ask<'a>,
     /// Set once something has reached others, or may have.
     pub reached_others: &'a AtomicBool,
     pub model: String,
+}
+
+/// How the questions of one action stand.
+struct Asking {
+    /// The user said yes to all of it, in Kitty's words.
+    covered: bool,
+    /// They said no to a later question: nothing more is begun.
+    stopped: AtomicBool,
+    one_at_a_time: tokio::sync::Mutex<()>,
 }
 
 impl Action {
@@ -1972,6 +2155,8 @@ impl Action {
                 "place": self.place(),
                 "model": model,
                 "lines": self.lines,
+                // What the yes takes away.
+                "danger": self.tool == TRASH,
             }),
             rules: if self.others {
                 Vec::new()
@@ -1983,47 +2168,38 @@ impl Action {
 
     /// Ask whoever must be asked, and do it. `Err` when nothing was done.
     pub async fn carry_out(mut self, run: &Run<'_>) -> Result<String, String> {
-        // One yes to Kitty's list answers Google's question about each thing
-        // on it.
-        let mut covered = false;
-        let mut must_ask = false;
-        if self.others {
-            if run.unattended {
-                return Err(format!(
+        let must_ask = self.others
+            || (self.level == Level::Ask
+                && !self.rules().iter().all(|r| run.desk.saved.contains(r)));
+        if must_ask && run.unattended {
+            return Err(if self.others {
+                format!(
                     "Not done: this would {}, which needs the user's yes, and nobody is here to \
                      give it. Say in your answer what is left to do.",
                     self.verb
-                ));
-            }
-            covered = self.steps.len() > 1;
-            must_ask = covered
-                || self
-                    .steps
-                    .iter()
-                    .any(|s| s.calls.iter().any(|c| !asks_itself(&s.account, c)));
-        } else if self.level == Level::Ask {
-            must_ask = !self.rules().iter().all(|r| run.saved.contains(r));
-            if must_ask && run.unattended {
-                return Err(
-                    "Not done: it needs the user's approval, and nobody is here to give it.".into(),
-                );
-            }
+                )
+            } else {
+                "Not done: it needs the user's approval, and nobody is here to give it.".into()
+            });
         }
         if must_ask {
             match (run.ask)(self.question(&run.model)).await {
                 Answered::Yes => {}
                 Answered::No(why) => return Err(said_no(why.as_deref())),
+                Answered::Revise(wish) => return Err(to_revise(&wish)),
                 Answered::Nobody => return Err(format!("Nobody approved it in time. {STOP}")),
             }
         }
         run.desk.mark().await?;
         self.make_labels(run).await?;
 
-        let stopped = AtomicBool::new(false);
-        let steps = self
-            .steps
-            .iter()
-            .map(|s| self.step(s, run, covered, &stopped));
+        // The yes answers Google's own first question about each thing too.
+        let asking = Asking {
+            covered: must_ask,
+            stopped: AtomicBool::new(false),
+            one_at_a_time: tokio::sync::Mutex::new(()),
+        };
+        let steps = self.steps.iter().map(|s| self.step(s, run, &asking));
         let ended = a_few_at_once(steps.collect()).await;
         self.report(ended)
     }
@@ -2055,19 +2231,20 @@ impl Action {
         Ok(())
     }
 
-    async fn step(&self, step: &Step, run: &Run<'_>, covered: bool, stopped: &AtomicBool) -> Ended {
+    async fn step(&self, step: &Step, run: &Run<'_>, asking: &Asking) -> Ended {
         let mut last = Value::Null;
-        for call in &step.calls {
-            if stopped.load(Ordering::SeqCst) {
-                return Ended::Skipped;
-            }
-            match self.make(step, call, run, covered).await {
+        for (i, call) in step.calls.iter().enumerate() {
+            let ended = if asking.stopped.load(Ordering::SeqCst) {
+                Ended::Skipped
+            } else {
+                self.make(step, call, run, asking).await
+            };
+            match ended {
                 Ended::Done(v) => last = v,
+                other if i == 0 => return other,
                 other => {
-                    if matches!(other, Ended::No(_) | Ended::Nobody) {
-                        stopped.store(true, Ordering::SeqCst);
-                    }
-                    return other;
+                    let made = step.calls[..i].iter().map(did).collect();
+                    return Ended::Part(made, Box::new(other));
                 }
             }
         }
@@ -2075,7 +2252,7 @@ impl Action {
     }
 
     /// One call, with Google's questions about it.
-    async fn make(&self, step: &Step, call: &Call, run: &Run<'_>, covered: bool) -> Ended {
+    async fn make(&self, step: &Step, call: &Call, run: &Run<'_>, asking: &Asking) -> Ended {
         let hub = run.desk.hub;
         let mut forms = 0;
         let mut reply = hub.call(&step.account, call, CALL_TIMEOUT).await;
@@ -2083,7 +2260,7 @@ impl Action {
             let form = match reply {
                 Ok(Reply::Done(r)) => {
                     break match r.failure {
-                        None => Ended::Done(r.data()),
+                        None => Ended::Done(r.into_data().0),
                         // Without a form nobody here said no.
                         Some(Failure::Denied) if forms > 0 => Ended::No(None),
                         Some(Failure::BlockedByAdmin) => Ended::Failed(format!(
@@ -2110,16 +2287,37 @@ impl Action {
                 Err(e) => break Ended::Failed(e.to_string()),
             };
             forms += 1;
-            let answer = if forms > MOST_FORMS {
-                Answered::Nobody
-            } else if covered && forms == 1 {
-                Answered::Yes
+            let refused = if forms > MOST_FORMS {
+                Some(Ended::Failed(
+                    "Google kept asking about it, so it was given up. The user can do this at \
+                     Google itself."
+                        .into(),
+                ))
+            } else if asking.covered && forms == 1 {
+                None
             } else if run.unattended {
-                Answered::Nobody
+                Some(Ended::Nobody)
             } else {
-                (run.ask)(self.google_question(step, call, &form, &run.model)).await
+                // One question at a time, and none after a no.
+                let _one = asking.one_at_a_time.lock().await;
+                if asking.stopped.load(Ordering::SeqCst) {
+                    Some(Ended::Skipped)
+                } else {
+                    let answer =
+                        (run.ask)(self.google_question(step, call, &form, &run.model)).await;
+                    let refused = match answer {
+                        Answered::Yes => None,
+                        Answered::No(why) => Some(Ended::No(why)),
+                        Answered::Revise(wish) => Some(Ended::Revise(wish)),
+                        Answered::Nobody => Some(Ended::Nobody),
+                    };
+                    if refused.is_some() {
+                        asking.stopped.store(true, Ordering::SeqCst);
+                    }
+                    refused
+                }
             };
-            if !matches!(answer, Answered::Yes) {
+            if let Some(refused) = refused {
                 // So that Google does not wait for it. The call has not run
                 // and does not, whatever comes back.
                 if let Err(e) = hub
@@ -2128,32 +2326,14 @@ impl Action {
                 {
                     tracing::debug!("a refusal did not reach Google: {e}");
                 }
-                break match answer {
-                    Answered::No(why) => Ended::No(why),
-                    _ => Ended::Nobody,
-                };
+                break refused;
             }
             reply = hub
                 .answer(&step.account, *form, Answer::AllowOnce, CALL_TIMEOUT)
                 .await;
         };
-        if self.others {
-            if matches!(ended, Ended::Done(_)) {
-                run.reached_others.store(true, Ordering::SeqCst);
-            }
-            // Only what ran, or was asked about, shows how Google does it.
-            let seen = forms > 0;
-            if (seen || matches!(ended, Ended::Done(_))) && asks_itself(&step.account, call) != seen
-            {
-                if !seen {
-                    tracing::warn!(tool = %call.tool, "Google did not ask; Kitty will from now on");
-                }
-                if let Err(e) =
-                    google_accounts::record_asks(&hub.pool, &step.account, &call.tool, seen).await
-                {
-                    tracing::warn!("could not keep how Google asks: {e}");
-                }
-            }
+        if self.others && matches!(ended, Ended::Done(_)) {
+            run.reached_others.store(true, Ordering::SeqCst);
         }
         ended
     }
@@ -2180,10 +2360,22 @@ impl Action {
     /// What the model is told.
     fn report(self, ended: Vec<Ended>) -> Result<String, String> {
         let (mut out, mut done) = (Vec::new(), 0);
-        let (mut no, mut nobody, mut skipped) = (None, false, 0);
+        let (mut no, mut revise, mut nobody, mut skipped) = (None, None, false, 0);
+        let (mut in_part, mut failed) = (false, false);
         let several = self.steps.len() > 1;
         for (step, end) in self.steps.iter().zip(ended) {
             let what = &step.what;
+            let end = match end {
+                Ended::Part(made, rest) => {
+                    in_part = true;
+                    out.push(format!(
+                        "Only partly done: {what}: {}. The rest was not.",
+                        made.join(", ")
+                    ));
+                    *rest
+                }
+                end => end,
+            };
             match end {
                 Ended::Done(data) => {
                     done += 1;
@@ -2208,8 +2400,14 @@ impl Action {
                     out.push(line);
                 }
                 Ended::No(why) => no = Some(why),
+                Ended::Revise(wish) => revise = Some(wish),
                 Ended::Nobody => nobody = true,
-                Ended::Failed(e) => out.push(format!("Not done: {what}: {}", e.trim())),
+                Ended::Failed(e) => {
+                    failed = true;
+                    out.push(format!("Not done: {what}: {}", e.trim()));
+                }
+                // Taken apart above; there is none inside another.
+                Ended::Part(..) => {}
                 Ended::Unknown(e) => out.push(format!(
                     "Not known whether it was done: {what}. {e}. Do NOT do it again. Check first \
                      with google_search{}, and tell the user.",
@@ -2226,7 +2424,9 @@ impl Action {
             // Fifty lines that say the same help nobody.
             out = vec![format!("{}: all {done}.", self.did)];
         }
-        if let Some(why) = no {
+        if let Some(wish) = revise {
+            out.push(to_revise(&wish));
+        } else if let Some(why) = no {
             out.push(said_no(why.as_deref()));
         } else if nobody {
             out.push(format!(
@@ -2236,18 +2436,24 @@ impl Action {
         if skipped > 0 {
             out.push(format!("{skipped} more were left as they are."));
         }
-        // Notes about what was left out; the one about a file's permission
-        // only matters when it did not work.
-        if self.tool != DRIVE_SAVE || done == 0 {
-            out.extend(self.notes);
-        }
+        out.extend(self.notes);
+        out.extend(self.hint.filter(|_| failed).map(str::to_string));
         let out = out.join("\n");
-        if done > 0 {
+        if done > 0 || in_part {
             Ok(out)
         } else {
             Err(out)
         }
     }
+}
+
+/// The user wants it otherwise: the model is to try again, not to stop.
+pub fn to_revise(wish: &str) -> String {
+    format!(
+        "Not done yet. The user asked for changes: {}\nChange the call accordingly and make it \
+         again.",
+        wish.trim()
+    )
 }
 
 fn said_no(why: Option<&str>) -> String {
@@ -2288,6 +2494,35 @@ mod tests {
     }
 
     #[test]
+    fn everyone_on_it_stays_on_it() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = Answering {
+            message: "m".into(),
+            from: String::new(),
+            subject: String::new(),
+            to: list(&["ana@x.org", "bo@x.org"]),
+            cc: list(&["cy@x.org"]),
+        };
+        assert_eq!(
+            recipients(
+                &on,
+                true,
+                list(&["Ana@x.org", "di@x.org"]),
+                list(&["bo@x.org"])
+            ),
+            (
+                list(&["ana@x.org", "bo@x.org", "di@x.org"]),
+                list(&["cy@x.org"])
+            )
+        );
+        assert_eq!(
+            recipients(&on, false, list(&["di@x.org"]), vec![]),
+            (list(&["di@x.org"]), vec![])
+        );
+        assert_eq!(recipients(&on, false, vec![], vec![]).0, on.to);
+    }
+
+    #[test]
     fn times_and_days() {
         let parse = |s: &str| When::parse("start", s);
         let go = |a: &str, b: Option<&str>| {
@@ -2322,10 +2557,19 @@ mod tests {
             parse("2027-01-31T14:00:00.000Z").unwrap().for_google(),
             "2027-01-31T14:00:00Z"
         );
+        assert!(parse("2027-01-31T14:00+05:30").is_ok());
         assert!(go("2027-01-31T14:00", Some("2027-01-31T13:00")).is_err());
         assert!(go("2027-01-31", Some("2027-01-31T13:00")).is_err());
         assert!(go("2027-01-31", Some("2027-01-30")).is_err());
-        for bad in ["tomorrow", "31/01/2027", "2027-02-30", "é", ""] {
+        for bad in [
+            "tomorrow",
+            "31/01/2027",
+            "2027-02-30",
+            "é",
+            "",
+            "2027-01-31T14:00-soon",
+            "2027-01-31T14:00+99:99",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }
@@ -2370,6 +2614,11 @@ mod tests {
             .join("b.txt");
         assert!(files.open(&open(&up)).await.is_err());
         assert!(files.open(&open(mine.path())).await.is_err());
+        // Judged from one place, it would be read from another.
+        assert!(files.open("a.txt").await.is_err());
+        if cfg!(windows) {
+            assert!(files.open(&format!("{}:b", open(&inside))).await.is_err());
+        }
         // "Anywhere" still needs to know what is protected.
         let files = Files {
             anywhere: true,

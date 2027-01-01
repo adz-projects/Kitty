@@ -407,6 +407,8 @@ impl HITLManager {
             if let Some(p) = self.pending.get_mut(id) {
                 p.escalated = once;
                 p.access = Some(capability.to_string());
+                // As the event says it: a sentence about the model, "wants to".
+                p.reason = Some(reason.to_string());
             }
         }
         decision
@@ -510,6 +512,14 @@ impl HITLManager {
             }
         }
 
+        // A question the provider's permissions put for this call alone: the
+        // yes counts once, whatever was sent, and nothing is saved.
+        let decision =
+            if decision == "always_allow" && pending.escalated && pending.access.is_some() {
+                "allow"
+            } else {
+                decision
+            };
         let message = message
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -1041,6 +1051,25 @@ mod tests {
 
         assert!(mgr.get_pending_approvals("sess-1").is_empty());
         assert!(mgr.pop_decision(&action_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_question_asked_each_time_is_never_saved() {
+        let mut mgr = test_manager().await;
+        for (once, saved) in [(true, 0), (false, 1)] {
+            let id = mgr
+                .ask_for_access("s", "google_mail_send", &json!({}), "google", "asks", once)
+                .pending_action_id
+                .unwrap();
+            let (decision, rules) = mgr.record_decision(&id, "always_allow", None);
+            assert_eq!(rules.len(), saved);
+            assert_eq!(
+                decision.action,
+                if once { "proceed" } else { "always_allow" }
+            );
+            let kept = mgr.pop_decision(&id).unwrap().0;
+            assert_eq!(kept, if once { "allow" } else { "always_allow" });
+        }
     }
 
     /// A plan-approval tool asks every time: a stored "always allow" and an

@@ -650,6 +650,9 @@ impl Agent {
         // Same story: the workspace listing cached for the prompt is only ever
         // replaced by the session's next turn, which a deleted session never has.
         self.workspace_snapshots.remove(session_id);
+        if let Some(google) = &self.google {
+            google.forget_session(session_id);
+        }
         // Turn-end work (compaction, learning) for a session that no longer
         // exists has nothing left to write to.
         if let Some((_, handles)) = self.background_tasks.remove(session_id) {
@@ -737,8 +740,27 @@ impl Agent {
             let mut hitl = self.hitl.lock().await;
             hitl.cancel_pending(session_id)
         };
-        for action_id in dropped {
-            self.hitl_notifies.remove(&action_id);
+        if !dropped.is_empty() {
+            // Nobody can answer these any more: a client showing one as a
+            // question is told to take it down.
+            let app = sessions::owner_of(&self.db, session_id)
+                .await
+                .ok()
+                .flatten();
+            for action_id in dropped {
+                self.hitl_notifies.remove(&action_id);
+                if let Some(app) = &app {
+                    self.app_events.publish(
+                        app,
+                        SSEEvent {
+                            event_type: SSEEventType::HitlResolved,
+                            session_id: Some(session_id.to_string()),
+                            action_id: Some(action_id),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
         }
         if let Err(e) = sessions::update_session_status(&self.db, session_id, "idle").await {
             tracing::warn!("failed to mark session {session_id} idle after abort: {e}");

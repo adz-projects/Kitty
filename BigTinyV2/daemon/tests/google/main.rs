@@ -66,7 +66,6 @@ async fn add_account(pool: &SqlitePool, id: &str) -> google_accounts::Row {
         all_files: false,
         scopes: json!(wanted(&services, Access::default())).to_string(),
         needs_sign_in: false,
-        asks: String::new(),
     };
     row.set_key(&ClientKey {
         id: "client".into(),
@@ -238,8 +237,16 @@ async fn signing_in_keeps_what_google_granted() {
         .unwrap()
         .is_empty());
 
+    // Two accounts of one name could not be told apart.
+    let same_name = sign_in::start(&hub, APP, request("")).await.err().unwrap();
+    assert!(same_name.contains("already called Work"), "{same_name}");
+    let other_name = || {
+        let mut r = request("");
+        r.name = "Home".into();
+        r
+    };
     // The same Google account under another name is not connected twice.
-    let twice = sign_in::start(&hub, APP, request("")).await.unwrap();
+    let twice = sign_in::start(&hub, APP, other_name()).await.unwrap();
     come_back(&twice.url).await;
     let outcome = hub.sign_in_outcome(APP, &twice.id, wait).await.unwrap();
     assert!(
@@ -248,7 +255,7 @@ async fn signing_in_keeps_what_google_granted() {
     );
 
     // Cancelled: nothing waits, and the address no longer answers.
-    let gone = sign_in::start(&hub, APP, request("")).await.unwrap();
+    let gone = sign_in::start(&hub, APP, other_name()).await.unwrap();
     hub.cancel_sign_in(APP);
     assert!(hub.sign_in_outcome(APP, &gone.id, wait).await.is_none());
 }
@@ -280,6 +287,27 @@ async fn signing_in_again_as_someone_else_changes_nothing() {
         .unwrap();
     assert_eq!(row.email, "me@example.com");
     assert_eq!(row.refresh().expose(), "refresh-secret");
+}
+
+#[tokio::test]
+async fn an_account_disconnected_meanwhile_does_not_come_back() {
+    let pool = pool().await;
+    add_account(&pool, "me").await;
+    let mut server = mockito::Server::new_async().await;
+    tokens(&mut server, "me@example.com", vec![]).await;
+    let hub = Arc::new(hub(&pool, &server.url()));
+    let started = sign_in::start(&hub, APP, request("me")).await.unwrap();
+    hub.remove(APP, "me").await.unwrap();
+    come_back(&started.url).await;
+    let outcome = hub
+        .sign_in_outcome(APP, &started.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, sign_in::Outcome::Failed { message } if message.contains("meanwhile")),
+        "{outcome:?}"
+    );
+    assert!(google_accounts::list(&pool, APP).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -405,6 +433,7 @@ struct Turn {
     moved: bool,
     /// What was shown for each question.
     cards: Vec<Value>,
+    questions: usize,
     /// What each tool call came back with.
     results: Vec<String>,
     offered: Vec<String>,
@@ -555,6 +584,7 @@ async fn turn(
     };
     let mut asked = BTreeMap::new();
     let mut cards = Vec::new();
+    let mut questions = 0;
     while let Some(event) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .expect("the turn moves on")
@@ -579,6 +609,7 @@ async fn turn(
             }
             agent.resolve_approval(&id);
             cards.extend(event.card);
+            questions += 1;
             asked.insert(
                 event.tool_name.unwrap(),
                 (event.reason.unwrap_or_default(), !event.escalated),
@@ -605,6 +636,7 @@ async fn turn(
         asked,
         moved: moved.load(Ordering::SeqCst),
         cards,
+        questions,
         results,
         offered,
         google,
@@ -701,6 +733,19 @@ async fn a_turn_asks_once_marks_the_chat_and_guards_it() {
         rules.contains(&"google:me:drive_read".to_string()),
         "{rules:?}"
     );
+}
+
+#[tokio::test]
+async fn one_answer_covers_the_reads_made_at_once() {
+    let levels = json!({"google_account:me": "on", "google_gmail_read": "ask"});
+    for (answer, questions) in [("always_allow", 1), ("allow", 3)] {
+        let pool = pool().await;
+        add_account(&pool, "me").await;
+        let steps = vec![vec![search(), search(), search()]];
+        let t = turn(&pool, levels.clone(), json!({}), steps, answer).await;
+        assert_eq!(t.questions, questions, "{answer}");
+        assert!(t.results.iter().all(|r| r.contains("ref: gmail/me/t1")));
+    }
 }
 
 #[tokio::test]

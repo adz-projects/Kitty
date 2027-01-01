@@ -120,31 +120,45 @@ impl GoogleHub {
             .clone()
     }
 
-    /// Take the app's access back at Google and forget the account: whether
+    /// Forget the account and take the app's access back at Google: whether
     /// Google confirmed it, or `None` for no such account.
     pub async fn remove(&self, app_id: &str, id: &str) -> Result<Option<bool>, String> {
-        let slot = self.slot(app_id, id);
-        let mut kept = slot.lock().await;
-        let Some(row) = google_accounts::get(&self.pool, app_id, id)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
+        let gone = |e: crate::error::StorageError| {
+            tracing::error!("could not remove a Google account: {e}");
+            "the account could not be removed".to_string()
         };
-        let revoked = match self.oauth.revoke(&row.refresh()).await {
+        if google_accounts::get(&self.pool, app_id, id)
+            .await
+            .map_err(gone)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let row = {
+            // No refresh is under way now, and none starts after.
+            let slot = self.slot(app_id, id);
+            let mut kept = slot.lock().await;
+            let Some(row) = google_accounts::get(&self.pool, app_id, id)
+                .await
+                .map_err(gone)?
+            else {
+                return Ok(None);
+            };
+            google_accounts::delete(&self.pool, app_id, id)
+                .await
+                .map_err(gone)?;
+            *kept = None;
+            self.tokens.remove(&(app_id.to_string(), id.to_string()));
+            row
+        };
+        Ok(Some(match self.oauth.revoke(&row.refresh()).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("Google did not confirm taking back an access: {e}");
                 // A sign-in Google no longer takes gives no access anyway.
                 row.needs_sign_in
             }
-        };
-        *kept = None;
-        google_accounts::delete(&self.pool, app_id, id)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.tokens.remove(&(app_id.to_string(), id.to_string()));
-        Ok(Some(revoked))
+        }))
     }
 
     /// An access token for `account`, refreshed when it is about to run out or
@@ -163,11 +177,20 @@ impl GoogleHub {
             }
         }
         // As it is now: it may have been connected again since it was listed.
-        let row = google_accounts::get(&self.pool, &account.app_id, &account.id)
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| AccountProblem::Other("this account was removed".into()))?;
+        let row = match google_accounts::get(&self.pool, &account.app_id, &account.id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.tokens
+                    .remove(&(account.app_id.clone(), account.id.clone()));
+                return Err(AccountProblem::Other("this account was removed".into()));
+            }
+            Err(e) => {
+                tracing::error!("could not read a Google account: {e}");
+                return Err(AccountProblem::Other(
+                    "this account could not be read just now".into(),
+                ));
+            }
+        };
         if row.needs_sign_in {
             return Err(AccountProblem::SignInAgain);
         }
@@ -202,6 +225,13 @@ impl GoogleHub {
             async move {
                 if !kitty_google::scopes::can_read(service, granted) {
                     return (service, Some("the permission was not given".to_string()));
+                }
+                if account.can_write
+                    && service != Service::Contacts
+                    && !kitty_google::scopes::can_write(service, granted)
+                {
+                    let only_reads = "the permission to change things was not given";
+                    return (service, Some(only_reads.to_string()));
                 }
                 let outcome = self
                     .with_token(account, |token| async move {
@@ -296,6 +326,17 @@ impl GoogleHub {
         self.marked.contains(session_id)
     }
 
+    /// The session is being deleted.
+    pub fn forget_session(&self, session_id: &str) {
+        self.marked.remove(session_id);
+    }
+
+    /// The app's data is being deleted.
+    pub fn forget_app(&self, app_id: &str) {
+        self.sign_ins.remove(app_id);
+        self.tokens.retain(|(app, _), _| app != app_id);
+    }
+
     /// A turn of `session_id` is starting: know its mark.
     pub fn load_mark(&self, session_id: &str, metadata: &Value) {
         if is_marked(metadata) {
@@ -338,13 +379,17 @@ pub fn is_marked(metadata: &Value) -> bool {
     metadata[META_MARK] == true
 }
 
-/// [`is_marked`] for a session read from the database.
+/// [`is_marked`] for a session read from the database. One that cannot be
+/// read counts as marked.
 pub async fn session_is_marked(pool: &SqlitePool, session_id: &str) -> bool {
-    sessions::get_session(pool, session_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.metadata)
-        .and_then(|m| serde_json::from_str::<Value>(&m).ok())
-        .is_some_and(|m| is_marked(&m))
+    match sessions::get_session(pool, session_id).await {
+        Ok(Some(s)) => s
+            .metadata
+            .is_some_and(|m| serde_json::from_str::<Value>(&m).map_or(true, |m| is_marked(&m))),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!("could not tell whether a chat holds Google content: {e}");
+            true
+        }
+    }
 }

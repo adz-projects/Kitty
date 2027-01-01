@@ -2307,7 +2307,12 @@ async fn run_compaction_inner(
     // answer, leaves every exchange as it was.
     let mut dropped = vec![false; candidate_exchanges.len()];
     if let Some(hub) = decider {
-        let app_id = sessions::owner_of(pool, session_id).await.ok().flatten();
+        // What came from Google stays with the chat's own provider.
+        let app_id = if crate::google::session_is_marked(pool, session_id).await {
+            None
+        } else {
+            sessions::owner_of(pool, session_id).await.ok().flatten()
+        };
         if let Some(app_id) = app_id {
             if let Some(judge) = hub
                 .enabled(&app_id, crate::decider::Feature::Compaction)

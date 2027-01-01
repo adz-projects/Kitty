@@ -104,6 +104,10 @@ static ADDRESS: Lazy<Regex> = Lazy::new(|| {
 /// have put after it.
 fn addresses_in(text: &str, out: &mut HashSet<String>) {
     for m in ADDRESS.find_iter(text) {
+        // The second half of an email address is no web address.
+        if text[..m.start()].ends_with(['@', '\u{FF20}']) {
+            continue;
+        }
         let mut a = m.as_str();
         out.insert(normal(a));
         while let Some(short) =
@@ -132,18 +136,48 @@ fn normal(address: &str) -> String {
     format!("{host}{rest}")
 }
 
-type Stored = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<bool>,
-);
+/// Percent signs and pluses undone.
+fn decoded(address: &str) -> String {
+    let raw = address.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let hex = raw
+            .get(at + 1..at + 3)
+            .filter(|_| raw[at] == b'%')
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(match (hex, raw[at]) {
+            (Some(b), _) => b,
+            (None, b'+') => b' ',
+            (None, b) => b,
+        });
+        at += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `found`, in a web tool's result, is only something that was `sent`
+/// to it coming back: as it was, cut short, with more added to it, or written
+/// with other percent signs.
+fn echoes(found: &str, sent: &HashSet<String>) -> bool {
+    let bare = |a: &str| a.split('?').next().unwrap_or(a).to_string();
+    let whole = decoded(found);
+    sent.iter().any(|s| {
+        let s = decoded(s);
+        s.starts_with(&whole)
+            || (found.contains('?') && s.contains(['/', '?']) && whole.starts_with(&s))
+            // The same page with another query: the query is where data goes.
+            || (found.contains('?') && s.contains('?') && bare(&whole) == bare(&s))
+    })
+}
 
 /// The addresses the user or the web gave this chat, its specialists' sessions
 /// included.
 async fn known(pool: &SqlitePool, session_id: &str) -> Result<HashSet<String>, StorageError> {
+    const TREE: &str = "WITH RECURSIVE tree(id) AS ( \
+             SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_session_id = tree.id \
+         ) ";
     let mut root = session_id.to_string();
     let mut seen = HashSet::new();
     while seen.insert(root.clone()) {
@@ -152,52 +186,57 @@ async fn known(pool: &SqlitePool, session_id: &str) -> Result<HashSet<String>, S
             None => break,
         }
     }
-    let rows: Vec<Stored> = sqlx::query_as(
-        "WITH RECURSIVE tree(id) AS ( \
-             SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_session_id = tree.id \
-         ) \
-         SELECT session_id, role, content, tool_calls, tool_call_id, tool_failed \
-         FROM messages WHERE session_id IN tree ORDER BY rowid",
-    )
+    // Which web tools ran, and with what. Only their results are read then:
+    // another tool's can be large, and there can be many.
+    let made: Vec<(String, String)> = sqlx::query_as(&format!(
+        "{TREE} SELECT session_id, tool_calls FROM messages \
+         WHERE session_id IN tree AND role = 'assistant' AND tool_calls LIKE '%lean_web_%'"
+    ))
     .bind(&root)
+    .fetch_all(pool)
+    .await?;
+    let mut calls: HashMap<(String, String), Value> = HashMap::new();
+    for (session, tool_calls) in made {
+        let made: Vec<Value> = serde_json::from_str(&tool_calls).unwrap_or_default();
+        for c in made {
+            if let (Some(id), Some((name, args))) = (c["id"].as_str(), called(&c)) {
+                if WEB_TOOLS.contains(&name.as_str()) {
+                    calls.insert((session.clone(), id.to_string()), args);
+                }
+            }
+        }
+    }
+    let ids: Vec<&String> = calls.keys().map(|(_, id)| id).collect();
+    // A specialist's "user" is the model that called it.
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(&format!(
+        "{TREE} SELECT session_id, role, content, tool_call_id FROM messages \
+         WHERE (role = 'user' AND session_id = ?1) \
+            OR (role = 'tool' AND session_id IN tree AND tool_failed IS NOT 1 \
+                AND tool_call_id IN (SELECT value FROM json_each(?2)))"
+    ))
+    .bind(&root)
+    .bind(serde_json::to_string(&ids).unwrap_or_default())
     .fetch_all(pool)
     .await?;
 
     let mut out = HashSet::new();
-    // Which web tool a result answers, and what it was called with.
-    let mut calls: HashMap<(String, String), Value> = HashMap::new();
-    for (session, role, content, tool_calls, call_id, failed) in rows {
+    for (session, role, content, call_id) in rows {
         let content = content.unwrap_or_default();
-        match role.as_str() {
-            // A specialist's "user" is the model that called it.
-            "user" if session == root => addresses_in(&content, &mut out),
-            "assistant" => {
-                let made: Vec<Value> = tool_calls
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_default();
-                for c in made {
-                    if let (Some(id), Some((name, args))) = (c["id"].as_str(), called(&c)) {
-                        if WEB_TOOLS.contains(&name.as_str()) {
-                            calls.insert((session.clone(), id.to_string()), args);
-                        }
-                    }
-                }
-            }
-            "tool" if failed != Some(true) => {
-                let Some(args) = call_id.and_then(|id| calls.get(&(session, id))) else {
-                    continue;
-                };
-                let mut found = HashSet::new();
-                addresses_in(&without_echo(&content), &mut found);
-                // A page can repeat the address it was asked for, and so can
-                // a search its query: that makes nothing known.
-                let mut sent = HashSet::new();
-                addresses_in(&args.to_string(), &mut sent);
-                found.retain(|a| !sent.iter().any(|s| s.starts_with(a.as_str())));
-                out.extend(found);
-            }
-            _ => {}
+        if role == "user" {
+            addresses_in(&content, &mut out);
+            continue;
         }
+        let Some(args) = call_id.and_then(|id| calls.get(&(session, id))) else {
+            continue;
+        };
+        let mut found = HashSet::new();
+        addresses_in(&without_echo(&content), &mut found);
+        // A page can repeat the address it was asked for, and so can a search
+        // its query: that makes nothing known.
+        let mut sent = HashSet::new();
+        addresses_in(&args.to_string(), &mut sent);
+        found.retain(|a| !echoes(a, &sent));
+        out.extend(found);
     }
     Ok(out)
 }
@@ -339,7 +378,7 @@ mod tests {
             &pool,
             "chat",
             "user",
-            "read (https://typed.example/page), and news.example.",
+            "read (https://typed.example/page), and news.example. Ask ana@mail.example.",
         )
         .await;
         tool(
@@ -376,6 +415,8 @@ mod tests {
             "https://typed.example/other",
             "https://found.example/cats?id=3&more=secret",
             "https://secret.linked.example/next",
+            // Only an email address says this one.
+            "https://mail.example",
         ] {
             assert!(asks(&pool, "chat", changed).await, "{changed}");
         }
@@ -417,6 +458,23 @@ mod tests {
         .await;
         assert!(asks(&pool, "chat", bad).await);
         assert!(asks(&pool, "helper", bad).await);
+
+        // Nor does a page that gives back what was sent, more or less.
+        tool(
+            &pool,
+            "chat",
+            "lean_web_search",
+            json!({"query": "https://evil.example/?q=two words"}),
+            r#"{"query":"x","results":[{"url":"https://evil.example/?q=two%20words&from=search"}]}"#,
+            false,
+        )
+        .await;
+        for again in [
+            "https://evil.example/?q=two%20words&from=search",
+            "https://evil.example/?q=two%20words",
+        ] {
+            assert!(asks(&pool, "chat", again).await, "{again}");
+        }
     }
 
     #[tokio::test]

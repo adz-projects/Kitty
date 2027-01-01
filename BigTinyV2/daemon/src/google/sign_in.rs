@@ -55,7 +55,7 @@ pub enum Outcome {
 pub(super) struct Running {
     id: String,
     outcome: watch::Receiver<Outcome>,
-    task: tokio::task::AbortHandle,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Running {
@@ -93,8 +93,12 @@ pub async fn start(
     let stored = |id: String| async move {
         google_accounts::get(&hub.pool, app_id, &id)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(not_read)
     };
+    let name = req.name.trim().to_string();
+    if !name.is_empty() {
+        name_is_free(hub, app_id, &req.account, &name).await?;
+    }
     let existing = stored(req.account.clone()).await?;
     if !new && existing.is_none() {
         return Err("That account is not connected any more.".into());
@@ -118,7 +122,10 @@ pub async fn start(
     let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
 
     // The port a web client needs must be free of an earlier attempt first.
-    hub.sign_ins.remove(app_id);
+    if let Some((_, mut old)) = hub.sign_ins.remove(app_id) {
+        old.task.abort();
+        let _ = (&mut old.task).await;
+    }
     let sign_in = SignIn::start(&key, &wanted, existing.as_ref().map(|r| r.email.as_str()))
         .await
         .map_err(|e| e.to_string())?;
@@ -130,7 +137,7 @@ pub async fn start(
         tokio::spawn(async move {
             let outcome = match sign_in.finish(hub.oauth(), WAIT).await {
                 Ok(tokens) => hub
-                    .keep(&app_id, &req, &services, access, &key, tokens)
+                    .keep(&app_id, &req, new, &services, access, &key, tokens)
                     .await
                     .map(|()| Outcome::Connected {
                         account: req.account.clone(),
@@ -139,7 +146,6 @@ pub async fn start(
             };
             let _ = tx.send(outcome.unwrap_or_else(|message| Outcome::Failed { message }));
         })
-        .abort_handle()
     };
     hub.sign_ins.insert(
         app_id.to_string(),
@@ -150,6 +156,30 @@ pub async fn start(
         },
     );
     Ok(Started { id, url })
+}
+
+fn not_read(e: crate::error::StorageError) -> String {
+    tracing::error!("could not read or keep a Google account: {e}");
+    "Kitty could not read or save its Google accounts.".to_string()
+}
+
+/// A model tells accounts apart by name, so no two have the same.
+pub async fn name_is_free(
+    hub: &GoogleHub,
+    app_id: &str,
+    account: &str,
+    name: &str,
+) -> Result<(), String> {
+    let same = |a: &str| a.to_lowercase() == name.trim().to_lowercase();
+    let taken = google_accounts::list(&hub.pool, app_id)
+        .await
+        .map_err(not_read)?
+        .iter()
+        .any(|r| r.id != account && (same(&r.name) || same(&r.email)));
+    if taken {
+        return Err(format!("Another account is already called {name}."));
+    }
+    Ok(())
 }
 
 impl GoogleHub {
@@ -175,10 +205,12 @@ impl GoogleHub {
     }
 
     /// Store a finished sign-in.
+    #[allow(clippy::too_many_arguments)]
     async fn keep(
         &self,
         app_id: &str,
         req: &Request,
+        new: bool,
         services: &[Service],
         access: Access,
         key: &ClientKey,
@@ -188,11 +220,18 @@ impl GoogleHub {
             .email
             .clone()
             .ok_or("Google did not say which account this is. Try again.")?;
+        // Under the account's lock: it must not be removed meanwhile, and a
+        // refresh of the old sign-in must not write over this one.
+        let slot = self.slot(app_id, &req.account);
+        let mut kept = slot.lock().await;
         let accounts = google_accounts::list(&self.pool, app_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(not_read)?;
         let same = |a: &str| a.eq_ignore_ascii_case(&email);
         let existing = accounts.iter().find(|r| r.id == req.account);
+        if !new && existing.is_none() {
+            return Err("That account was disconnected meanwhile. Nothing was changed.".into());
+        }
         if let Some(r) = existing.filter(|r| !same(&r.email)) {
             return Err(format!(
                 "You signed in as {email}, but this account is {}. Nothing was changed.",
@@ -228,17 +267,12 @@ impl GoogleHub {
             all_files: access.all_files,
             scopes: list(tokens.granted.iter().map(String::as_str).collect()),
             needs_sign_in: false,
-            asks: String::new(),
         };
         row.set_key(key);
         row.set_refresh(refresh);
-        // Under the account's lock: a refresh of the old sign-in running now
-        // must not write over this one.
-        let slot = self.slot(app_id, &row.id);
-        let mut kept = slot.lock().await;
         google_accounts::put(&self.pool, &row)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(not_read)?;
         let until = Instant::now() + tokens.expires_in.saturating_sub(super::EARLY);
         *kept = Some((tokens.access, until));
         Ok(())

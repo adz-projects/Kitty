@@ -28,8 +28,6 @@ pub struct Row {
     pub all_files: bool,
     pub scopes: String,
     pub needs_sign_in: bool,
-    /// Written only by [`record_asks`].
-    pub asks: String,
 }
 
 impl Row {
@@ -43,19 +41,6 @@ impl Row {
 
     pub fn scopes(&self) -> BTreeSet<String> {
         serde_json::from_str(&self.scopes).unwrap_or_default()
-    }
-
-    /// Whether Google was seen to ask the user about a call to `tool` that
-    /// reaches others. `None`: not seen yet.
-    pub fn google_asks(&self, tool: &str) -> Option<bool> {
-        serde_json::from_str::<serde_json::Value>(&self.asks).ok()?[tool].as_bool()
-    }
-
-    /// A Gmail address. Any other may belong to an organization, whose
-    /// administrator decides what Google asks about.
-    pub fn is_personal(&self) -> bool {
-        let email = self.email.to_ascii_lowercase();
-        email.ends_with("@gmail.com") || email.ends_with("@googlemail.com")
     }
 
     /// The name and address, as the user and the model are shown them.
@@ -163,26 +148,6 @@ pub async fn rename(
         .execute(pool)
         .await?;
     Ok(done.rows_affected() > 0)
-}
-
-/// Whether Google asked about a call to `tool` (one of Google's own names).
-pub async fn record_asks(
-    pool: &SqlitePool,
-    account: &Row,
-    tool: &str,
-    asked: bool,
-) -> Result<(), StorageError> {
-    sqlx::query(
-        "UPDATE google_accounts SET asks = json_set(asks, '$.' || ?, json(?)) \
-         WHERE app_id = ? AND id = ?",
-    )
-    .bind(tool)
-    .bind(if asked { "true" } else { "false" })
-    .bind(&account.app_id)
-    .bind(&account.id)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Google replaced the refresh token. Only if `old` is still the one kept: the

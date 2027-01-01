@@ -21,6 +21,14 @@ fn err(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
+fn no_storage(e: crate::error::StorageError) -> Response {
+    tracing::error!("Google accounts: {e}");
+    err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the Google accounts could not be read or saved",
+    )
+}
+
 #[allow(clippy::result_large_err)]
 fn hub(state: &AppState) -> Result<&Arc<GoogleHub>, Response> {
     state
@@ -61,7 +69,7 @@ pub async fn list(
         Ok(rows) => {
             Json(json!({"accounts": rows.iter().map(view).collect::<Vec<_>>()})).into_response()
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => no_storage(e),
     }
 }
 
@@ -82,10 +90,17 @@ pub async fn rename(
     if name.is_empty() {
         return err(StatusCode::BAD_REQUEST, "an account needs a name");
     }
+    let hub = match hub(&state) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    if let Err(e) = sign_in::name_is_free(hub, &identity.app_id, &id, &name).await {
+        return err(StatusCode::CONFLICT, e);
+    }
     match google_accounts::rename(&state.db, &identity.app_id, &id, &name).await {
         Ok(true) => Json(json!({"ok": true})).into_response(),
         Ok(false) => err(StatusCode::NOT_FOUND, "no such account"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => no_storage(e),
     }
 }
 
@@ -128,7 +143,7 @@ pub async fn check(
             Json(json!({"problems": problems})).into_response()
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "no such account"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => no_storage(e),
     }
 }
 

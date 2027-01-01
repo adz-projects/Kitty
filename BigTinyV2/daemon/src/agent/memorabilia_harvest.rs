@@ -165,13 +165,9 @@ pub(crate) fn topic_query(text: &str) -> Option<String> {
 }
 
 /// Harvest and ingest this turn's documents. Called fire-and-forget from the
-/// agent loop's turn-end hook, after the pause check.
-pub async fn harvest_turn(
-    engine: &Engine,
-    pool: &SqlitePool,
-    session_id: &str,
-    learn_queries: bool,
-) {
+/// agent loop's turn-end hook, after the pause check. Without `from_web` only
+/// what the user brought in counts.
+pub async fn harvest_turn(engine: &Engine, pool: &SqlitePool, session_id: &str, from_web: bool) {
     let Some((user_rowid, user_content)) = latest_user_message(pool, session_id).await else {
         return;
     };
@@ -184,7 +180,7 @@ pub async fn harvest_turn(
     let mut ingested_any = false;
 
     // The demand signal: what the model searched for this turn.
-    let queries = if learn_queries {
+    let queries = if from_web {
         search_queries(pool, session_id, user_rowid).await
     } else {
         Vec::new()
@@ -246,7 +242,12 @@ pub async fn harvest_turn(
     }
 
     // Source 3 — successfully scraped pages from this turn's tool results.
-    for item in scraped_items(pool, session_id, user_rowid).await {
+    let scraped = if from_web {
+        scraped_items(pool, session_id, user_rowid).await
+    } else {
+        Vec::new()
+    };
+    for item in scraped {
         let content = match item.body {
             // A converted web page: strip site chrome (nav, promo cards, image
             // and link markup) so it doesn't become "evidence".

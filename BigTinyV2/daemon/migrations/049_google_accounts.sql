@@ -19,9 +19,6 @@ CREATE TABLE google_accounts (
     scopes        TEXT NOT NULL,
     -- Google no longer takes the refresh token.
     needs_sign_in BOOLEAN NOT NULL DEFAULT 0,
-    -- JSON: Google's tools that were seen to ask the user themselves (true) or
-    -- to run without asking (false), for calls that reach other people.
-    asks          TEXT NOT NULL DEFAULT '{}',
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (app_id, id)
 );

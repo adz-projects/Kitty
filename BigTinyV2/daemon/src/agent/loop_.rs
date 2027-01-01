@@ -1731,6 +1731,9 @@ pub struct AgentLoop {
     /// Changes at Google are made one after the other: what the user is asked
     /// about must not be changed by the next call while they read it.
     google_change: tokio::sync::Mutex<()>,
+    /// Questions about reading at Google come one after the other too, since an
+    /// answer may cover the next. Holds when one last went unanswered.
+    google_question: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// The model at work, as a question about Google names it.
     google_asker: std::sync::Mutex<String>,
     /// Per-app automatic approval (`agent::approval_policy`).
@@ -1956,6 +1959,7 @@ impl AgentLoop {
             google_marked: false,
             google_reached_others: Default::default(),
             google_change: Default::default(),
+            google_question: Default::default(),
             google_asker: Default::default(),
             approval_policies: None,
             scope_cache: std::sync::Mutex::new(None),
@@ -1975,12 +1979,28 @@ impl AgentLoop {
         self
     }
 
+    /// Whether the decision model's shell screen, when the app has it on,
+    /// flags `command`. Not asked in a chat with something from Google in it,
+    /// whose commands may hold some of that: there, running a program always
+    /// asks the user anyway (`crate::google::guard`).
+    async fn screened(&self, session_id: &str, caller_app: &str, command: &str) -> bool {
+        match &self.decider {
+            Some(hub) if !self.holds_google(session_id) => {
+                crate::decider::shell_screen::screen(hub, caller_app, command)
+                    .await
+                    .is_some_and(|v| v.flagged)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `caller_app`'s policy approves this call without a pause:
     /// its paths are inside the session's folders, its command is not one
     /// the app calls sensitive, and the decision model's shell screen (when
     /// the app has it on) does not flag it.
     async fn auto_approved(
         &self,
+        session_id: &str,
         caller_app: &str,
         args: &Value,
         allowed_dirs: &[String],
@@ -1995,12 +2015,7 @@ impl AgentLoop {
         match policy.allows(args, allowed_dirs, shell) {
             None => false,
             Some(None) => true,
-            Some(Some(command)) => match &self.decider {
-                Some(hub) => !crate::decider::shell_screen::screen(hub, caller_app, command)
-                    .await
-                    .is_some_and(|v| v.flagged),
-                None => true,
-            },
+            Some(Some(command)) => !self.screened(session_id, caller_app, command).await,
         }
     }
 
@@ -2010,6 +2025,7 @@ impl AgentLoop {
     /// known read, as in `auto_approved`).
     async fn command_is_safe(
         &self,
+        session_id: &str,
         caller_app: &str,
         args: &Value,
         shell: Option<&shell_policy::Judgement>,
@@ -2027,12 +2043,7 @@ impl AgentLoop {
         if shell.is_some_and(|j| j.kind == shell_policy::Kind::Read) {
             return true;
         }
-        match &self.decider {
-            Some(hub) => !crate::decider::shell_screen::screen(hub, caller_app, command)
-                .await
-                .is_some_and(|v| v.flagged),
-            None => true,
-        }
+        !self.screened(session_id, caller_app, command).await
     }
 
     /// Give this loop the per-app decision models.
@@ -2351,7 +2362,11 @@ impl AgentLoop {
         {
             let (app, _) = self.app_scope(session_id).await;
             let accounts = match (&self.google, app) {
-                (Some(hub), Some(app)) => hub.accounts(&app).await,
+                (Some(hub), Some(app))
+                    if crate::google::tools::allows_any(self.access.as_ref()) =>
+                {
+                    hub.accounts(&app).await
+                }
                 _ => Vec::new(),
             };
             let offered = crate::google::tools::offered(
@@ -5701,7 +5716,7 @@ impl AgentLoop {
                     "text": "Image(s) returned by the tool call(s) above:"
                 })];
                 content.extend(image_parts);
-                messages.push(json!({ "role": "user", "content": content }));
+                messages.push(json!({ "role": "user", "content": content, "_from_tool": true }));
             }
 
             if let Err(e) = self.context.save_messages(session_id, &mut messages).await {
@@ -6013,7 +6028,8 @@ impl AgentLoop {
                 &engine,
                 &mem_pool,
                 &mem_session_id,
-                // What was searched for may say what an email did.
+                // What was searched for, or which page was opened, may say
+                // what an email did.
                 !holds_google,
             )
             .await;
@@ -7064,6 +7080,7 @@ impl AgentLoop {
             Some((d, _)) if ["allow", "proceed", "always_allow"].contains(&d.as_str()) => {
                 Answered::Yes
             }
+            Some((d, Some(wish))) if d == "revise" => Answered::Revise(wish),
             Some((_, why)) => Answered::No(why),
             None => Answered::Nobody,
         }
@@ -7101,7 +7118,6 @@ impl AgentLoop {
         event_tx: &mpsc::UnboundedSender<SSEEvent>,
     ) -> Result<String, String> {
         use crate::google::actions::{self, Answered};
-        let accounts = hub.accounts(caller_app).await;
         let ask = |q: actions::Question| -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Answered> + Send + '_>,
         > {
@@ -7112,8 +7128,12 @@ impl AgentLoop {
 
         if actions::TOOLS.contains(&tool_name) {
             let _alone = self.google_change.lock().await;
+            // As they are now, not before an earlier change was asked about.
+            let accounts = hub.accounts(caller_app).await;
+            let saved = self.saved_for_google(caller_app).await;
             let desk = actions::Desk {
                 hub,
+                saved: &saved,
                 session: session_id,
                 policy: self.access.as_ref(),
                 accounts: &accounts,
@@ -7139,7 +7159,6 @@ impl AgentLoop {
             return action
                 .carry_out(&actions::Run {
                     desk: &desk,
-                    saved: self.saved_for_google(caller_app).await,
                     unattended: self.hitl_auto_reject,
                     ask: &ask,
                     reached_others: &self.google_reached_others,
@@ -7148,14 +7167,24 @@ impl AgentLoop {
                 .await;
         }
 
+        let accounts = hub.accounts(caller_app).await;
         let mut job =
             crate::google::tools::Job::plan(tool_name, tool_args, self.access.as_ref(), &accounts)?;
+        let came = std::time::Instant::now();
+        let mut unanswered = None;
         if job.question().is_some() {
+            unanswered = Some(self.google_question.lock().await);
             job.allow_saved(&self.saved_for_google(caller_app).await);
         }
         if let Some(reason) = job.question() {
             if self.hitl_auto_reject {
                 job.leave_out_asked("It needs the user's approval, and nobody is here to give it.")?;
+            } else if unanswered
+                .as_ref()
+                .is_some_and(|u| u.is_some_and(|at| at > came))
+            {
+                // Nobody was there for the question before this one either.
+                job.leave_out_asked("Nobody approved it in time.")?;
             } else {
                 let rules = job.rules();
                 let card = Value::Null;
@@ -7171,10 +7200,17 @@ impl AgentLoop {
                         job.leave_out_asked(&format!("The user said no: {why}"))?
                     }
                     Answered::No(None) => job.leave_out_asked("The user said no.")?,
-                    Answered::Nobody => job.leave_out_asked("Nobody approved it in time.")?,
+                    Answered::Revise(wish) => return Err(actions::to_revise(&wish)),
+                    Answered::Nobody => {
+                        if let Some(u) = unanswered.as_mut() {
+                            **u = Some(std::time::Instant::now());
+                        }
+                        job.leave_out_asked("Nobody approved it in time.")?
+                    }
                 }
             }
         }
+        drop(unanswered);
         let _permit = semaphore.acquire_owned().await;
         let chat = self
             .chat_scopes
@@ -7185,15 +7221,15 @@ impl AgentLoop {
             .mcp
             .chat_store_dirs(caller_app, &chat)
             .into_iter()
-            .next()
+            .min()
             .map(|d| std::path::PathBuf::from(d).join("downloads"));
-        let result = job.run(hub, downloads).await?;
-        // Before the model sees any of it.
+        // Before anything is read: what comes back is saved to disk too, and an
+        // error can quote it as well as a result can.
         hub.mark(session_id).await.map_err(|e| {
             tracing::error!(session_id, "could not mark a chat with Google content: {e}");
-            "the result was not used: this chat could not be marked as holding it".to_string()
+            "nothing was read: this chat could not be marked as holding Google content".to_string()
         })?;
-        Ok(result)
+        job.run(hub, downloads).await
     }
 
     /// Whether something from Google is in `session_id`.
@@ -7895,14 +7931,10 @@ impl AgentLoop {
                     .as_ref()
                     .is_some_and(|j| j.kind == shell_policy::Kind::Read && !j.needs_person())
             {
-                if let (Some(hub), Some(cmd)) = (
-                    &self.decider,
-                    crate::agent::approval_policy::ApprovalPolicy::command(&tool_args),
-                ) {
-                    if crate::decider::shell_screen::screen(hub, &caller_app, cmd)
-                        .await
-                        .is_some_and(|v| v.flagged)
-                    {
+                if let Some(cmd) =
+                    crate::agent::approval_policy::ApprovalPolicy::command(&tool_args)
+                {
+                    if self.screened(session_id, &caller_app, cmd).await {
                         ok = false;
                     }
                 }
@@ -7944,10 +7976,16 @@ impl AgentLoop {
             && !escalated_by_containment
             && !module_outside(&tool_name, &tool_args, allowed_dirs)
             && if cleared {
-                self.command_is_safe(&caller_app, &tool_args, shell_judgement.as_ref())
-                    .await
+                self.command_is_safe(
+                    session_id,
+                    &caller_app,
+                    &tool_args,
+                    shell_judgement.as_ref(),
+                )
+                .await
             } else {
                 self.auto_approved(
+                    session_id,
                     &caller_app,
                     &tool_args,
                     allowed_dirs,

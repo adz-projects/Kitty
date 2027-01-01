@@ -1445,7 +1445,6 @@ async fn google_accounts_are_private_and_carry_no_secret() {
         all_files: false,
         scopes: r#"["https://www.googleapis.com/auth/drive.readonly"]"#.into(),
         needs_sign_in: false,
-        asks: String::new(),
     };
     row.set_key(&ClientKey {
         id: "client".into(),

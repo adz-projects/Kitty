@@ -942,23 +942,34 @@ pub async fn approve_action(
             hitl.record_decision(&body.action_id, &body.decision, body.message.as_deref());
         (decision, rules, scope)
     };
-    state.agent.resolve_approval(&body.action_id);
-    for tool_name in rules_to_persist {
-        // Write directly to SQLite without re-acquiring the shared `hitl` mutex.
-        if let Err(e) = crate::storage::hitl_rules::upsert_rule(
-            &state.db,
-            &identity.app_id,
-            &tool_name,
-            args_pattern,
-            "always_allow",
-            scope.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!("failed to persist always_allow rule for {tool_name}: {e}");
+    let reply = Json(decision.to_dict()).into_response();
+    // Saved before the call wakes, which may look the answer up again at once.
+    // In a task of its own: a client that hangs up must not leave the call
+    // waiting.
+    let args_pattern = args_pattern.map(str::to_string);
+    let action_id = body.action_id;
+    let saved = tokio::spawn(async move {
+        for tool_name in rules_to_persist {
+            // Write directly to SQLite without re-acquiring the shared `hitl` mutex.
+            if let Err(e) = crate::storage::hitl_rules::upsert_rule(
+                &state.db,
+                &identity.app_id,
+                &tool_name,
+                args_pattern.as_deref(),
+                "always_allow",
+                scope.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!("failed to persist always_allow rule for {tool_name}: {e}");
+            }
         }
+        state.agent.resolve_approval(&action_id);
+    });
+    if let Err(e) = saved.await {
+        tracing::error!("an approval was not passed on: {e}");
     }
-    Json(decision.to_dict()).into_response()
+    reply
 }
 
 // ---- POST .../compact -------------------------------------------------------

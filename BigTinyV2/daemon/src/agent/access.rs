@@ -66,7 +66,10 @@ pub fn for_session(metadata: &Value, provider: Option<AccessPolicy>) -> Option<A
         .and_then(AccessPolicy::from_value);
     let mut policy = match (own, ceiling) {
         (Some(own), Some(ceiling)) => Some(own.stricter(&ceiling)),
-        (own, ceiling) => own.or(ceiling),
+        // The ceiling says how much at most. What its own provider does not
+        // give, Google, it does not get from there.
+        (None, Some(ceiling)) => Some(ceiling.without_google()),
+        (own, None) => own,
     };
     if let Some(policy) = &mut policy {
         keep_to_accounts(metadata, policy);
@@ -363,6 +366,13 @@ mod tests {
             [true, false, false]
         );
         assert_eq!(levels(json!({"google_only": []})), [false; 3]);
+        // What the calling chat may do gives a delegate nothing of its own.
+        let ceiling = json!({"access_ceiling": {"levels": {
+            "google_account:a": "on", "google_gmail_read": "on", "read_files": "ask",
+        }}});
+        let p = for_session(&ceiling, None).unwrap();
+        assert_eq!(p.google("google_gmail_read"), Level::Off);
+        assert_eq!(p.level("read_files"), Some(Level::Ask));
         assert_eq!(levels(json!({"google_only": "a"})), [false; 3]);
         // Full access does not undo it.
         let full = json!({"google_only": ["b"], "access_full": true});

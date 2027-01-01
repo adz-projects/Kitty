@@ -57,7 +57,7 @@ fn look(tool: &str, args: &Value) -> Option<Value> {
             "id": id("draftId"), "messageId": "m2", "subject": "Hello",
             "toRecipients": ["ana@example.com"], "plaintextBody": "Hi Ana",
         }),
-        "get_message" => json!({"id": id("messageId")}),
+        "get_message" => json!({"id": id("messageId"), "attachments": []}),
         "list_drafts" => json!({"drafts": [{"id": "d9", "threadId": "t9"}]}),
         "list_labels" => json!({"labels": [
             {"labelId": "L1", "name": "Bills", "labelType": "USER"}]}),
@@ -235,8 +235,10 @@ impl World {
         let accounts = google_accounts::list(&self.pool, APP).await.unwrap();
         let policy = policy(with.level, &accounts);
         let allowed = [self.dir.path().to_string_lossy().into_owned()];
+        let saved: HashSet<String> = with.saved.iter().map(|s| s.to_string()).collect();
         let desk = Desk {
             hub: &self.hub,
+            saved: &saved,
             session: "chat",
             policy: Some(&policy),
             accounts: &accounts,
@@ -259,6 +261,7 @@ impl World {
                     "allow" => Answered::Yes,
                     "nobody" => Answered::Nobody,
                     "wait" => std::future::pending().await,
+                    "revise" => Answered::Revise("make it shorter".into()),
                     why => Answered::No((why != "no").then(|| why.to_string())),
                 }
             })
@@ -270,11 +273,6 @@ impl World {
             Ok(action) => {
                 let run = Run {
                     desk: &desk,
-                    saved: with
-                        .saved
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<HashSet<_>>(),
                     unattended: with.unattended,
                     ask: &ask,
                     reached_others: &reached,
@@ -297,14 +295,6 @@ impl World {
                 .collect(),
             reached: reached.into_inner(),
         }
-    }
-
-    async fn asks(&self, tool: &str) -> Option<bool> {
-        google_accounts::get(&self.pool, APP, "me")
-            .await
-            .unwrap()
-            .unwrap()
-            .google_asks(tool)
     }
 }
 
@@ -649,25 +639,26 @@ async fn files_come_from_the_chat_and_keep_their_bytes() {
 // What reaches others
 
 #[tokio::test]
-async fn googles_form_is_the_only_question() {
+async fn kittys_question_is_the_only_one_and_answers_googles() {
     let w = World::new(Ways {
         asks: vec![("send_message", 1)],
         ..Ways::default()
     })
     .await;
-    // At On as at Ask.
-    for level in ["on", "ask"] {
-        let t = w
-            .run(with(level), actions::MAIL_SEND, mail("ana@example.com"))
-            .await;
+    w.account("work", "me@work.example", true).await;
+    // At On as at Ask, in a personal account as in one of an organization.
+    for (level, account) in [("on", ME), ("ask", ME), ("on", "me@work.example")] {
+        let mut args = mail("ana@example.com");
+        args["account"] = json!(account);
+        let t = w.run(with(level), actions::MAIL_SEND, args).await;
         assert!(t.result.is_ok() && t.reached, "{}", t.text());
-        assert_eq!(t.by(), ["google"]);
+        assert_eq!(t.by(), ["kitty"]);
         let card = &t.asked[0].card;
-        assert_eq!(card["message"], "**Form 1** to ana@example.com");
-        assert_eq!(card["allow"], "Allow once");
+        for shown in ["ana@example.com", "Hello there", account] {
+            assert!(t.card().contains(shown), "{card}");
+        }
         assert_eq!(card["model"], "the-model");
-        assert!(!card.to_string().contains("Always"), "{card}");
-        assert!(t.asked[0].rules.is_empty());
+        assert!(t.asked[0].rules.is_empty(), "no answer is kept");
         // The same call again, with Google's state and nothing else new.
         let [first, second] = &t.did[..] else {
             panic!("{:?}", t.did)
@@ -677,16 +668,76 @@ async fn googles_form_is_the_only_question() {
         assert_eq!(second.state, "send_message-0-");
     }
     // Off is off.
-    let t = w
-        .run(with("off"), actions::MAIL_SEND, mail("ana@example.com"))
-        .await;
+    let mut args = mail("ana@example.com");
+    args["account"] = json!(ME);
+    let t = w.run(with("off"), actions::MAIL_SEND, args).await;
     assert!(t.did.is_empty() && t.asked.is_empty());
 }
 
 #[tokio::test]
-async fn a_no_reaches_google_and_ends_it() {
+async fn a_call_google_lets_through_was_asked_about() {
+    let w = World::new(Ways::default()).await;
+    for (answer, goes) in [("allow", true), ("no", false), ("nobody", false)] {
+        let mut one = with("on");
+        let answers = [answer];
+        one.answers = &answers;
+        let t = w
+            .run(one, actions::MAIL_SEND, mail("ana@example.com"))
+            .await;
+        assert_eq!(t.by(), ["kitty"]);
+        assert_eq!(t.reached, goes);
+        assert_eq!(t.did.len(), goes as usize);
+        assert_eq!(t.text().contains("Stop here"), !goes, "{}", t.text());
+    }
+}
+
+#[tokio::test]
+async fn changes_asked_for_are_not_a_no() {
     let w = World::new(Ways {
-        asks: vec![("send_message", 1)],
+        asks: vec![("send_message", 2)],
+        ..Ways::default()
+    })
+    .await;
+    for answers in [&["revise"][..], &["allow", "revise"]] {
+        let mut one = with("on");
+        one.answers = answers;
+        let t = w
+            .run(one, actions::MAIL_SEND, mail("ana@example.com"))
+            .await;
+        assert!(t.result.is_err() && !t.reached);
+        assert!(t.text().contains("make it shorter"), "{}", t.text());
+        assert!(!t.text().contains("Stop here"), "{}", t.text());
+    }
+}
+
+#[tokio::test]
+async fn googles_question_about_a_private_change_is_shown() {
+    let w = World::new(Ways {
+        asks: vec![("create_draft", 1)],
+        ..Ways::default()
+    })
+    .await;
+    // Nobody was asked yet.
+    let t = w
+        .run(with("on"), actions::MAIL_DRAFT, mail("ana@example.com"))
+        .await;
+    assert_eq!(t.by(), ["google"]);
+    let card = &t.asked[0].card;
+    assert_eq!(card["message"], "**Form 1** to ana@example.com");
+    assert_eq!(card["allow"], "Allow once");
+    assert!(!card.to_string().contains("Always"), "{card}");
+    // Here they were.
+    let t = w
+        .run(with("ask"), actions::MAIL_DRAFT, mail("ana@example.com"))
+        .await;
+    assert_eq!(t.by(), ["kitty"]);
+    assert!(t.result.is_ok(), "{}", t.text());
+}
+
+#[tokio::test]
+async fn a_no_to_google_reaches_it_and_ends_it() {
+    let w = World::new(Ways {
+        asks: vec![("send_message", 2)],
         ..Ways::default()
     })
     .await;
@@ -696,7 +747,7 @@ async fn a_no_reaches_google_and_ends_it() {
         ("nobody", "not answered"),
     ] {
         let mut w1 = with("on");
-        let answers = [answer];
+        let answers = ["allow", answer];
         w1.answers = &answers;
         let t = w.run(w1, actions::MAIL_SEND, mail("ana@example.com")).await;
         assert!(
@@ -706,11 +757,66 @@ async fn a_no_reaches_google_and_ends_it() {
         );
         assert!(t.result.is_err() && !t.reached);
         assert_eq!(t.did.last().unwrap().choice.as_deref(), Some("DENY_ONCE"));
-        assert!(t
-            .did
-            .iter()
-            .all(|m| m.choice.as_deref() != Some("ALLOW_ONCE")));
     }
+}
+
+#[tokio::test]
+async fn after_a_no_nothing_more_is_asked() {
+    let w = World::new(Ways {
+        asks: vec![("trash_thread", 2)],
+        ..Ways::default()
+    })
+    .await;
+    let mut no = with("on");
+    no.answers = &["allow", "no"];
+    let refs: Vec<String> = (0..8).map(|i| format!("gmail/me/t{i}")).collect();
+    let t = w.run(no, actions::TRASH, json!({"refs": refs})).await;
+    // Kitty's, and one of Google's second ones.
+    assert_eq!(t.by(), ["kitty", "google"]);
+    assert!(t.result.is_err() && !t.reached, "{}", t.text());
+}
+
+#[tokio::test]
+async fn what_was_done_in_part_is_said() {
+    let w = World::new(Ways {
+        fails: vec![("move_task", "k1"), ("unlabel_thread", "t1")],
+        ..Ways::default()
+    })
+    .await;
+    for (tool, args, made) in [
+        (
+            actions::TASK_SAVE,
+            json!({"ref": "tasks/me/k1", "title": "New", "list": "home", "done": true}),
+            "details changed",
+        ),
+        (
+            actions::MAIL_ORGANIZE,
+            json!({"refs": ["gmail/me/t1"], "archive": true, "star": true}),
+            "labels put on",
+        ),
+    ] {
+        let t = w.run(with("on"), tool, args).await;
+        assert!(t.result.is_ok(), "{}", t.text());
+        assert!(
+            t.text().contains("Only partly done") && t.text().contains(made),
+            "{}",
+            t.text()
+        );
+        assert!(!t.tools().contains(&"complete_task"));
+    }
+}
+
+#[tokio::test]
+async fn a_moved_event_keeps_its_length_and_the_card_says_so() {
+    let w = World::new(Ways::default()).await;
+    let args = json!({"ref": "calendar/me/guests", "start": "2027-01-05T10:00"});
+    let t = w.run(with("on"), actions::EVENT_SAVE, args).await;
+    assert!(t.did[0].args["endTime"].is_null(), "{:?}", t.did);
+    let card = t.card();
+    assert!(
+        card.contains("as long as it was") && !card.contains("11:00"),
+        "{card}"
+    );
 }
 
 #[tokio::test]
@@ -723,7 +829,7 @@ async fn a_second_form_is_a_second_question() {
     let t = w
         .run(with("on"), actions::MAIL_SEND, mail("ana@example.com"))
         .await;
-    assert_eq!(t.by(), ["google", "google"]);
+    assert_eq!(t.by(), ["kitty", "google"]);
     assert!(t.result.is_ok(), "{}", t.text());
     let mut no = with("on");
     no.answers = &["allow", "no"];
@@ -748,66 +854,26 @@ async fn any_other_question_is_declined() {
     let t = w
         .run(with("on"), actions::MAIL_SEND, mail("ana@example.com"))
         .await;
-    assert!(t.asked.is_empty() && t.did.len() == 1);
+    assert_eq!(t.by(), ["kitty"]);
+    assert_eq!(t.did.len(), 1);
     assert!(t.text().contains("cannot show"), "{}", t.text());
 }
 
 #[tokio::test]
-async fn where_google_may_not_ask_kitty_does() {
-    // A work account, whose administrator may have switched the forms off.
-    let w = World::new(Ways {
-        asks: vec![("send_message", 1)],
-        ..Ways::default()
-    })
-    .await;
-    w.account("work", "me@work.example", true).await;
-    let mut args = mail("ana@example.com");
-    args["account"] = json!("me@work.example");
-    let t = w.run(with("on"), actions::MAIL_SEND, args.clone()).await;
-    assert_eq!(t.by(), ["kitty", "google"]);
-    assert!(t.card().contains("Hello there"), "{}", t.card());
-    // It has now been seen to ask.
-    let t = w.run(with("on"), actions::MAIL_SEND, args).await;
-    assert_eq!(t.by(), ["google"]);
-}
-
-#[tokio::test]
-async fn a_call_google_let_through_is_asked_about_from_then_on() {
-    let w = World::new(Ways::default()).await;
-    assert_eq!(w.asks("send_message").await, None);
-    let t = w
-        .run(with("on"), actions::MAIL_SEND, mail("ana@example.com"))
-        .await;
-    assert!(t.asked.is_empty() && t.reached);
-    assert_eq!(w.asks("send_message").await, Some(false));
-    let mut no = with("on");
-    no.answers = &["no"];
-    let t = w.run(no, actions::MAIL_SEND, mail("ana@example.com")).await;
-    assert_eq!(t.by(), ["kitty"]);
-    assert!(t.did.is_empty());
-    // Signing in again keeps what was seen.
-    w.account("me", ME, true).await;
-    assert_eq!(w.asks("send_message").await, Some(false));
-    // Mail to oneself says nothing about how Google treats the rest.
-    let w = World::new(Ways::default()).await;
-    w.run(with("on"), actions::MAIL_SEND, mail(ME)).await;
-    assert_eq!(w.asks("send_message").await, None);
-}
-
-#[tokio::test]
-async fn sharing_and_answering_ask_until_google_is_seen_to() {
+async fn sharing_and_answering_always_ask() {
     let w = World::new(Ways {
         asks: vec![("share_file", 1)],
         ..Ways::default()
     })
     .await;
     let args = json!({"ref": "drive/me/mine", "with": "anyone with the link", "may": "edit"});
-    let t = w.run(with("on"), actions::DRIVE_SHARE, args.clone()).await;
-    assert_eq!(t.by(), ["kitty", "google"]);
+    let t = w.run(with("on"), actions::DRIVE_SHARE, args).await;
+    assert_eq!(t.by(), ["kitty"]);
     assert!(t.card().contains("mine.md") && t.card().contains("read and change it"));
     assert_eq!(t.did[0].args["permissionId"], "anyoneWithLink");
+    let args = json!({"ref": "drive/me/mine", "with": "anyone at work"});
     let t = w.run(with("on"), actions::DRIVE_SHARE, args).await;
-    assert_eq!(t.by(), ["google"]);
+    assert!(t.asked.is_empty() && t.result.is_err());
 
     let args = json!({"ref": "calendar/me/theirs", "answer": "maybe"});
     for _ in 0..2 {
@@ -859,11 +925,11 @@ async fn one_list_covers_every_form_of_a_clear_out() {
     let t = w.run(no, actions::TRASH, refs).await;
     assert!(t.did.is_empty());
 
-    // One thing: Google's form is the question.
+    // One thing is asked about once too.
     let t = w
         .run(with("on"), actions::TRASH, json!({"refs": "gmail/me/t1"}))
         .await;
-    assert_eq!(t.by(), ["google"]);
+    assert_eq!(t.by(), ["kitty"]);
 }
 
 #[tokio::test]
@@ -928,7 +994,7 @@ async fn stopping_with_a_form_open_sends_nothing() {
     assert_eq!(t.asked.len(), 1);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let made = w.made.lock().unwrap();
-    assert!(made.iter().all(|m| m.choice.is_none()), "{made:?}");
+    assert!(made.iter().all(|m| m.tool != "send_message"), "{made:?}");
 }
 
 #[tokio::test]
@@ -951,12 +1017,7 @@ async fn two_at_once_keep_their_own_answers() {
         .filter(|m| m.tool == "trash_thread" && m.choice.is_some())
     {
         let id = m.args["threadId"].as_str().unwrap();
-        let wanted = if id == "keep" {
-            "ALLOW_ONCE"
-        } else {
-            "DENY_ONCE"
-        };
-        assert_eq!(m.choice.as_deref(), Some(wanted));
+        assert_eq!((id, m.choice.as_deref()), ("keep", Some("ALLOW_ONCE")));
         // Google's state for that call, not the other's.
         assert_eq!(m.state, format!("trash_thread-0-{id}"));
     }
@@ -988,17 +1049,21 @@ async fn a_reply_goes_to_who_wrote_and_says_so() {
         )
         .await;
     assert_eq!(t.did[0].args, json!({"draftId": "d1"}));
-    assert_eq!(t.by(), ["google"]);
+    assert_eq!(t.by(), ["kitty"]);
     let args = json!({"forward": "gmail/me/t1", "to": "ana@example.com"});
     let t = w.run(with("on"), actions::MAIL_SEND, args).await;
     assert!(t.result.is_ok(), "{}", t.text());
+    assert!(t.card().contains("the email from Ana"), "{}", t.card());
+    let args = json!({"reply_to": "gmail/me/t1", "subject": "Other", "body": "Yes!"});
+    let t = w.run(with("on"), actions::MAIL_SEND, args).await;
+    assert!(t.did.is_empty() && t.text().contains("keeps its subject"));
 }
 
 // ---------------------------------------------------------------------------
 // In a turn
 
 #[tokio::test]
-async fn a_form_reaches_the_person_in_a_turn() {
+async fn a_question_reaches_the_person_in_a_turn() {
     let pool = pool().await;
     let mut row = add_account(&pool, "me").await;
     row.email = ME.into();
@@ -1027,14 +1092,14 @@ async fn a_form_reaches_the_person_in_a_turn() {
     );
     let (_, can_save) = &t.asked["google_mail_send"];
     assert!(!can_save, "no answer is kept");
-    assert_eq!(t.cards[0]["by"], "google");
+    assert_eq!(t.cards[0]["by"], "kitty");
     assert_eq!(t.cards[0]["model"], "gpt-test");
     assert_eq!(t.google, ["send_message", "send_message ALLOW_ONCE"]);
     assert!(t.results[0].starts_with("Sent:"), "{}", t.results[0]);
     assert!(bigtiny2::google::session_is_marked(&pool, "chat").await);
 
     let t = turn(&pool, levels.clone(), json!({}), steps(), "reject").await;
-    assert_eq!(t.google, ["send_message", "send_message DENY_ONCE"]);
+    assert!(t.google.is_empty(), "{:?}", t.google);
     // The chat's history holds the first turn's result as well.
     let last = t.results.last().unwrap();
     assert!(last.contains("said no"), "{last}");
