@@ -456,7 +456,7 @@ engine-managed) and why mixing them is a bug.
   does nothing at Google. A call whose answer got lost is never repeated,
   and a turn that reached others does not move to another provider. A chat can
   be kept to some accounts from its ⋯ menu (`google_only`), which only
-  narrows; a mark beside the model's name says so.
+  narrows; a mark beside the model's name says so and opens the choice.
   A marked chat's specialists run only on a provider that may read as much of
   Google, and neither the decision model nor another summarizer sees it.
 - **Specialists** (`bigtiny/specialists.rs`, `commands/specialists.rs`,

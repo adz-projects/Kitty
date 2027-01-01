@@ -279,7 +279,7 @@ Things only you see. They follow the provider's Write level.
 Where the code differs from the text above:
 
 - **Kitty always asks first** about what reaches others and about trashing, on every account, with a card that says what will happen. That yes also answers Google's first form about the same call, so there is one question whether Google asks or not. The plan let Google's form be the only question on a personal account, and learned where Google does not ask from a call that had gone through: the first such call went out with no question at all. A second form, or a form about a private change nobody was asked about, is shown in Google's words.
-- **"Change…" on a card** sends the user's words to the model and does nothing at Google.
+- **"Change…" on a card** sends the user's words to the model and does nothing at Google. It counts as an answer, not as a failed call.
 - **Several forms come one at a time**, and after a no the rest are not asked. What was done by then is reported.
 - **Two accounts cannot have one name**, since models tell them apart by it. Settings renames one without a new sign-in.
 - **A specialist of a marked chat** runs only on a provider that may read as much of Google as the chat's own, and the decision model is not asked about anything in such a chat.
@@ -289,8 +289,10 @@ Where the code differs from the text above:
 - **A list to trash shows what each thing is**, and says which ones others can see. Google's first form about each is answered by that one yes; a second form about the same thing is shown.
 - **A turn's changes at Google run one after the other**, so that a second call cannot change a draft while the user reads the question about sending it.
 - **Any call to Google marks the chat**, a write too.
+- **A chat whose provider no longer reads Google** may have read anything before, so its specialists stay on that provider and a branch to another asks first. So does one whose past Kitty cannot read from the engine.
+- **A forward lists its attachments** on the card, and the card for a draft that is only HTML says there is no plain text to show.
 - **A chat's own accounts** are the session key `google_only`, applied last, after full access. A branch keeps it and specialists inherit it.
-- **Android** uses a Web application client and the fixed address `http://localhost:47813/google`. Kitty holds its foreground service while the browser is in front, so Android does not freeze the process Google answers to. The picked file is read through a private copy that is removed at once. Notifications about a Google card have no Allow button there: it has to be read first.
+- **Android** uses a Web application client and the fixed address `http://localhost:47813/google`. Kitty holds its foreground service while the browser is in front, so Android does not freeze the process Google answers to. The picked file is read through a private copy of at most 64 KB that is removed at once. Notifications about a Google card have no Allow button there: it has to be read first.
 
 ## Still to check with a real account
 
