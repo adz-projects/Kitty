@@ -5,6 +5,9 @@ const ORDER: AccessLevel[] = ['off', 'ask', 'on'];
 
 export const LEVEL_LABEL: Record<AccessLevel, string> = { off: 'Off', ask: 'Ask', on: 'On' };
 
+/** A Google account's switch: the user's alone, suggested by nothing. */
+const ACCOUNT = 'google_account:';
+
 const EMPTY: AccessPolicy = { levels: {}, servers: {} };
 
 /** The levels a provider starts with, by trust. */
@@ -48,8 +51,14 @@ export function choices(canAsk: boolean, limit: AccessLevel | null = null): Acce
   return limit === null ? all : all.filter((l) => ORDER.indexOf(l) <= ORDER.indexOf(limit));
 }
 
+/** What a row shows when nothing is said of it: nothing, or off for Google,
+    which the engine keeps off until it is switched on. */
+export const unsaid = (key: string): AccessLevel | null =>
+  key.startsWith('google_') ? 'off' : null;
+
 /** Whether two policies grant the same: a server named at the level it would
-    have anyway makes no difference. */
+    have anyway makes no difference. Google accounts are left out: no level is
+    suggested for one. */
 export function sameAccess(a: AccessPolicy, b: AccessPolicy): boolean {
   const keys = new Set([
     ...Object.keys(a.levels),
@@ -57,8 +66,24 @@ export function sameAccess(a: AccessPolicy, b: AccessPolicy): boolean {
     ...[...Object.keys(a.servers), ...Object.keys(b.servers)].map((id) => `server:${id}`),
     'server:',
   ]);
-  return [...keys].every((k) => levelOf(a, k) === levelOf(b, k));
+  return [...keys]
+    .filter((k) => !k.startsWith(ACCOUNT))
+    .every((k) => levelOf(a, k) === levelOf(b, k));
 }
+
+/** The suggested levels, with the Google accounts `policy` has switched on. */
+export const withAccountsOf = (
+  suggested: AccessPolicy,
+  policy: AccessPolicy | null | undefined
+): AccessPolicy => ({
+  ...suggested,
+  levels: {
+    ...suggested.levels,
+    ...Object.fromEntries(
+      Object.entries(policy?.levels ?? {}).filter(([id]) => id.startsWith(ACCOUNT))
+    ),
+  },
+});
 
 /** A provider's levels after its trust changed. Gained: each one still where
     Kitty put it follows, and those the user chose stay. Lost: none stays above
@@ -72,7 +97,8 @@ export function afterTrustChange(
   const from = suggestedFor(options, !trusted);
   const to = suggestedFor(options, trusted);
   const next = (level: AccessLevel, key: string): AccessLevel => {
-    const suggested = levelOf(to, key);
+    // No account is suggested to anyone, so losing trust takes each away.
+    const suggested = levelOf(to, key) ?? (key.startsWith(ACCOUNT) ? 'off' : null);
     if (!trusted) return stricter(level, suggested) ?? level;
     return level === levelOf(from, key) ? (suggested ?? level) : level;
   };

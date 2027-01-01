@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { ipc } from '@/lib/ipc';
-import { choices, levelOf, stricter, withLevel } from '@/lib/access';
+import { choices, levelOf, stricter, unsaid, withLevel } from '@/lib/access';
+import { accountKey } from '@/lib/google';
 import type { AccessLevel, AccessOptions, AccessPolicy } from '@/lib/types';
 import { WarningIcon } from '@/components/icons/WarningIcon';
 import { LevelSwitch } from './LevelSwitch';
@@ -58,9 +59,9 @@ function Row({
   canAsk: boolean;
 }) {
   const name = useId();
-  const max = levelOf(limit, rowKey);
+  const max = levelOf(limit, rowKey) ?? (limit ? unsaid(rowKey) : null);
   const own = levelOf(value, rowKey);
-  const shown = limit ? stricter(own, max) : own;
+  const shown = limit ? stricter(own, max) : (own ?? unsaid(rowKey));
   const pick = (level: AccessLevel) =>
     onChange(withLevel(value, rowKey, limit && level === max ? null : level));
   return (
@@ -85,10 +86,22 @@ function Row({
   );
 }
 
-/** The capabilities of one group, one row each. */
+/** The capabilities of one group, one row each. Google's start with the
+    accounts themselves. */
 export function CapabilityRows({ group, options, ...rest }: RowsProps & { group: string }) {
+  const accounts = group === 'google' ? (options.google_accounts ?? []) : [];
   return (
     <div className="access-rows">
+      {accounts.map((a) => (
+        <Row
+          key={a.id}
+          rowKey={accountKey(a.id)}
+          label={`Use ${a.name}`}
+          help={a.email}
+          canAsk={false}
+          {...rest}
+        />
+      ))}
       {options.capabilities
         .filter((c) => c.group === group)
         .map((c) => (

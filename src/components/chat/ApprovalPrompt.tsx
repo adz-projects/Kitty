@@ -6,6 +6,7 @@ import { SSH_INSPECT_TOOL, SSH_PLAN_TOOL, SSH_RUN_TOOL } from '@/lib/ssh';
 import { SshCommandPrompt, SshPlanPrompt, SshScriptPrompt } from './SshPrompts';
 import { TIDY_TOOL } from '@/lib/tidy';
 import { TidyPrompt } from './TidyPrompt';
+import { GooglePrompt } from './GooglePrompt';
 
 /** A human-readable preview of the tool call's arguments: the command for a
     shell call, otherwise the arguments as JSON. */
@@ -54,6 +55,9 @@ export function ApprovalPrompt({
   if (approval.tool_name === TIDY_TOOL) {
     return <TidyPrompt approval={approval} inline={inline} />;
   }
+  if (approval.card) {
+    return <GooglePrompt approval={approval} card={approval.card} inline={inline} />;
+  }
   return <ToolApprovalPrompt approval={approval} inline={inline} />;
 }
 
@@ -61,6 +65,9 @@ function ToolApprovalPrompt({ approval, inline }: { approval: PendingApproval; i
   const answer = useApprovalStore((s) => s.answer);
   const busy = useApprovalStore((s) => s.answering.includes(approval.action_id));
   const preview = previewArgs(approval.tool_args);
+  // A look at Google (a change has its own card): the engine's reason names the
+  // services and accounts, which the tool's name does not.
+  const google = approval.tool_name.startsWith('google_') && !!approval.warning;
 
   // Approving must be deliberate: Enter never approves; a focused button
   // still activates on Space (Phase 8 a11y).
@@ -77,10 +84,12 @@ function ToolApprovalPrompt({ approval, inline }: { approval: PendingApproval; i
       aria-label={inline ? 'Tool approval required' : undefined}
     >
       <div className="approval-head">
-        <strong>Approve tool: {approval.tool_name}?</strong>
+        <strong>
+          {google ? `The model ${approval.warning}` : `Approve tool: ${approval.tool_name}?`}
+        </strong>
       </div>
       {preview && <pre className="approval-cmd">{preview}</pre>}
-      {approval.warning && <p className="muted approval-note">{approval.warning}</p>}
+      {approval.warning && !google && <p className="muted approval-note">{approval.warning}</p>}
       {approval.scheduled && (
         <p className="muted approval-note">
           This is a scheduled task. If nobody answers within 10 minutes it is denied and the task

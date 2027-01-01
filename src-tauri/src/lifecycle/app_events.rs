@@ -126,6 +126,7 @@ fn handle(app: &AppHandle, event: SSEEvent) {
                         escalated: event.escalated,
                         by_level: event.access.is_some(),
                         reason: event.reason.or(event.content),
+                        card: event.card,
                     },
                 )
                 .await;
@@ -264,6 +265,7 @@ pub(crate) async fn recover_pending(app: &AppHandle) {
                     escalated,
                     by_level: text("access").is_some(),
                     reason,
+                    card: item.get("card").filter(|c| !c.is_null()).cloned(),
                 },
             )
             .await;
@@ -278,6 +280,8 @@ struct Asked {
     /// Because the provider's permissions say to ask (`config.access`).
     by_level: bool,
     reason: Option<String>,
+    /// What to show instead of the arguments.
+    card: Option<Value>,
 }
 
 /// Answer an approval request if it is safe to, otherwise put it in front of
@@ -292,6 +296,7 @@ async fn on_pause(
         escalated,
         by_level,
         reason,
+        card,
     }: Asked,
 ) {
     if app
@@ -384,8 +389,20 @@ async fn on_pause(
         Decision::Prompt { warning } => (!warning.is_empty()).then_some(warning),
     };
 
+    let mut always_scope = approvals::always_scope(&tool_name, &tool_args);
+    if tool_name.starts_with("google_") {
+        // Saved per service and account (`/approve` in the engine), which the
+        // card's reason names.
+        let looks = card.is_none();
+        always_scope.label = if looks {
+            "looking there"
+        } else {
+            "private changes there"
+        }
+        .into();
+    }
     let pending = PendingApproval {
-        always_scope: approvals::always_scope(&tool_name, &tool_args),
+        always_scope,
         can_always_allow,
         action_id: action_id.clone(),
         session_id: session_id.clone(),
@@ -393,6 +410,7 @@ async fn on_pause(
         tool_args: tool_args.clone(),
         warning,
         scheduled: session.scheduled,
+        card,
     };
     app.state::<AppState>()
         .pending_approvals
@@ -441,13 +459,18 @@ fn bring_to_attention(app: &AppHandle, pending: &PendingApproval) {
     } else {
         "Approval needed"
     };
-    let body = format_approval_body(&pending.tool_name, &pending.tool_args);
+    let body = match &pending.card {
+        Some(card) => card_body(card),
+        None => format_approval_body(&pending.tool_name, &pending.tool_args),
+    };
     crate::notifications::notify_approval_if_hidden(
         app,
         title,
         &body,
         &pending.session_id,
-        &pending.action_id,
+        // What a card holds has to be read before it is answered, and the
+        // notification does not say it.
+        pending.card.is_none().then_some(pending.action_id.as_str()),
     );
     #[cfg(target_os = "android")]
     ensure_approval_action_watcher(app);
@@ -459,6 +482,13 @@ fn bring_to_attention(app: &AppHandle, pending: &PendingApproval) {
             crate::windows::focus_or_open_session(&app2, &sid).await;
         });
     }
+}
+
+/// What a question about Google is about, without what is in the email or the
+/// file: a notification can be read over a shoulder.
+fn card_body(card: &Value) -> String {
+    let text = |key: &str| card[key].as_str().unwrap_or_default().trim().to_string();
+    format!("A model wants to {}\n{}", text("title"), text("place"))
 }
 
 fn format_approval_body(tool_name: &str, tool_args: &Value) -> String {

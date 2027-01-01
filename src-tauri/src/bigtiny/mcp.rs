@@ -251,6 +251,7 @@ const REGISTERED_BUILTINS: &[&str] = &[
     "schedule",
     "ssh",
     "plan",
+    "google",
     "kitty-wasm",
     "kitty-tools",
     "kitty-web",
@@ -380,6 +381,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
         visualizations_enabled,
         kitty_tools_enabled,
         kitty_web_enabled,
+        google_enabled,
         pathway_enabled,
         memorabilia_enabled,
         specialist_timeout_secs,
@@ -401,6 +403,7 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             cfg.visualizations_enabled,
             cfg.kitty_tools_enabled,
             cfg.kitty_web_enabled,
+            cfg.google_enabled,
             memory.pathway_active,
             memory.memorabilia_active,
             cfg.specialists.timeout_secs,
@@ -617,6 +620,26 @@ pub async fn ensure_builtin_servers(app: &AppHandle) -> Result<SyncReport, Strin
             headers: HashMap::new(),
             timeout_s: Some(60),
             enabled: true,
+        },
+    )
+    .await;
+
+    // The user's Google accounts (Settings → Google). The engine offers the
+    // tools only to a model whose provider may use an account and a service.
+    upsert_builtin(
+        &client,
+        &mut report,
+        "google",
+        &McpServerSpec {
+            name: "google".to_string(),
+            transport: "in_process".to_string(),
+            command: Some("google".to_string()),
+            args: vec![],
+            url: None,
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            timeout_s: Some(60),
+            enabled: google_enabled,
         },
     )
     .await;
@@ -1077,7 +1100,7 @@ mod tests {
     /// the daemon crate on desktop — it talks to it over HTTP. The Android
     /// target does link it, and asserts against the real thing below, so this
     /// mirror cannot rot silently in both places at once.
-    const DAEMON_BUILTIN_SERVERS: [&str; 10] = [
+    const DAEMON_BUILTIN_SERVERS: [&str; 11] = [
         "kitty-tools",
         "kitty-web",
         "kitty-wasm",
@@ -1088,6 +1111,7 @@ mod tests {
         "schedule",
         "ssh",
         "plan",
+        "google",
     ];
 
     #[test]

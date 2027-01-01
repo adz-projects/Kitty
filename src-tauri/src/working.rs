@@ -12,6 +12,9 @@ pub enum Stop {
     Chat(String),
     /// This cartridge run.
     Run(String),
+    /// Waiting for the user to sign in to Google in the browser, which comes
+    /// back to an address of this process.
+    GoogleSignIn,
 }
 
 /// One thing Kitty is busy with.
@@ -41,6 +44,7 @@ pub fn notice(work: &[Work]) -> Option<Notice> {
             let doing = match one.stop {
                 Stop::Chat(_) => "Kitty is working on a reply.",
                 Stop::Run(_) => "Kitty is working on a report.",
+                Stop::GoogleSignIn => "Kitty is waiting for your Google sign-in.",
             };
             Some(Notice {
                 title: one
@@ -51,7 +55,7 @@ pub fn notice(work: &[Work]) -> Option<Notice> {
                 stop_label: "Stop",
                 session_id: match &one.stop {
                     Stop::Chat(id) => Some(id.clone()),
-                    Stop::Run(_) => None,
+                    Stop::Run(_) | Stop::GoogleSignIn => None,
                 },
             })
         }

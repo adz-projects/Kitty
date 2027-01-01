@@ -146,6 +146,7 @@ async fn stop_everything(app: &AppHandle) {
     for stop in work {
         let stopped = match &stop {
             Stop::Chat(id) => crate::bigtiny::stream::cancel(app, id).await,
+            Stop::GoogleSignIn => crate::commands::google_cancel_sign_in(app.clone()).await,
             Stop::Run(id) => match crate::bigtiny::client::ensure_client(app) {
                 Ok(client) => crate::bigtiny::cartridges::cancel(&client, id)
                     .await

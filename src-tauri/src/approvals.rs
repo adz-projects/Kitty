@@ -530,6 +530,10 @@ pub struct PendingApproval {
     /// A scheduled run's approval, which is denied on its own after a while
     /// if nobody answers (decision #7).
     pub scheduled: bool,
+    /// What to show instead of the arguments, when the engine sent it: a
+    /// question about Google, which may be in Google's own words
+    /// (`lib/google.ts`, `GoogleCard`).
+    pub card: Option<Value>,
 }
 
 #[cfg(test)]

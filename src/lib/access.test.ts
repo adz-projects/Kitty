@@ -7,6 +7,7 @@ import {
   sameAccess,
   strictCount,
   stricter,
+  withAccountsOf,
   withLevel,
 } from './access';
 import type { AccessOptions, AccessPolicy } from './types';
@@ -27,6 +28,7 @@ const options: AccessOptions = {
   trusted,
   untrusted,
   servers: [],
+  google_accounts: null,
   engine_outdated: false,
 };
 
@@ -90,4 +92,21 @@ describe('trust', () => {
 it('counts where a setup is stricter', () => {
   expect(strictCount(null)).toBe(0);
   expect(strictCount({ levels: { memory: 'off' }, servers: { a: 'off' } })).toBe(2);
+});
+
+describe('google accounts', () => {
+  const mine: AccessPolicy = {
+    ...trusted,
+    levels: { ...trusted.levels, 'google_account:a1': 'on' },
+  };
+
+  it('are the user’s own choice, never a suggested one', () => {
+    expect(sameAccess(mine, trusted)).toBe(true);
+    expect(withAccountsOf(trusted, mine)).toEqual(mine);
+  });
+
+  it('are taken from a provider that is no longer trusted', () => {
+    expect(afterTrustChange(mine, options, false)?.levels['google_account:a1']).toBe('off');
+    expect(afterTrustChange(mine, options, true)?.levels['google_account:a1']).toBe('on');
+  });
 });

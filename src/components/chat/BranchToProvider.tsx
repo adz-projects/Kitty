@@ -22,7 +22,7 @@ function hostOf(url: string): string {
     less-trusted card goes through the handoff gate first (decision #16).
     `onDone` runs once the new chat is open. */
 export function useBranchToProvider(onDone?: () => void) {
-  const [gateFor, setGateFor] = useState<ProviderView | null>(null);
+  const [gateFor, setGateFor] = useState<{ target: ProviderView; google: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,6 +53,16 @@ export function useBranchToProvider(onDone?: () => void) {
 
   const start = async (target: ProviderView, current: ProviderView | undefined) => {
     setError(null);
+    const { sessionId } = useChatStore.getState();
+    let google = false;
+    try {
+      google = !!sessionId && (await ipc.googleStaysBehind(sessionId, target.id));
+    } catch {
+      // Unknown: ask, as for a move to a less trusted provider.
+      google = true;
+    }
+    // A remembered answer was about trust, so it does not answer this.
+    if (google) return setGateFor({ target, google });
     if (!needsHandoffGate(current, target)) return run(target, 'keep');
     let remembered: HandoffChoice | null = null;
     try {
@@ -61,15 +71,16 @@ export function useBranchToProvider(onDone?: () => void) {
       // Unreadable config: ask, which is the safe default.
     }
     if (remembered) return run(target, remembered);
-    setGateFor(target);
+    setGateFor({ target, google });
   };
 
   const gate = gateFor ? (
     <HandoffGateDialog
-      target={gateFor}
+      target={gateFor.target}
+      google={gateFor.google}
       onCancel={() => setGateFor(null)}
       onChoose={(choice, remember) => {
-        const target = gateFor;
+        const { target } = gateFor;
         setGateFor(null);
         if (remember) {
           void ipc.patchConfig({ handoff_gate_choice: choice }).catch((e) => setError(String(e)));
@@ -86,10 +97,14 @@ export function useBranchToProvider(onDone?: () => void) {
     it along, or start clean there. */
 export function HandoffGateDialog({
   target,
+  google = false,
   onChoose,
   onCancel,
 }: {
   target: ProviderView;
+  /** Asked because the chat holds things from Google `target` may not read,
+      rather than over trust. */
+  google?: boolean;
   onChoose: (choice: HandoffChoice, remember: boolean) => void;
   onCancel: () => void;
 }) {
@@ -98,15 +113,31 @@ export function HandoffGateDialog({
   return (
     <Dialog title={`Send this conversation to ${host}?`} onClose={onCancel} alert>
       <p style={{ margin: 0 }}>
-        <strong>{target.name}</strong> ({target.info.provider_name}) is less trusted than the
-        provider this chat is on. Keeping the context sends the whole conversation so far —
-        messages, pasted documents and tool results — to <strong>{host}</strong>. Starting clean
-        opens an empty chat there instead. Either way this chat stays as it is.
+        {google ? (
+          <>
+            This chat holds things from your Google account that{' '}
+            <strong>{target.info.provider_name}</strong> may not read.
+          </>
+        ) : (
+          <>
+            <strong>{target.name}</strong> ({target.info.provider_name}) is less trusted than the
+            provider this chat is on.
+          </>
+        )}{' '}
+        Keeping the context sends the whole conversation so far — messages, pasted documents and
+        tool results — to <strong>{host}</strong>. Starting clean opens an empty chat there instead.
+        Either way this chat stays as it is.
       </p>
-      <label className="check">
-        <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-        <span>Remember my choice (reset it in Settings → Advanced)</span>
-      </label>
+      {!google && (
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(e) => setRemember(e.target.checked)}
+          />
+          <span>Remember my choice (reset it in Settings → Advanced)</span>
+        </label>
+      )}
       <div className="modal-actions">
         <button onClick={onCancel}>Cancel</button>
         <button onClick={() => onChoose('clean', remember)}>Start clean</button>

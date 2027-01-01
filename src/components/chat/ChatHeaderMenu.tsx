@@ -4,9 +4,11 @@ import { isAndroid } from '@/lib/platform';
 import { useChatStore } from '@/stores/chatStore';
 import { useFindStore } from '@/stores/findStore';
 import { Dialog } from '@/components/shared/Dialog';
+import type { GoogleChatAccount } from '@/lib/google';
 import { AdaptivePathwayToggle } from './AdaptivePathwayToggle';
 import { SpecialistsToggle } from './SpecialistsToggle';
 import { FullAccessToggle } from './FullAccess';
+import { GoogleAccountsDialog, GoogleAccountsItem } from './GoogleAccounts';
 import { AllowedDirsList, useAllowedDirs } from './AllowedDirsList';
 
 /** Header overflow menu (chat header simplification, UX-simplification Batch
@@ -19,6 +21,7 @@ import { AllowedDirsList, useAllowedDirs } from './AllowedDirsList';
 export function ChatHeaderMenu() {
   const [open, setOpen] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [google, setGoogle] = useState<GoogleChatAccount[] | null>(null);
   const { triggerRef, popoverRef, style } = usePopoverPosition(open, () => setOpen(false));
   const sessionId = useChatStore((s) => s.sessionId);
   const hasMessages = useChatStore((s) => s.messages.length > 0);
@@ -41,6 +44,12 @@ export function ChatHeaderMenu() {
           <AdaptivePathwayToggle />
           <SpecialistsToggle />
           <FullAccessToggle onDone={() => setOpen(false)} />
+          <GoogleAccountsItem
+            onOpen={(accounts) => {
+              setOpen(false);
+              setGoogle(accounts);
+            }}
+          />
           {android && (
             <button
               className="status-badge"
@@ -78,6 +87,13 @@ export function ChatHeaderMenu() {
             </button>
           )}
         </div>
+      )}
+      {google && sessionId && (
+        <GoogleAccountsDialog
+          sessionId={sessionId}
+          accounts={google}
+          onClose={() => setGoogle(null)}
+        />
       )}
       {foldersOpen && sessionId && (
         <AllowedFoldersDialog sessionId={sessionId} onClose={() => setFoldersOpen(false)} />

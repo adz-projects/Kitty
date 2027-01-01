@@ -1,6 +1,7 @@
 // The ONLY file that calls Tauri `invoke()` / `listen()`. Everything else in the
 // frontend goes through these typed wrappers (CLAUDE.md rule 2).
 
+import type { GoogleChatAccount, GoogleOverview, GoogleProblem, GoogleSignIn } from './google';
 import type { CartridgeInfo, CartridgeRun } from './cartridges';
 import type { ScheduleChangeView, SchedulePlanView, ScheduleSaved } from './schedule';
 import type {
@@ -727,6 +728,32 @@ export const ipc = {
     invoke<void>('set_mcp_server_access', { id, levels }),
   /** The capabilities, suggested levels and MCP servers to choose among. */
   getAccessOptions: () => invoke<AccessOptions>('get_access_options'),
+  /** Settings → Google. No token or client secret ever comes back. */
+  googleOverview: () => invoke<GoogleOverview>('google_overview'),
+  setGoogleEnabled: (enabled: boolean) => invoke<void>('set_google_enabled', { enabled }),
+  /** Let the user pick the client file from Google; its name, never its text. */
+  googlePickClientFile: () => invoke<string | null>('google_pick_client_file'),
+  googleDeleteClientFile: () => invoke<void>('google_delete_client_file'),
+  /** Opens Google's page in the browser and resolves once the user is done. */
+  googleSignIn: (request: GoogleSignIn) =>
+    invoke<{ account: string; problems: GoogleProblem[] }>('google_sign_in', { request }),
+  googleCancelSignIn: () => invoke<void>('google_cancel_sign_in'),
+  googleCheckAccount: (id: string) => invoke<GoogleProblem[]>('google_check_account', { id }),
+  /** `false` when Google did not confirm that Kitty's access ended. */
+  googleRemoveAccount: (id: string) => invoke<boolean>('google_remove_account', { id }),
+  /** Set which providers may use an account, by provider id. */
+  setGoogleAccountAccess: (id: string, levels: Record<string, AccessLevel>) =>
+    invoke<void>('set_google_account_access', { id, levels }),
+  /** Whether a chat holds something from Google that `providerId`'s models
+      are not allowed to read. */
+  googleStaysBehind: (sessionId: string, providerId: string) =>
+    invoke<boolean>('google_stays_behind', { sessionId, providerId }),
+  /** The accounts a chat's provider may use; none while Google is off. */
+  googleChatAccounts: (sessionId: string) =>
+    invoke<GoogleChatAccount[]>('google_chat_accounts', { sessionId }),
+  /** Keep a chat to these accounts; `null` for all its provider may use. */
+  setGoogleChatAccounts: (sessionId: string, only: string[] | null) =>
+    invoke<void>('set_google_chat_accounts', { sessionId, only }),
   updateMcpServer: (id: string, patch: McpServerPatch) =>
     invoke<McpServer>('update_mcp_server', { id, patch }),
   deleteMcpServer: (id: string) => invoke<void>('delete_mcp_server', { id }),

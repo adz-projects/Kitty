@@ -26,12 +26,14 @@ pub async fn list_mcp_servers(app: tauri::AppHandle) -> Result<Vec<McpServer>, S
 /// kind of provider starts with, and the servers the user added.
 #[derive(serde::Serialize)]
 pub struct AccessOptions {
-    pub groups: &'static [access::Group],
+    pub groups: Vec<access::Group>,
     pub capabilities: Vec<access::Capability>,
     pub trusted: AccessPolicy,
     pub untrusted: AccessPolicy,
     /// `None` while the engine cannot be asked.
     pub servers: Option<Vec<AccessServer>>,
+    /// The connected Google accounts; `None` while Google is off.
+    pub google_accounts: Option<serde_json::Value>,
     /// An older engine is still running, which may not hold models to these.
     pub engine_outdated: bool,
 }
@@ -49,8 +51,17 @@ pub async fn get_access_options(app: tauri::AppHandle) -> Result<AccessOptions, 
         Ok(client) => mcp::list_servers(&client).await.ok(),
         Err(_) => None,
     };
+    let google = super::google_overview(app.clone())
+        .await
+        .ok()
+        .filter(|g| g.enabled);
     Ok(AccessOptions {
-        groups: access::GROUPS,
+        groups: access::GROUPS
+            .iter()
+            .filter(|g| google.is_some() || g.id != access::GOOGLE_GROUP)
+            .copied()
+            .collect(),
+        google_accounts: google.map(|g| g.accounts),
         capabilities: access::CAPABILITIES
             .iter()
             .filter(|c| !(c.desktop_only && cfg!(target_os = "android")))

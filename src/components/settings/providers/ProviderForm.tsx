@@ -15,7 +15,13 @@ import {
   type CustomEndpointPreset,
 } from '@/lib/provider_defaults';
 import { ipc } from '@/lib/ipc';
-import { accessAt, sameAccess, suggestedFor, type ChosenAccess } from '@/lib/access';
+import {
+  accessAt,
+  sameAccess,
+  suggestedFor,
+  withAccountsOf,
+  type ChosenAccess,
+} from '@/lib/access';
 import { modelTitle, priceHint } from '@/lib/models';
 import {
   blank,
@@ -930,7 +936,11 @@ export function ProviderForm({
                   The permissions below differ from what Kitty suggests for{' '}
                   {trusted ? 'a trusted' : 'an untrusted'} provider.
                 </span>
-                <button type="button" className="link" onClick={() => chooseAccess(suggested)}>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => chooseAccess(withAccountsOf(suggested, access))}
+                >
                   Use the suggested ones
                 </button>
               </div>

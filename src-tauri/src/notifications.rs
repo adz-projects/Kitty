@@ -121,14 +121,14 @@ pub fn notify_if_hidden(
 }
 
 /// Like [`notify_if_hidden`], for tool approvals on Android that can attach
-/// inline "Allow" / "Deny" buttons for `action_id`.
+/// inline "Allow" / "Deny" buttons for `action_id`, when there is one.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn notify_approval_if_hidden(
     app: &AppHandle,
     title: &str,
     body: &str,
     session_id: &str,
-    action_id: &str,
+    action_id: Option<&str>,
 ) {
     notify_impl(
         app,
@@ -136,7 +136,7 @@ pub fn notify_approval_if_hidden(
         title,
         body,
         Some(session_id),
-        Some(action_id),
+        action_id,
     );
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
+import { googleRule } from '@/lib/google';
 import type { AllowRule } from '@/lib/types';
 import { useRouteStore } from '@/stores/routeStore';
 
@@ -65,12 +66,18 @@ export function ToolPermissions() {
   const [rules, setRules] = useState<AllowRule[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<Record<string, string> | null>(null);
+  const [accounts, setAccounts] = useState<Record<string, string>>({});
   const goto = useRouteStore((s) => s.goto);
+  const scopeOf = (r: AllowRule) => googleRule(r.tool_name, accounts) ?? ruleScope(r);
 
   useEffect(() => {
     void ipc
       .listProviderAccounts()
       .then((list) => setProviders(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .catch(() => {});
+    void ipc
+      .googleOverview()
+      .then((g) => setAccounts(Object.fromEntries(g.accounts.map((a) => [a.id, a.name]))))
       .catch(() => {});
   }, []);
 
@@ -145,11 +152,11 @@ export function ToolPermissions() {
                   <div className="provider-name">
                     <span className="provider-name-text">{r.tool_name}</span>
                   </div>
-                  <div className="muted">Allowed: {ruleScope(r)}</div>
+                  <div className="muted">Allowed: {scopeOf(r)}</div>
                 </div>
                 <div className="row provider-row-actions">
                   <button
-                    onClick={() => void revoke([r], `Kitty will ask again for ${ruleScope(r)}.`)}
+                    onClick={() => void revoke([r], `Kitty will ask again for ${scopeOf(r)}.`)}
                   >
                     Revoke
                   </button>

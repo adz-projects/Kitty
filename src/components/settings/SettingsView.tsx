@@ -4,6 +4,7 @@ import { useRouteStore } from '@/stores/routeStore';
 import { isAndroid } from '@/lib/platform';
 import { KittyIcon } from '@/components/icons/KittyIcon';
 import { SettingsLayersContext } from '@/components/shared/settingsLayers';
+import { Google } from '@/components/settings/Google';
 import { General } from '@/components/settings/General';
 import { Providers } from '@/components/settings/Providers';
 import { Setups } from '@/components/settings/Setups';
@@ -25,6 +26,7 @@ function sectionLabels(): Record<string, string> {
     setups: 'Models',
     local_models: 'Helper models',
     mcp_servers: 'MCP servers',
+    google: 'Google',
     tool_permissions: 'Tool permissions',
     remote_hosts: 'Remote hosts',
     scheduled_tasks: 'Scheduled tasks',
@@ -62,6 +64,7 @@ function buildGroups(): { label: string; sections: string[] }[] {
       label: 'Automation & extensions',
       sections: [
         'mcp_servers',
+        'google',
         'tool_permissions',
         'scheduled_tasks',
         'specialists',
@@ -212,6 +215,7 @@ export function SettingsView() {
           {section === 'setups' && <Setups highlight={highlight} />}
           {section === 'local_models' && <HelperModels />}
           {section === 'mcp_servers' && <McpServers />}
+          {section === 'google' && <Google />}
           {section === 'tool_permissions' && <ToolPermissions />}
           {section === 'remote_hosts' && <RemoteHosts />}
           {section === 'scheduled_tasks' && <ScheduledTasks />}

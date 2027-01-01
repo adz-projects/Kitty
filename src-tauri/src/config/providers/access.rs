@@ -13,7 +13,8 @@
 //! level the next time Kitty starts ([`complete`]).
 
 use bigtiny2_protocol::access::{
-    AccessPolicy, Level, CHANGE_FILES, MEMORY, READ_FILES, SPECIALISTS, WORKING_FOLDER, WRITE_FILES,
+    AccessPolicy, Level, CHANGE_FILES, GOOGLE, GOOGLE_ACCOUNT, MEMORY, READ_FILES, SPECIALISTS,
+    WORKING_FOLDER, WRITE_FILES,
 };
 use serde::Serialize;
 
@@ -30,6 +31,8 @@ pub struct Group {
 
 const FILES: &str = "files";
 const HELPERS: &str = "helpers";
+/// Shown only while Google is on (Settings → Google).
+pub const GOOGLE_GROUP: &str = "google";
 
 /// The sections, in the order they are shown.
 pub const GROUPS: &[Group] = &[
@@ -43,6 +46,13 @@ pub const GROUPS: &[Group] = &[
         id: HELPERS,
         title: "Specialists and memory",
         help: "What Kitty shares with its models beyond the chat itself.",
+    },
+    Group {
+        id: GOOGLE_GROUP,
+        title: "Google",
+        help: "What its models may see and change in the Google accounts you switch on for it \
+               below. What they find goes to this provider, as everything in a chat does. \
+               Whatever reaches other people, and all deleting, asks you each time.",
     },
 ];
 
@@ -62,6 +72,25 @@ pub struct Capability {
     /// Not listed on Android, where nothing uses it.
     #[serde(skip)]
     pub desktop_only: bool,
+}
+
+/// Reading or changing one Google service.
+const fn google(
+    id: &'static str,
+    trusted: Level,
+    label: &'static str,
+    help: &'static str,
+) -> Capability {
+    Capability {
+        id,
+        group: GOOGLE_GROUP,
+        label,
+        help,
+        can_ask: true,
+        trusted,
+        untrusted: Level::Off,
+        desktop_only: false,
+    }
 }
 
 pub const CAPABILITIES: &[Capability] = &[
@@ -132,6 +161,60 @@ pub const CAPABILITIES: &[Capability] = &[
         untrusted: Level::Off,
         desktop_only: false,
     },
+    google(
+        "google_gmail_read",
+        Level::On,
+        "Read email",
+        "Searching and reading your Gmail.",
+    ),
+    google(
+        "google_gmail_write",
+        Level::Ask,
+        "Write email",
+        "Drafts, labels and archiving, and email to yourself. Any other sending asks each time.",
+    ),
+    google(
+        "google_drive_read",
+        Level::On,
+        "Read Drive files",
+        "Searching and reading what is in your Google Drive.",
+    ),
+    google(
+        "google_drive_write",
+        Level::Ask,
+        "Save to Drive",
+        "New and changed files that only you can see. Sharing asks each time.",
+    ),
+    google(
+        "google_calendar_read",
+        Level::On,
+        "Read your calendar",
+        "Your main calendar's events, with their guests and notes.",
+    ),
+    google(
+        "google_calendar_write",
+        Level::Ask,
+        "Change your calendar",
+        "Events of your own. Inviting others and answering invitations ask each time.",
+    ),
+    google(
+        "google_tasks_read",
+        Level::On,
+        "Read your tasks",
+        "Google Tasks.",
+    ),
+    google(
+        "google_tasks_write",
+        Level::Ask,
+        "Change your tasks",
+        "Adding, changing and checking off tasks.",
+    ),
+    google(
+        "google_contacts_read",
+        Level::On,
+        "Look up contacts",
+        "Names and email addresses, only when a model asks for contacts by name.",
+    ),
 ];
 
 /// The levels a provider starts with. Trust suggests them; the user decides.
@@ -160,6 +243,8 @@ pub fn is_trusted(p: &ProviderProfile) -> bool {
 /// did: Kitty asked about paths outside a chat's folders and allowed the rest.
 fn as_before(shell_reads: ShellReadScope) -> AccessPolicy {
     let mut policy = AccessPolicy::uniform(Level::On);
+    // Google came later: trust suggests its levels ([`fill`]).
+    policy.levels.retain(|id, _| !id.starts_with(GOOGLE));
     let mut set = |id: &str, level| policy.levels.insert(id.to_string(), level);
     set(WRITE_FILES, Level::Ask);
     if shell_reads != ShellReadScope::Anywhere {
@@ -175,10 +260,8 @@ pub fn complete(cfg: &mut Config) {
     let shell_reads = cfg.shell_read_scope;
     for p in cfg.providers.iter_mut() {
         let trusted = is_trusted(p);
-        match &mut p.access {
-            None => p.access = Some(as_before(shell_reads)),
-            Some(access) => fill(access, trusted),
-        }
+        let access = p.access.get_or_insert_with(|| as_before(shell_reads));
+        fill(access, trusted);
     }
 }
 
@@ -230,7 +313,15 @@ pub fn only_stricter(own: AccessPolicy, provider: Option<&AccessPolicy>) -> Opti
 /// The saved "always allow" answers are the provider's.
 pub fn for_card(provider: &ProviderProfile, setup: Option<&AccessPolicy>) -> Option<AccessPolicy> {
     let mut access = match (&provider.access, setup) {
-        (Some(p), Some(s)) => p.stricter(s),
+        (Some(p), Some(s)) => {
+            // A setup says only where it is stricter, and a Google capability
+            // that is not named counts as off.
+            let mut s = s.clone();
+            for (id, level) in p.levels.iter().filter(|(id, _)| id.starts_with(GOOGLE)) {
+                s.levels.entry(id.clone()).or_insert(*level);
+            }
+            p.stricter(&s)
+        }
         (Some(p), None) => p.clone(),
         (None, _) => return setup.cloned(),
     };
@@ -264,6 +355,34 @@ pub fn forget_server(cfg: &mut Config, server_id: &str) {
     }
 }
 
+/// Say which providers may use a Google account. One not named keeps what it
+/// had, which for a new account is off.
+pub fn set_google_account(
+    cfg: &mut Config,
+    account: &str,
+    levels: &std::collections::BTreeMap<String, Level>,
+) {
+    for p in cfg.providers.iter_mut() {
+        if let Some(level) = levels.get(&p.id) {
+            let trusted = is_trusted(p);
+            p.access
+                .get_or_insert_with(|| suggested(trusted))
+                .levels
+                .insert(format!("{GOOGLE_ACCOUNT}{account}"), *level);
+        }
+    }
+}
+
+/// Forget a disconnected account's switches.
+pub fn forget_google_account(cfg: &mut Config, account: &str) {
+    let key = format!("{GOOGLE_ACCOUNT}{account}");
+    let providers = cfg.providers.iter_mut().filter_map(|p| p.access.as_mut());
+    let setups = cfg.setups.iter_mut().filter_map(|s| s.access.as_mut());
+    for access in providers.chain(setups) {
+        access.levels.remove(&key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +401,7 @@ mod tests {
     fn every_capability_the_engine_enforces_is_listed() {
         let mut listed: Vec<&str> = CAPABILITIES.iter().map(|c| c.id).collect();
         let mut enforced = bigtiny2_protocol::access::CAPABILITIES.to_vec();
+        enforced.extend(bigtiny2_protocol::access::GOOGLE_CAPABILITIES);
         listed.sort_unstable();
         enforced.sort_unstable();
         assert_eq!(listed, enforced);
@@ -422,5 +542,51 @@ mod tests {
         assert!(cfg.providers[1].access.as_ref().unwrap().servers.is_empty());
         forget_server(&mut cfg, "s");
         assert!(cfg.providers[0].access.as_ref().unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn google_follows_trust_and_an_account_stays_off_until_switched_on() {
+        const MAIL: &str = "google_gmail_read";
+        const WRITE: &str = "google_gmail_write";
+        let account = format!("{GOOGLE_ACCOUNT}a1");
+        let mut cfg = Config {
+            providers: vec![
+                provider("new", "https://api.example.com", true),
+                provider("old", "https://api.example.com", false),
+            ],
+            ..Default::default()
+        };
+        // Both from before permissions; only trust gives Google.
+        complete(&mut cfg);
+        let level =
+            |cfg: &Config, i: usize, id: &str| cfg.providers[i].access.as_ref().unwrap().google(id);
+        assert_eq!(level(&cfg, 0, MAIL), Level::On);
+        assert_eq!(level(&cfg, 1, MAIL), Level::Off);
+        // Changing anything asks, even for a trusted one.
+        assert_eq!(level(&cfg, 0, WRITE), Level::Ask);
+        assert_eq!(level(&cfg, 1, WRITE), Level::Off);
+        assert_eq!(level(&cfg, 0, &account), Level::Off);
+
+        set_google_account(&mut cfg, "a1", &[("new".to_string(), Level::On)].into());
+        assert_eq!(level(&cfg, 0, &account), Level::On);
+        assert_eq!(level(&cfg, 1, &account), Level::Off);
+
+        // A setup that says nothing of Google follows its provider; one that
+        // does is held back.
+        let p = cfg.providers[0].clone();
+        let mut own = AccessPolicy::default();
+        own.levels.insert(MEMORY.into(), Level::Off);
+        let card = for_card(&p, Some(&own)).unwrap();
+        assert_eq!(card.google(MAIL), Level::On);
+        assert_eq!(card.google(&account), Level::On);
+        own.levels.insert(MAIL.into(), Level::Ask);
+        own.levels.insert(account.clone(), Level::Off);
+        let kept = only_stricter(own, p.access.as_ref()).unwrap();
+        let card = for_card(&p, Some(&kept)).unwrap();
+        assert_eq!(card.google(MAIL), Level::Ask);
+        assert_eq!(card.google(&account), Level::Off);
+
+        forget_google_account(&mut cfg, "a1");
+        assert_eq!(level(&cfg, 0, &account), Level::Off);
     }
 }

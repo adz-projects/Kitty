@@ -403,7 +403,17 @@ pub async fn access(app: &AppHandle, session_id: Option<&str>) -> SessionAccess 
         (Some(client), Some(id)) => metadata(client, id).await,
         _ => Value::Null,
     };
-    let policy = card_policy(app, meta["provider"].as_str());
+    let mut policy = card_policy(app, meta["provider"].as_str());
+    if let Some(policy) = &mut policy {
+        // An account is not lifted by full access, and nothing of Google
+        // limits a chat while it is off.
+        let google = app.state::<crate::state::AppState>();
+        let google = google.config.lock().unwrap().google_enabled;
+        policy.levels.retain(|id, _| {
+            use bigtiny2_protocol::access::{GOOGLE, GOOGLE_ACCOUNT};
+            !id.starts_with(GOOGLE_ACCOUNT) && (google || !id.starts_with(GOOGLE))
+        });
+    }
     let has_servers = match &client {
         // Asked only when it could change the answer.
         Some(client) if policy.as_ref().is_some_and(|p| p.servers_default.is_some()) => {

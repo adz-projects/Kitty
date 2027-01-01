@@ -302,6 +302,10 @@ pub struct Config {
     /// (`commands::set_web_contact`).
     #[serde(default)]
     pub web_contact: String,
+    /// Whether models get the Google tools at all (Settings → Google). The
+    /// accounts themselves are the engine's (`commands::google`).
+    #[serde(default)]
+    pub google_enabled: bool,
     /// Whether `generate_accessible_table`/`generate_accessible_svg` are
     /// advertised by the combined `kitty-tools` server — no longer its own
     /// process (`visualizations` is retired). On by default — like
@@ -535,6 +539,7 @@ impl Default for Config {
             brave_mcp_search_enabled: false,
             firecrawl_search_enabled: false,
             web_contact: String::new(),
+            google_enabled: false,
             visualizations_enabled: default_true(),
             kitty_tools_enabled: default_true(),
             // A brand-new config needs no carry-forward, so it starts

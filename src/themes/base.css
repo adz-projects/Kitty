@@ -4432,6 +4432,9 @@ button.link {
   font-weight: 500;
   font-size: var(--fs-md);
 }
+.ext-card p {
+  margin: 0;
+}
 .ext-card-desc {
   font-size: var(--fs-xs);
 }
@@ -4454,6 +4457,63 @@ label.ext-card-head {
 .rule-group-head h3 {
   margin: 0;
   font-size: var(--fs-md);
+}
+/* Connecting a Google account, one step under the other. */
+.google-step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.google-step + .google-step {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.google-step h3,
+.google-step p {
+  margin: 0;
+}
+.google-step h3 {
+  font-size: var(--fs-md);
+}
+.google-step .field {
+  width: 100%;
+}
+.google-services {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.google-services .check {
+  align-items: baseline;
+}
+/* A question about Google: what it would do, line by line, or Google's own
+   words. An email can be long; the answers stay in reach below it. */
+.google-card-body {
+  margin: 8px 0 0;
+  max-height: min(50vh, 420px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.google-card-line {
+  display: grid;
+  grid-template-columns: minmax(80px, max-content) 1fr;
+  gap: 4px 12px;
+  padding: 3px 0;
+}
+.google-card-line dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.google-card-address {
+  font-size: var(--fs-sm);
+}
+.google-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
 }
 /* A search service inside the web card: its label, one line, and a box. */
 .web-service {

@@ -38,6 +38,8 @@ const HIDDEN_SERVER_NAMES = new Set([
   'schedule',
   'ssh',
   'plan',
+  // Settings -> Google.
+  'google',
   'adaptive-pathway',
   'replacement-mcp',
   'wasm-math-mcp',

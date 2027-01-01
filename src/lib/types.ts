@@ -4,6 +4,8 @@
 //   StackStatus <-> src-tauri/src/state.rs; StackStatusPayload <-> src-tauri/src/lifecycle/health.rs
 //   StartupPhase <-> src-tauri/src/state.rs; StartupPhasePayload <-> src-tauri/src/lifecycle/mod.rs
 
+import type { GoogleCard } from './google';
+
 export interface NotificationPrefs {
   task_complete: boolean;
   approval_needed: boolean;
@@ -754,6 +756,8 @@ export interface AccessOptions {
   untrusted: AccessPolicy;
   /** The MCP servers the user added; `null` while the engine is not up. */
   servers: { id: string; name: string; enabled: boolean }[] | null;
+  /** The connected Google accounts; `null` while Google is off. */
+  google_accounts: { id: string; name: string; email: string }[] | null;
   /** An older engine is still running, which may not enforce the levels. */
   engine_outdated: boolean;
 }
@@ -783,6 +787,8 @@ export interface PendingApproval {
   can_always_allow?: boolean;
   /** A scheduled run's approval, denied on its own if left unanswered. */
   scheduled: boolean;
+  /** What to show instead of the arguments: a question about Google. */
+  card?: GoogleCard | null;
 }
 
 /** A stored "Always allow" rule. Mirrors the daemon's `HITLRuleRow`. */
