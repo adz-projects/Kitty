@@ -448,14 +448,17 @@ engine-managed) and why mixing them is a bug.
   a task, email to themself) follows the Write level. **Whatever reaches
   others, and all trashing, asks every time**, whatever the level, and no
   answer is kept. What is private is decided from Google's current data, never
-  from the model's arguments; not known means not private. Google asks about
-  some calls itself: its form is shown in its own words (`GooglePrompt`), only
-  ever answered once (`ALLOW_ONCE`/`DENY_ONCE`), and is the only question on a
-  personal account where Google is known to ask (`google_accounts.asks`);
-  elsewhere Kitty asks first. A call whose answer got lost is never repeated,
+  from the model's arguments; not known means not private. Kitty asks first,
+  with its own card (`GooglePrompt`), and that yes also answers the form
+  Google may put before the same call (`ALLOW_ONCE`/`DENY_ONCE`, never an
+  "always"). A form nobody has answered for yet, such as a second one, is
+  shown in Google's words. "Change…" on a card sends the user's words back and
+  does nothing at Google. A call whose answer got lost is never repeated,
   and a turn that reached others does not move to another provider. A chat can
   be kept to some accounts from its ⋯ menu (`google_only`), which only
-  narrows.
+  narrows; a mark beside the model's name says so.
+  A marked chat's specialists run only on a provider that may read as much of
+  Google, and neither the decision model nor another summarizer sees it.
 - **Specialists** (`bigtiny/specialists.rs`, `commands/specialists.rs`,
   `components/settings/Specialists.tsx`) — delegate agents the *model* calls
   mid-turn via `call_specialist`, each in its own session with its own model,

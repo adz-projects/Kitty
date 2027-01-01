@@ -399,13 +399,14 @@ and nine that change something, which call Google's MCP servers:
   `google_accounts`), refreshes tokens one at a time per account and marks the
   chats that hold something from Google; `sign_in.rs` waits for the browser;
   `tools.rs` plans each look (what is on, what asks, what is left out);
-  `actions.rs` prepares a change from what is at Google now, decides who is
-  asked (Kitty, Google's own form, or both) and carries it out;
+  `actions.rs` prepares a change from what is at Google now, asks where it
+  must (Kitty's card first; that yes also answers Google's first form) and
+  carries it out;
   `guard.rs` decides what a marked chat asks about.
 - **Kitty**: `commands/google.rs` reads the client file, opens the browser and
   saves the levels; `components/settings/Google.tsx` and `settings/google/` are
   the page; `GooglePrompt` is the approval card, drawn from the pending
-  action's `card`; `GoogleAccounts` keeps a chat to some accounts. No secret
+  action's `card`; `GoogleAccounts` and `googleChatStore` keep a chat to some accounts. No secret
   reaches the webview or `config.json`. On Android the sign-in uses a Web
   client and `turn_service` keeps the process awake behind the browser.
 

@@ -278,7 +278,11 @@ Things only you see. They follow the provider's Write level.
 
 Where the code differs from the text above:
 
-- **Google's form is relied on at once only for sending and trashing**, on a personal account: those are what Phase 0 saw it ask about. For sharing, answering an invitation, events with guests, and changes to things others can see, Kitty asks first until Google has been seen to ask about that tool on that account (`google_accounts.asks`). So the first share may bring two questions, and never none.
+- **Kitty always asks first** about what reaches others and about trashing, on every account, with a card that says what will happen. That yes also answers Google's first form about the same call, so there is one question whether Google asks or not. The plan let Google's form be the only question on a personal account, and learned where Google does not ask from a call that had gone through: the first such call went out with no question at all. A second form, or a form about a private change nobody was asked about, is shown in Google's words.
+- **"Change…" on a card** sends the user's words to the model and does nothing at Google.
+- **Several forms come one at a time**, and after a no the rest are not asked. What was done by then is reported.
+- **Two accounts cannot have one name**, since models tell them apart by it. Settings renames one without a new sign-in.
+- **A specialist of a marked chat** runs only on a provider that may read as much of Google as the chat's own, and the decision model is not asked about anything in such a chat.
 - **A reply names everyone it goes to**, taken from the email answered, so what was judged and shown is what is sent. A draft's own recipients are read from Google just before it goes.
 - **Replacing a draft that has attachments is refused**: Google would drop them.
 - **`google_drive_save` also renames and moves** a file, given its `ref`.

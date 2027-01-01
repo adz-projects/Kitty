@@ -43,7 +43,8 @@ Changing things uses `create_draft`, `update_draft`, `get_draft`, `list_drafts`,
 `list_labels`, `create_label`, `label_thread`, `unlabel_thread`, `trash_thread`, `create_file`, `upload_file_revision`,
 `update_file`, `get_file_permissions`, `share_file`, `trash_file`, `create_event`, `update_event`, `respond_to_event`,
 `delete_event`, `list_task_lists`, `create_task`, `update_task`, `complete_task`, `uncomplete_task`, `move_task` and `delete_task`. Google's
-forms (`resultType: "input_required"`) offer `ALLOW_ONCE` and `DENY_ONCE`; nothing else is ever sent.
+forms (`resultType: "input_required"`) offer `ALLOW_ONCE` and `DENY_ONCE`; nothing else is ever sent. Kitty asks before every call that reaches others, and that answer is
+the one sent with Google's first form.
 
 ## Kitty 1.7.5 ↔ BigTiny 3.1.5: fewer searches, more reading
 
