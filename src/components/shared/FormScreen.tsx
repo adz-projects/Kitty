@@ -22,8 +22,9 @@ interface Props {
 /** A form opened from a Settings page: a dialog on desktop, a screen of its
     own under the Settings tabs on Android.
 
-    With `actions` it is a long form: on desktop it fills the window, scrolls
-    between its title and the actions, and its children are `FormSection`s. */
+    With `actions` it is a long form: on desktop it fills the page beside the
+    Settings sidebar, which stays usable, scrolls between its title and the
+    actions, and its children are `FormSection`s. */
 export function FormScreen({ actions, ...props }: Props & { actions?: ReactNode }) {
   const layers = useContext(SettingsLayersContext);
   const children = actions ? (
@@ -36,14 +37,15 @@ export function FormScreen({ actions, ...props }: Props & { actions?: ReactNode 
   ) : (
     props.children
   );
-  if (!layers) {
-    return (
-      <Modal {...props} className={actions ? 'modal-full' : undefined}>
-        {children}
-      </Modal>
-    );
+  if (!layers || (layers.desktop && !actions)) {
+    return <Modal {...props}>{children}</Modal>;
   }
-  return createPortal(<Screen {...props}>{children}</Screen>, layers.screens);
+  return createPortal(
+    <Screen {...props} desktop={layers.desktop}>
+      {children}
+    </Screen>,
+    layers.screens
+  );
 }
 
 /** One part of a long form: what it is about on one side, its controls on the
@@ -79,10 +81,10 @@ function swipesBack(target: Element): boolean {
   return !canScrollHorizontally(target, 'right', overflowX);
 }
 
-/** Left by the back button, Android's Back, a rightward swipe, or the form's
-    own Save and Cancel. The page behind stays mounted, so it is where the
+/** Left by the back button, Escape, Android's Back and rightward swipe, or the
+    form's own Save and Cancel. The page behind stays mounted, so it is where the
     user left it. */
-function Screen({ title, children, onClose }: Props) {
+function Screen({ title, children, onClose, desktop = false }: Props & { desktop?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
 
@@ -93,17 +95,22 @@ function Screen({ title, children, onClose }: Props) {
     const previous = document.activeElement as HTMLElement | null;
     const page = ref.current?.closest('.settings-window')?.querySelector<HTMLElement>('main');
     if (page) page.inert = true;
-    // The screen, not its first field: that would open the keyboard.
-    ref.current?.focus({ preventScroll: true });
+    // On Android the screen, not its first field: that would open the keyboard.
+    const field = desktop
+      ? ref.current?.querySelector<HTMLElement>(
+          '.form-body :is(input, select, textarea, button):not([disabled])'
+        )
+      : null;
+    (field ?? ref.current)?.focus({ preventScroll: true });
     return () => {
       if (page) page.inert = false;
       previous?.focus?.({ preventScroll: true });
     };
-  }, []);
+  }, [desktop]);
 
   usePanGesture(ref, {
     axis: 'x',
-    shouldStart: ({ target, dx }) => dx > 0 && swipesBack(target),
+    shouldStart: ({ target, dx }) => !desktop && dx > 0 && swipesBack(target),
     onMove: (delta) => {
       if (ref.current) ref.current.style.transform = `translateX(${Math.max(0, delta)}px)`;
     },
@@ -124,7 +131,7 @@ function Screen({ title, children, onClose }: Props) {
   return (
     <div
       ref={ref}
-      className="settings-screen"
+      className={desktop ? 'settings-screen settings-pane' : 'settings-screen'}
       role="dialog"
       aria-labelledby={titleId}
       tabIndex={-1}

@@ -3531,8 +3531,9 @@ button.output-card-name:hover {
   font-size: var(--fs-3xl);
   margin: 0;
 }
-/* Android: a form opened from a page (`FormScreen`) covers the page, under
-   the tabs, and slides in from the right. */
+/* A form opened from a page (`FormScreen`) covers the page and leaves the nav
+   in reach: a long one on desktop (`.settings-pane`), any on Android, where it
+   slides in from the right. */
 .settings-screens {
   grid-row: 2;
   grid-column: 2;
@@ -4657,26 +4658,19 @@ label.ext-card-head {
   font-size: var(--fs-xl);
 }
 
-/* A long form fills the window: its title and its actions stay put, and the
-   sections between them scroll. */
-.modal-full {
-  width: 100%;
-  max-width: none;
-  height: 100%;
-  max-height: none;
+/* A long form on desktop fills the settings page: its title and its actions
+   stay put, and the sections between them scroll. */
+.settings-pane {
   padding: 0;
   gap: 0;
-  border: none;
-  border-radius: 0;
-  background: var(--bg);
   overflow: hidden;
+  animation: none;
 }
-.modal-full > h2 {
-  flex: none;
-  padding: 18px 32px;
+.settings-pane > .settings-screen-head {
+  padding: 14px 32px 14px 20px;
   border-bottom: 1px solid var(--border);
 }
-.modal-full > .form-body {
+.settings-pane > .form-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -4685,7 +4679,7 @@ label.ext-card-head {
   padding: 0 32px;
 }
 .form-sections,
-.modal-full > .form-actions > * {
+.settings-pane > .form-actions > * {
   width: 100%;
   max-width: 1000px;
   margin: 0 auto;
@@ -4695,7 +4689,7 @@ label.ext-card-head {
   flex-direction: column;
   gap: 10px;
 }
-.modal-full > .form-actions {
+.settings-pane > .form-actions {
   flex: none;
   /* The sections' scrollbar takes its width; keep the two in line. */
   overflow: hidden;
@@ -4739,14 +4733,15 @@ label.ext-card-head {
   gap: 4px 12px;
   font-size: var(--fs-sm);
 }
-@media (max-width: 760px) {
+/* The settings nav takes 200px of this. */
+@media (max-width: 960px) {
   .form-section {
     grid-template-columns: minmax(0, 1fr);
     padding: 20px 0;
   }
-  .modal-full > h2,
-  .modal-full > .form-body,
-  .modal-full > .form-actions {
+  .settings-pane > .settings-screen-head,
+  .settings-pane > .form-body,
+  .settings-pane > .form-actions {
     padding-left: 18px;
     padding-right: 18px;
   }
@@ -4769,6 +4764,10 @@ label.ext-card-head {
 }
 .access-row + .access-row {
   border-top: 1px solid var(--border);
+}
+/* A row that means nothing while another one is off. */
+.access-row.inactive .access-row-text {
+  opacity: 0.5;
 }
 .access-row-text {
   display: flex;

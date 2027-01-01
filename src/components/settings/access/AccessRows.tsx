@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { ipc } from '@/lib/ipc';
-import { choices, levelOf, stricter, unsaid, withLevel } from '@/lib/access';
+import { choices, googleAccountsOff, levelOf, shownLevel, unsaid, withLevel } from '@/lib/access';
 import { accountKey } from '@/lib/google';
 import type { AccessLevel, AccessOptions, AccessPolicy } from '@/lib/types';
 import { WarningIcon } from '@/components/icons/WarningIcon';
@@ -49,6 +49,7 @@ function Row({
   label,
   help,
   canAsk,
+  inactive,
   value,
   limit,
   onChange,
@@ -57,15 +58,15 @@ function Row({
   label: string;
   help?: string;
   canAsk: boolean;
+  /** Why the row does nothing now: greyed out, its level kept. */
+  inactive?: string;
 }) {
   const name = useId();
   const max = levelOf(limit, rowKey) ?? (limit ? unsaid(rowKey) : null);
-  const own = levelOf(value, rowKey);
-  const shown = limit ? stricter(own, max) : (own ?? unsaid(rowKey));
   const pick = (level: AccessLevel) =>
     onChange(withLevel(value, rowKey, limit && level === max ? null : level));
   return (
-    <div className="access-row">
+    <div className={inactive ? 'access-row inactive' : 'access-row'} title={inactive}>
       <div className="access-row-text">
         <span className="access-row-label">{label}</span>
         {help && <small className="muted">{help}</small>}
@@ -73,12 +74,13 @@ function Row({
       <LevelSwitch
         name={name}
         label={label}
-        value={shown}
-        choices={choices(canAsk, limit ? max : null)}
+        value={shownLevel(value, limit, rowKey)}
+        choices={inactive ? [] : choices(canAsk, limit ? max : null)}
         unavailable={(level) =>
-          level === 'ask' && !canAsk
+          inactive ??
+          (level === 'ask' && !canAsk
             ? 'This one is only on or off'
-            : 'Its provider does not allow it'
+            : 'Its provider does not allow it')
         }
         onChange={pick}
       />
@@ -87,9 +89,13 @@ function Row({
 }
 
 /** The capabilities of one group, one row each. Google's start with the
-    accounts themselves. */
+    accounts themselves; with all of those off, the rest is greyed out. */
 export function CapabilityRows({ group, options, ...rest }: RowsProps & { group: string }) {
   const accounts = group === 'google' ? (options.google_accounts ?? []) : [];
+  const inactive =
+    group === 'google' && googleAccountsOff(options, rest.value, rest.limit)
+      ? 'Switch on a Google account first'
+      : undefined;
   return (
     <div className="access-rows">
       {group === 'google' && options.google_unknown && (
@@ -116,6 +122,7 @@ export function CapabilityRows({ group, options, ...rest }: RowsProps & { group:
             label={c.label}
             help={c.help}
             canAsk={c.can_ask}
+            inactive={inactive}
             {...rest}
           />
         ))}

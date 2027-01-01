@@ -1,4 +1,4 @@
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Dialog } from './Dialog';
@@ -79,6 +79,28 @@ describe('FormScreen', () => {
     expect(document.querySelector('.modal')).toBeNull();
     expect(page.inert).toBe(true);
     act(() => root.render(null));
+    expect(page.inert).toBe(false);
+  });
+
+  it('on desktop a long form covers the page, and a short one is a dialog', () => {
+    const show = (actions?: ReactNode) =>
+      act(() =>
+        root.render(
+          <SettingsLayersContext.Provider value={{ screens, dialogs, desktop: true }}>
+            <FormScreen title="Edit provider" onClose={onClose} actions={actions}>
+              <input id="name" />
+            </FormScreen>
+          </SettingsLayersContext.Provider>
+        )
+      );
+    show(<button>Save</button>);
+    expect(screens.querySelector('.settings-pane')?.textContent).toContain('Save');
+    expect(document.querySelector('.modal')).toBeNull();
+    expect(page.inert).toBe(true);
+    expect(document.activeElement?.id).toBe('name');
+    show();
+    expect(dialogs.querySelector('.modal')).not.toBeNull();
+    expect(screens.childElementCount).toBe(0);
     expect(page.inert).toBe(false);
   });
 

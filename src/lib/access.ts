@@ -56,6 +56,32 @@ export function choices(canAsk: boolean, limit: AccessLevel | null = null): Acce
 export const unsaid = (key: string): AccessLevel | null =>
   key.startsWith('google_') ? 'off' : null;
 
+/** The level a row shows: its own, or for a setup the stricter of its own and
+    its provider's (`limit`). */
+export function shownLevel(
+  value: AccessPolicy,
+  limit: AccessPolicy | null | undefined,
+  key: string
+): AccessLevel | null {
+  const own = levelOf(value, key);
+  return limit ? stricter(own, levelOf(limit, key) ?? unsaid(key)) : (own ?? unsaid(key));
+}
+
+/** Whether every connected Google account is off here, so that what its
+    services are set to means nothing. Not when the accounts are unknown. */
+export function googleAccountsOff(
+  options: AccessOptions,
+  value: AccessPolicy,
+  limit?: AccessPolicy | null
+): boolean {
+  const accounts = options.google_accounts ?? [];
+  return (
+    !options.google_unknown &&
+    accounts.length > 0 &&
+    accounts.every((a) => shownLevel(value, limit, ACCOUNT + a.id) === 'off')
+  );
+}
+
 /** Whether the user cannot see a level: this device has no such thing, or
     Google is switched off. */
 const isHidden = (key: string, options: AccessOptions): boolean =>

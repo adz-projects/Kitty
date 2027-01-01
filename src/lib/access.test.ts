@@ -3,6 +3,7 @@ import {
   accessAt,
   afterTrustChange,
   choices,
+  googleAccountsOff,
   levelOf,
   sameAccess,
   strictCount,
@@ -37,6 +38,32 @@ const options: AccessOptions = {
   google_unknown: false,
   engine_outdated: false,
 };
+
+describe('googleAccountsOff', () => {
+  const account = (id: string) => ({ id, name: id, email: '' });
+  const two = { ...options, google_accounts: [account('a'), account('b')] };
+  const on = (...ids: string[]): AccessPolicy => ({
+    levels: Object.fromEntries(ids.map((id) => [`google_account:${id}`, 'on' as const])),
+    servers: {},
+  });
+
+  it('is so once no account is on', () => {
+    expect(googleAccountsOff(two, on())).toBe(true);
+    expect(googleAccountsOff(two, on('b'))).toBe(false);
+  });
+
+  it('follows the provider for a setup that says nothing, or is stricter', () => {
+    expect(googleAccountsOff(two, on(), on('a'))).toBe(false);
+    expect(googleAccountsOff(two, on(), on())).toBe(true);
+    const off: AccessPolicy = { levels: { 'google_account:a': 'off' }, servers: {} };
+    expect(googleAccountsOff(two, off, on('a'))).toBe(true);
+  });
+
+  it('is not claimed without accounts, or when they are unknown', () => {
+    expect(googleAccountsOff(options, on())).toBe(false);
+    expect(googleAccountsOff({ ...two, google_unknown: true }, on())).toBe(false);
+  });
+});
 
 describe('levels', () => {
   it('reads a capability, a named server, and any other server', () => {

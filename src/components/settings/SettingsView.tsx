@@ -96,11 +96,11 @@ export function SettingsView() {
   const [highlight, setHighlight] = useState<string | null>(routedHighlight);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const navRef = useRef<HTMLElement>(null);
-  // Android: forms open as screens under the tabs (`FormScreen`).
+  // Where forms open over the page, leaving the nav in reach (`FormScreen`).
   const [screens, setScreens] = useState<HTMLElement | null>(null);
   const [dialogs, setDialogs] = useState<HTMLElement | null>(null);
   const layers = useMemo(
-    () => (screens && dialogs ? { screens, dialogs } : null),
+    () => (screens && dialogs ? { screens, dialogs, desktop: !isAndroid() } : null),
     [screens, dialogs]
   );
   const [navFade, setNavFade] = useState<'none' | 'left' | 'right' | 'both'>('none');
@@ -226,12 +226,8 @@ export function SettingsView() {
           {section === 'advanced' && <Advanced />}
         </main>
       </SettingsLayersContext.Provider>
-      {isAndroid() && (
-        <>
-          <div ref={setScreens} className="settings-screens" />
-          <div ref={setDialogs} />
-        </>
-      )}
+      <div ref={setScreens} className="settings-screens" />
+      <div ref={setDialogs} />
     </div>
   );
 }
