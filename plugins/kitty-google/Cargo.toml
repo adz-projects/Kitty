@@ -1,0 +1,27 @@
+[package]
+name = "kitty-google"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Signs in to Google and calls Google's own MCP servers for Gmail, Drive, Calendar, Tasks and Contacts, including their approval forms. See docs/GOOGLE_PLAN.md."
+
+# A library of its own, not a workspace member, for the same reasons as
+# kitty-tools (MSRV, profile and feature isolation).
+# `examples/trial.rs` tries it out against a real account.
+
+[dependencies]
+base64 = "0.22"
+rand = "0.8"
+# As in the engine: rustls, and none of reqwest's default features.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+chrono = "0.4"
+# The trial keeps its sign-in in the Windows Credential Manager.
+keyring = { version = "3", features = ["windows-native"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
