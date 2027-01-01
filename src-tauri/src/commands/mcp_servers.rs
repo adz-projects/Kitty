@@ -47,14 +47,14 @@ pub struct AccessServer {
 
 #[tauri::command]
 pub async fn get_access_options(app: tauri::AppHandle) -> Result<AccessOptions, String> {
-    let servers = match ensure_client(&app) {
-        Ok(client) => mcp::list_servers(&client).await.ok(),
-        Err(_) => None,
+    let servers = async {
+        match ensure_client(&app) {
+            Ok(client) => mcp::list_servers(&client).await.ok(),
+            Err(_) => None,
+        }
     };
-    let google = super::google_overview(app.clone())
-        .await
-        .ok()
-        .filter(|g| g.enabled);
+    let (servers, google) = tokio::join!(servers, super::google_overview(app.clone()));
+    let google = google.ok().filter(|g| g.enabled);
     Ok(AccessOptions {
         groups: access::GROUPS
             .iter()

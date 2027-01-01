@@ -1,4 +1,4 @@
-import type { AccessLevel } from './types';
+import type { AccessLevel, AccessPolicy } from './types';
 
 /** One Google service on an account (`GET /api/google/accounts`). */
 export interface GoogleService {
@@ -65,6 +65,8 @@ export interface GoogleCard {
   question?: string;
   allow?: string;
   deny?: string;
+  /** It takes something away: say so in the button's colour. */
+  danger?: boolean;
 }
 
 export const GOOGLE_SERVICES: { id: string; label: string }[] = [
@@ -102,6 +104,36 @@ export function accountAccess(account: GoogleAccount): string {
     : 'Read and write';
 }
 
+/** Why the sign-in cannot start yet, or `null` when it can. Pure. */
+export function signInBlocked(form: {
+  name: string;
+  services: string[];
+  needsFile: boolean;
+}): string | null {
+  if (form.needsFile) return 'Choose the file you downloaded from Google first.';
+  if (form.name.trim() === '') return 'Give the account a name.';
+  if (form.services.length === 0) return 'Choose at least one service.';
+  return null;
+}
+
+/** Whether anything in `services` can be changed at all: contacts cannot.
+    Pure. */
+export const canChangeAny = (services: string[]): boolean => services.some((s) => s !== 'contacts');
+
+/** The providers whose models may use an account, by name. Pure. */
+export const usedBy = (
+  accountId: string,
+  providers: { name: string; access?: AccessPolicy | null }[]
+): string[] =>
+  providers.filter((p) => p.access?.levels[accountKey(accountId)] === 'on').map((p) => p.name);
+
+/** Whether a provider's models may read any Google service. Switching an
+    account on for one where they may not does nothing. Pure. */
+export const readsAnyService = (access: AccessPolicy | null | undefined): boolean =>
+  Object.entries(access?.levels ?? {}).some(
+    ([id, level]) => /^google_[a-z]+_read$/.test(id) && level !== 'off'
+  );
+
 /** What a chat may use, for its menu. Pure. */
 export const googleSummary = (accounts: GoogleChatAccount[]): string => {
   const on = accounts.filter((a) => a.on);
@@ -136,11 +168,19 @@ export const startingUse = (
   );
 
 /** A remembered answer for a Google service (`google:<account>:<service>_read`)
-    in words, or `null` when the rule is not one. Pure. */
-export function googleRule(toolName: string, accounts: Record<string, string>): string | null {
+    in words, or `null` when the rule is not one. `accounts` is `null` while
+    their names are not known. Pure. */
+export function googleRule(
+  toolName: string,
+  accounts: Record<string, string> | null
+): { title: string; scope: string } | null {
   const [kind, account, what] = toolName.split(':');
   if (kind !== 'google' || !account || !what) return null;
   const service = serviceLabel(what.replace(/_(read|write)$/, ''));
   const verb = what.endsWith('_write') ? 'private changes to' : 'reading';
-  return `${verb} ${service} in ${accounts[account] ?? 'an account you disconnected'}`;
+  const where = accounts
+    ? (accounts[account] ?? 'an account you disconnected')
+    : 'one of your accounts';
+  const title = service.startsWith('Google') ? service : `Google: ${service}`;
+  return { title, scope: `${verb} ${service} in ${where}` };
 }

@@ -59,16 +59,23 @@ pub fn notice(work: &[Work]) -> Option<Notice> {
                 },
             })
         }
-        many => Some(Notice {
-            title: format!("Kitty is working in {} chats", many.len()),
-            text: many
-                .iter()
-                .filter_map(|w| w.title.as_deref())
-                .collect::<Vec<_>>()
-                .join(", "),
-            stop_label: "Stop all",
-            session_id: None,
-        }),
+        many => {
+            // A sign-in is no chat; its own title says what it is.
+            let chats = many.iter().filter(|w| w.stop != Stop::GoogleSignIn);
+            Some(Notice {
+                title: match chats.count() {
+                    0 | 1 => "Kitty is working…".to_string(),
+                    n => format!("Kitty is working in {n} chats"),
+                },
+                text: many
+                    .iter()
+                    .filter_map(|w| w.title.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                stop_label: "Stop all",
+                session_id: None,
+            })
+        }
     }
 }
 
@@ -196,6 +203,14 @@ mod tests {
         assert_eq!(two.text, "Trip, Tax");
         assert_eq!(two.stop_label, "Stop all");
         assert_eq!(two.session_id, None);
+        let sign_in = Work {
+            key: "google-sign-in:1".into(),
+            stop: Stop::GoogleSignIn,
+            title: Some("Connecting Google".into()),
+        };
+        let mixed = notice(&[chat("a", Some("Trip")), sign_in]).unwrap();
+        assert_eq!(mixed.title, "Kitty is working…");
+        assert_eq!(mixed.text, "Trip, Connecting Google");
     }
 
     #[test]

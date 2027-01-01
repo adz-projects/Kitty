@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { needsHandoffGate, rememberedChoice, type HandoffChoice } from '@/lib/handoff';
 import { TrustIcon } from '@/lib/provider_trust';
@@ -25,6 +25,9 @@ export function useBranchToProvider(onDone?: () => void) {
   const [gateFor, setGateFor] = useState<{ target: ProviderView; google: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // At once, where `busy` is known only to the next render: a double click
+  // must not make two chats.
+  const starting = useRef(false);
 
   const run = async (target: ProviderView, choice: HandoffChoice) => {
     const { sessionId, cwd, title } = useChatStore.getState();
@@ -52,6 +55,18 @@ export function useBranchToProvider(onDone?: () => void) {
   };
 
   const start = async (target: ProviderView, current: ProviderView | undefined) => {
+    if (starting.current || busy) return;
+    starting.current = true;
+    setBusy(true);
+    try {
+      await choose(target, current);
+    } finally {
+      starting.current = false;
+      setBusy(false);
+    }
+  };
+
+  const choose = async (target: ProviderView, current: ProviderView | undefined) => {
     setError(null);
     const { sessionId } = useChatStore.getState();
     let google = false;
@@ -115,8 +130,8 @@ export function HandoffGateDialog({
       <p style={{ margin: 0 }}>
         {google ? (
           <>
-            This chat holds things from your Google account that{' '}
-            <strong>{target.info.provider_name}</strong> may not read.
+            This chat holds things from Google that <strong>{target.name}</strong> (
+            {target.info.provider_name}) may not read.
           </>
         ) : (
           <>

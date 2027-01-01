@@ -472,8 +472,11 @@ fn bring_to_attention(app: &AppHandle, pending: &PendingApproval) {
         // notification does not say it.
         pending.card.is_none().then_some(pending.action_id.as_str()),
     );
+    // Only a notification with buttons can be answered from there.
     #[cfg(target_os = "android")]
-    ensure_approval_action_watcher(app);
+    if pending.card.is_none() {
+        ensure_approval_action_watcher(app);
+    }
     #[cfg(desktop)]
     if !crate::windows::any_kitty_window_visible(app) {
         let app2 = app.clone();

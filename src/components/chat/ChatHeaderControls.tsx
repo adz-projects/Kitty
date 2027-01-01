@@ -2,6 +2,7 @@ import { ProviderBadge } from './ProviderBadge';
 import { EffortPicker } from './EffortPicker';
 import { ChatHeaderMenu } from './ChatHeaderMenu';
 import { FullAccessBadge } from './FullAccess';
+import { GoogleAccountsBadge } from './GoogleAccounts';
 
 /** The per-session controls that belong to the conversation rather than to the
     window: the provider (model) picker, reasoning effort, and the overflow
@@ -19,6 +20,7 @@ export function ChatHeaderControls({ menu = true }: { menu?: boolean } = {}) {
       <ProviderBadge />
       <EffortPicker />
       <FullAccessBadge />
+      <GoogleAccountsBadge />
       {/* The overflow menu: incognito on both platforms, and on Android the
           chat's allowed folders too (#79). */}
       {menu && <ChatHeaderMenu />}

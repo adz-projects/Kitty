@@ -14,6 +14,7 @@ import { ApprovalPrompt } from './ApprovalPrompt';
 import { isAndroid } from '@/lib/platform';
 import { mayUseFolders, useAccessStore } from '@/stores/accessStore';
 import { useSessionAccessSync } from './FullAccess';
+import { useGoogleChatSync } from './GoogleAccounts';
 import { FindBar } from './FindBar';
 import { SubagentChip } from './SubagentChip';
 import { ChatHeaderControls } from './ChatHeaderControls';
@@ -136,6 +137,7 @@ export function ChatView({ headerSlot }: { headerSlot?: HTMLElement | null } = {
   }, [addDroppedPaths]);
 
   useSessionAccessSync();
+  useGoogleChatSync();
   const canSetFolder = useAccessStore((s) => mayUseFolders(s, sessionId));
   const folder = cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : null;
   const placeHeader = (header: ReactElement) =>

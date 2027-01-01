@@ -1,12 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { isAndroid } from '@/lib/platform';
 import { Dialog } from '@/components/shared/Dialog';
 import {
+  canChangeAny,
   GOOGLE_PHONE_REDIRECT,
   GOOGLE_SERVICES,
   googleSetupPage,
   serviceLabel,
+  signInBlocked,
   type GoogleAccount,
   type GoogleProblem,
 } from '@/lib/google';
@@ -21,8 +23,9 @@ export function GoogleSignInDialog({
   /** `null` for a new one. */
   account: GoogleAccount | null;
   suggestedName?: string;
-  /** With the account's id once it is connected. */
-  onClose: (connected: string | null) => void;
+  /** With the account's id once it is connected, and what did not answer if
+      that is known by then. */
+  onClose: (connected: string | null, problems?: GoogleProblem[]) => void;
 }) {
   const phone = isAndroid();
   const [name, setName] = useState(account?.name ?? suggestedName);
@@ -35,8 +38,24 @@ export function GoogleSignInDialog({
   const [newClient, setNewClient] = useState(account === null);
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState('');
-  const [done, setDone] = useState<{ id: string; problems: GoogleProblem[] } | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  /** `null` while the services are being asked. */
+  const [problems, setProblems] = useState<GoogleProblem[] | null>(null);
+  const [checkError, setCheckError] = useState('');
   const [fileDeleted, setFileDeleted] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const cancelled = useRef(false);
+  const inBrowser = useRef(false);
+  const writes = canWrite && canChangeAny(services);
+
+  // Leaving Settings is a cancel too.
+  useEffect(
+    () => () => {
+      if (inBrowser.current) void ipc.googleCancelSignIn().catch(() => {});
+    },
+    []
+  );
 
   const attempt = async (what: () => Promise<void>) => {
     setError('');
@@ -53,39 +72,61 @@ export function GoogleSignInDialog({
       if (picked) setFile(picked);
     });
 
-  const signIn = () =>
-    attempt(async () => {
-      setWaiting(true);
-      try {
-        const connected = await ipc.googleSignIn({
-          account: account?.id ?? null,
-          name: name.trim(),
-          services,
-          can_write: canWrite,
-          all_files: canWrite && allFiles && services.includes('drive'),
-          use_client_file: newClient,
-        });
-        setDone({ id: connected.account, problems: connected.problems });
-      } finally {
-        setWaiting(false);
-      }
-    });
+  const signIn = async () => {
+    setError('');
+    setWaiting(true);
+    inBrowser.current = true;
+    cancelled.current = false;
+    let id: string;
+    try {
+      id = await ipc.googleSignIn({
+        account: account?.id ?? null,
+        name: name.trim(),
+        services,
+        can_write: writes,
+        all_files: writes && allFiles && services.includes('drive'),
+        use_client_file: newClient,
+      });
+    } catch (e) {
+      if (cancelled.current) onClose(null);
+      else setError(String(e));
+      return;
+    } finally {
+      inBrowser.current = false;
+      setWaiting(false);
+      setCancelling(false);
+    }
+    // Also when the user cancelled a moment too late: it is connected now.
+    setDone(id);
+    try {
+      setProblems(await ipc.googleCheckAccount(id));
+    } catch (e) {
+      setCheckError(String(e));
+    }
+  };
 
   const close = () => {
-    if (waiting) void ipc.googleCancelSignIn().catch(() => {});
-    onClose(done?.id ?? null);
+    if (!waiting) return onClose(done, problems ?? undefined);
+    // `signIn` closes this once it hears that the wait is over.
+    cancelled.current = true;
+    setCancelling(true);
+    ipc.googleCancelSignIn().catch(() => onClose(null));
   };
 
   if (done) {
     return (
       <Dialog title="Connected" onClose={close}>
-        {done.problems.length === 0 ? (
+        {checkError ? (
+          <p>The account is connected. Its services could not be checked: {checkError}</p>
+        ) : problems === null ? (
+          <p role="status">The account is connected. Checking that its services answer…</p>
+        ) : problems.length === 0 ? (
           <p>Every service you chose answers.</p>
         ) : (
           <>
             <p>The account is connected, but these do not answer yet:</p>
             <ul>
-              {done.problems.map((p) => (
+              {problems.map((p) => (
                 <li key={p.service}>
                   <strong>{serviceLabel(p.service)}</strong>: {p.message}
                 </li>
@@ -130,13 +171,12 @@ export function GoogleSignInDialog({
     );
   }
 
-  const ready = name.trim() !== '' && services.length > 0 && (!newClient || file !== null);
+  const blocked = signInBlocked({ name, services, needsFile: newClient && file === null });
   const step = (n: number, text: string) => (newClient ? `${n}. ${text}` : text);
   return (
     <Dialog
       title={account ? `Access to “${account.name}”` : 'Add a Google account'}
       onClose={close}
-      className="google-dialog"
     >
       {newClient && (
         <>
@@ -150,7 +190,19 @@ export function GoogleSignInDialog({
             {phone && (
               <p className="muted">
                 Where it asks for an authorized redirect URI, enter exactly{' '}
-                <code>{GOOGLE_PHONE_REDIRECT}</code> before you continue.
+                <code>{GOOGLE_PHONE_REDIRECT}</code> before you continue.{' '}
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() =>
+                    void attempt(async () => {
+                      await navigator.clipboard.writeText(GOOGLE_PHONE_REDIRECT);
+                      setCopied(true);
+                    })
+                  }
+                >
+                  {copied ? 'Copied' : 'Copy'}
+                </button>
               </p>
             )}
             <button
@@ -179,6 +231,7 @@ export function GoogleSignInDialog({
           <input
             value={name}
             maxLength={60}
+            placeholder="e.g. Personal or Work"
             disabled={waiting}
             onChange={(e) => setName(e.target.value)}
           />
@@ -202,29 +255,31 @@ export function GoogleSignInDialog({
             </label>
           ))}
         </div>
-        <div className="google-services" role="radiogroup" aria-label="What Kitty may do there">
-          <label className="check">
-            <input
-              type="radio"
-              name="google-write"
-              disabled={waiting}
-              checked={!canWrite}
-              onChange={() => setCanWrite(false)}
-            />
-            <span>Read only</span>
-          </label>
-          <label className="check">
-            <input
-              type="radio"
-              name="google-write"
-              disabled={waiting}
-              checked={canWrite}
-              onChange={() => setCanWrite(true)}
-            />
-            <span>Read and write</span>
-          </label>
-        </div>
-        {canWrite && services.includes('drive') && (
+        {canChangeAny(services) && (
+          <div className="google-services" role="radiogroup" aria-label="What Kitty may do there">
+            <label className="check">
+              <input
+                type="radio"
+                name="google-write"
+                disabled={waiting}
+                checked={!canWrite}
+                onChange={() => setCanWrite(false)}
+              />
+              <span>Read only</span>
+            </label>
+            <label className="check">
+              <input
+                type="radio"
+                name="google-write"
+                disabled={waiting}
+                checked={canWrite}
+                onChange={() => setCanWrite(true)}
+              />
+              <span>Read and write</span>
+            </label>
+          </div>
+        )}
+        {writes && services.includes('drive') && (
           <label className="check">
             <input
               type="checkbox"
@@ -239,7 +294,7 @@ export function GoogleSignInDialog({
           </label>
         )}
         <p className="muted">
-          {canWrite
+          {writes
             ? 'With this, models you allow can draft and send email, and save files, events and tasks. Sending, inviting, sharing and deleting ask you each time.'
             : 'Kitty asks Google for permission to read these, not to change anything.'}{' '}
           {account && 'Any change here needs a new sign-in. '}
@@ -256,6 +311,16 @@ export function GoogleSignInDialog({
           Use a new key from Google
         </button>
       )}
+      {account && newClient && (
+        <button
+          type="button"
+          className="link"
+          disabled={waiting}
+          onClick={() => setNewClient(false)}
+        >
+          Keep the key this account has
+        </button>
+      )}
       {error && (
         <div className="chat-error" role="alert">
           {error}
@@ -263,12 +328,27 @@ export function GoogleSignInDialog({
       )}
       {waiting && (
         <p className="muted" role="status">
-          Waiting for you to finish in the browser…
+          Waiting for you to finish in the browser…{' '}
+          <button
+            type="button"
+            className="link"
+            disabled={cancelling}
+            onClick={() => void attempt(ipc.googleReopenSignIn)}
+          >
+            Open Google&apos;s page again
+          </button>
         </p>
       )}
+      {!waiting && blocked && <p className="muted">{blocked}</p>}
       <div className="modal-actions">
-        <button onClick={close}>Cancel</button>
-        <button className="primary" disabled={!ready || waiting} onClick={() => void signIn()}>
+        <button onClick={close} disabled={cancelling}>
+          {cancelling ? 'Cancelling…' : 'Cancel'}
+        </button>
+        <button
+          className="primary"
+          disabled={blocked !== null || waiting}
+          onClick={() => void signIn()}
+        >
           {waiting ? 'Waiting…' : 'Sign in with Google'}
         </button>
       </div>

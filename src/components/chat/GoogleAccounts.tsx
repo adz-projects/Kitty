@@ -1,8 +1,45 @@
 import { useEffect, useState } from 'react';
-import { ipc } from '@/lib/ipc';
+import { ipc, onConfigChanged } from '@/lib/ipc';
 import { chatAccountsChoice, googleSummary, type GoogleChatAccount } from '@/lib/google';
 import { Dialog } from '@/components/shared/Dialog';
 import { useChatStore } from '@/stores/chatStore';
+import { useGoogleChatStore } from '@/stores/googleChatStore';
+
+const NONE: GoogleChatAccount[] = [];
+
+/** The open chat's accounts: none while it has no id, or they are not known. */
+const useChatAccounts = () => {
+  const sessionId = useChatStore((s) => s.sessionId);
+  return useGoogleChatStore((s) => (sessionId && s.bySession[sessionId]) || NONE);
+};
+
+/** Keep the open chat's accounts current: read when the chat or its provider
+    changes, and when a provider or Google itself is set up differently. */
+export function useGoogleChatSync() {
+  const sessionId = useChatStore((s) => s.sessionId);
+  const providerId = useChatStore((s) => s.sessionProviderId);
+  const refresh = useGoogleChatStore((s) => s.refresh);
+  useEffect(() => {
+    if (!sessionId) return;
+    void refresh(sessionId);
+    const config = onConfigChanged(() => void refresh(sessionId));
+    return () => void config.then((off) => off());
+  }, [sessionId, providerId, refresh]);
+}
+
+/** Says, beside the model's name, that a chat is kept from some accounts. */
+export function GoogleAccountsBadge() {
+  const accounts = useChatAccounts();
+  if (accounts.every((a) => a.on)) return null;
+  return (
+    <span
+      className="status-badge"
+      title="This chat uses only some of your Google accounts. Change it in the ⋯ menu."
+    >
+      Google: {googleSummary(accounts)}
+    </span>
+  );
+}
 
 /** The ⋯ menu's line for the Google accounts this chat may use. Shown only
     when its provider may use one. */
@@ -11,21 +48,7 @@ export function GoogleAccountsItem({
 }: {
   onOpen: (accounts: GoogleChatAccount[]) => void;
 }) {
-  const sessionId = useChatStore((s) => s.sessionId);
-  const [accounts, setAccounts] = useState<GoogleChatAccount[]>([]);
-  useEffect(() => {
-    if (!sessionId) return;
-    let live = true;
-    ipc
-      .googleChatAccounts(sessionId)
-      .then((all) => live && setAccounts(all))
-      .catch(() => {
-        /* Not known: nothing to offer, and the engine keeps to the limits. */
-      });
-    return () => {
-      live = false;
-    };
-  }, [sessionId]);
+  const accounts = useChatAccounts();
   if (accounts.length === 0) return null;
   return (
     <button
@@ -57,6 +80,7 @@ export function GoogleAccountsDialog({
     setError('');
     try {
       await ipc.setGoogleChatAccounts(sessionId, chatAccountsChoice(chosen));
+      await useGoogleChatStore.getState().refresh(sessionId);
       onClose();
     } catch (e) {
       setError(`Could not change this chat: ${String(e)}`);

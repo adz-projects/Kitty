@@ -734,10 +734,14 @@ export const ipc = {
   /** Let the user pick the client file from Google; its name, never its text. */
   googlePickClientFile: () => invoke<string | null>('google_pick_client_file'),
   googleDeleteClientFile: () => invoke<void>('google_delete_client_file'),
-  /** Opens Google's page in the browser and resolves once the user is done. */
-  googleSignIn: (request: GoogleSignIn) =>
-    invoke<{ account: string; problems: GoogleProblem[] }>('google_sign_in', { request }),
+  /** Opens Google's page in the browser and resolves with the account's id
+      once the user is done. */
+  googleSignIn: (request: GoogleSignIn) => invoke<string>('google_sign_in', { request }),
+  /** Google's page for the sign-in under way, once more. */
+  googleReopenSignIn: () => invoke<void>('google_reopen_sign_in'),
   googleCancelSignIn: () => invoke<void>('google_cancel_sign_in'),
+  googleRenameAccount: (id: string, name: string) =>
+    invoke<void>('google_rename_account', { id, name }),
   googleCheckAccount: (id: string) => invoke<GoogleProblem[]>('google_check_account', { id }),
   /** `false` when Google did not confirm that Kitty's access ended. */
   googleRemoveAccount: (id: string) => invoke<boolean>('google_remove_account', { id }),

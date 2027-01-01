@@ -297,7 +297,12 @@ pub fn only_stricter(own: AccessPolicy, provider: Option<&AccessPolicy>) -> Opti
         levels: own
             .levels
             .into_iter()
-            .filter(|(id, l)| below(*l, provider.level(id)))
+            // A Google level the provider does not name is off there, and
+            // nothing is below that.
+            .filter(|(id, l)| match id.starts_with(GOOGLE) {
+                true => *l < provider.google(id),
+                false => below(*l, provider.level(id)),
+            })
             .collect(),
         servers: own
             .servers
@@ -585,6 +590,12 @@ mod tests {
         let card = for_card(&p, Some(&kept)).unwrap();
         assert_eq!(card.google(MAIL), Level::Ask);
         assert_eq!(card.google(&account), Level::Off);
+        // Off is not stricter than what the provider does not name.
+        let other = AccessPolicy {
+            levels: [(format!("{GOOGLE_ACCOUNT}a2"), Level::Off)].into(),
+            ..Default::default()
+        };
+        assert_eq!(only_stricter(other, p.access.as_ref()), None);
 
         forget_google_account(&mut cfg, "a1");
         assert_eq!(level(&cfg, 0, &account), Level::Off);

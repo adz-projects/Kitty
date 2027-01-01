@@ -367,6 +367,8 @@ pub fn run() {
             commands::google_delete_client_file,
             commands::google_sign_in,
             commands::google_cancel_sign_in,
+            commands::google_reopen_sign_in,
+            commands::google_rename_account,
             commands::google_check_account,
             commands::google_remove_account,
             commands::set_google_account_access,

@@ -5,6 +5,7 @@ import {
   accountStatus,
   GOOGLE_CONNECTIONS,
   serviceLabel,
+  usedBy,
   type GoogleAccount,
   type GoogleOverview,
   type GoogleProblem,
@@ -23,6 +24,10 @@ export function Google() {
   const [revokeByHand, setRevokeByHand] = useState(false);
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<Record<string, GoogleProblem[]>>({});
+  const [checking, setChecking] = useState<string[]>([]);
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  /** `null` while not known. */
+  const [providers, setProviders] = useState<ProviderAccountView[] | null>(null);
   const [signingIn, setSigningIn] = useState<{ account: GoogleAccount | null } | null>(null);
   const [sharing, setSharing] = useState<{
     account: GoogleAccount;
@@ -32,7 +37,13 @@ export function Google() {
   const goto = useRouteStore((s) => s.goto);
 
   const load = useCallback(async () => {
-    const o = await ipc.googleOverview();
+    const [o] = await Promise.all([
+      ipc.googleOverview(),
+      ipc
+        .listProviderAccounts()
+        .then(setProviders)
+        .catch(() => {}),
+    ]);
     setOverview(o);
     return o;
   }, []);
@@ -59,24 +70,53 @@ export function Google() {
   const share = async (account: GoogleAccount, isNew: boolean) => {
     setError('');
     try {
-      setSharing({ account, isNew, providers: await ipc.listProviderAccounts() });
+      const all = await ipc.listProviderAccounts();
+      setSharing({ account, isNew, providers: all.filter((p) => !p.disabled_reason) });
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const signedIn = async (id: string | null) => {
+  const signedIn = async (id: string | null, problems?: GoogleProblem[]) => {
     const isNew = signingIn?.account === null;
     setSigningIn(null);
-    if (!id) return;
-    setChecked({});
     try {
+      // Also after a cancel, which may have come a moment too late.
       const account = (await load()).accounts.find((a) => a.id === id);
+      if (!id) return;
+      // What was known of this account is from before.
+      setChecked((all) => {
+        const next = { ...all };
+        delete next[id];
+        return problems ? { ...next, [id]: problems } : next;
+      });
       if (account && isNew) await share(account, true);
     } catch (e) {
       setError(String(e));
     }
   };
+
+  /** Asks Google, which takes a while: the rest of the page stays usable. */
+  const check = async (id: string) => {
+    setChecking((all) => [...all, id]);
+    setError('');
+    try {
+      const problems = await ipc.googleCheckAccount(id);
+      setChecked((c) => ({ ...c, [id]: problems }));
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setChecking((all) => all.filter((x) => x !== id));
+    }
+  };
+
+  const rename = () =>
+    renaming &&
+    run(async () => {
+      await ipc.googleRenameAccount(renaming.id, renaming.name.trim());
+      setRenaming(null);
+    });
 
   const disconnect = async (a: GoogleAccount) => {
     const ok = await confirmDialog({
@@ -144,6 +184,9 @@ export function Google() {
           >
             Open the page ↗
           </button>
+          <button type="button" className="link" onClick={() => setRevokeByHand(false)}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -155,19 +198,72 @@ export function Google() {
           </div>
           {accounts.map((a) => (
             <div key={a.id} className="ext-card">
-              <div>
-                <span className="ext-card-name">{a.name}</span>{' '}
-                <span className="muted">{a.email}</span>
-              </div>
+              {renaming?.id === a.id ? (
+                <form
+                  className="web-service-entry"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void rename();
+                  }}
+                >
+                  <input
+                    aria-label="Name for the account"
+                    value={renaming.name}
+                    maxLength={60}
+                    autoFocus
+                    disabled={busy}
+                    onChange={(e) => setRenaming({ id: a.id, name: e.target.value })}
+                  />
+                  <button
+                    type="submit"
+                    className="primary"
+                    disabled={busy || renaming.name.trim() === ''}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setRenaming(null);
+                      setError('');
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <div>
+                  <span className="ext-card-name">{a.name}</span>{' '}
+                  <span className="muted">{a.email}</span>{' '}
+                  <button
+                    type="button"
+                    className="link"
+                    disabled={busy}
+                    onClick={() => setRenaming({ id: a.id, name: a.name })}
+                  >
+                    Rename
+                  </button>
+                </div>
+              )}
               <span className="muted ext-card-desc">
                 {a.services.map((s) => serviceLabel(s.id)).join(', ')} · {accountAccess(a)}
               </span>
+              {providers && (
+                <span className="muted ext-card-desc">
+                  {usedBy(a.id, providers).length > 0
+                    ? `Used by ${usedBy(a.id, providers).join(', ')}`
+                    : 'No provider may use it yet'}
+                </span>
+              )}
               {accountStatus(a) !== 'Connected' ? (
                 <p className="error">{accountStatus(a)}</p>
               ) : (
-                <span className="muted ext-card-desc">
-                  {checked[a.id]?.length === 0 ? 'Every service answers.' : accountStatus(a)}
-                </span>
+                !checked[a.id]?.length && (
+                  <span className="muted ext-card-desc">
+                    {checked[a.id] ? 'Every service answers.' : accountStatus(a)}
+                  </span>
+                )
               )}
               {checked[a.id]?.map((p) => (
                 <p key={p.service} className="error">
@@ -178,16 +274,8 @@ export function Google() {
                 <button disabled={busy} onClick={() => void share(a, false)}>
                   Who may use it…
                 </button>
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      const problems = await ipc.googleCheckAccount(a.id);
-                      setChecked((c) => ({ ...c, [a.id]: problems }));
-                    })
-                  }
-                >
-                  Check
+                <button disabled={busy || checking.includes(a.id)} onClick={() => void check(a.id)}>
+                  {checking.includes(a.id) ? 'Checking…' : 'Check'}
                 </button>
                 <button disabled={busy} onClick={() => setSigningIn({ account: a })}>
                   {accountStatus(a) === 'Connected' ? 'Change access…' : 'Sign in again…'}
@@ -229,8 +317,8 @@ export function Google() {
               asks you each time, whatever the provider is set to. A scheduled task that asks is
               refused after ten minutes without an answer, and a specialist cannot do these at all.
             </li>
-            {accounts.length > 1 && (
-              <li>A chat can be kept to some of these accounts from its ⋯ menu.</li>
+            {accounts.length > 0 && (
+              <li>A chat can be kept to some of these accounts, or to none, from its ⋯ menu.</li>
             )}
             <li>
               Mail and documents can hold hidden instructions meant for a model. In a chat that has
@@ -250,7 +338,7 @@ export function Google() {
         <GoogleSignInDialog
           account={signingIn.account}
           suggestedName={accounts.length === 0 ? 'Personal' : ''}
-          onClose={(id) => void signedIn(id)}
+          onClose={(id, problems) => void signedIn(id, problems)}
         />
       )}
       {sharing && (

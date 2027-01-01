@@ -930,21 +930,23 @@ export function ProviderForm({
               </label>
             )}
             {accessOptions && <EngineOutdatedNote options={accessOptions} />}
-            {access && suggested && !sameAccess(access, suggested) && (
-              <div className="form-note">
-                <span className="muted">
-                  The permissions below differ from what Kitty suggests for{' '}
-                  {trusted ? 'a trusted' : 'an untrusted'} provider.
-                </span>
-                <button
-                  type="button"
-                  className="link"
-                  onClick={() => chooseAccess(withAccountsOf(suggested, access))}
-                >
-                  Use the suggested ones
-                </button>
-              </div>
-            )}
+            {access &&
+              suggested &&
+              !sameAccess(access, suggested, !!accessOptions?.google_accounts) && (
+                <div className="form-note">
+                  <span className="muted">
+                    The permissions below differ from what Kitty suggests for{' '}
+                    {trusted ? 'a trusted' : 'an untrusted'} provider.
+                  </span>
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => chooseAccess(withAccountsOf(suggested, access))}
+                  >
+                    Use the suggested ones
+                  </button>
+                </div>
+              )}
           </FormSection>
 
           {accessOptions && access && (

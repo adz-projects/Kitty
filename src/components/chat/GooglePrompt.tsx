@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { GoogleCard } from '@/lib/google';
@@ -31,7 +31,8 @@ const PLUGINS = [remarkGfm];
 
 /** A model wants to change something in the user's Google account. Either
     Kitty asks, with what will change, or Google does, in its own words and
-    with its own two answers. Nothing happens until the user presses one. */
+    with its own two answers. Nothing happens until the user presses one;
+    "Change…" sends their words back instead, and nothing is done either. */
 export function GooglePrompt({
   approval,
   card,
@@ -43,6 +44,8 @@ export function GooglePrompt({
 }) {
   const answer = useApprovalStore((s) => s.answer);
   const busy = useApprovalStore((s) => s.answering.includes(approval.action_id));
+  const [changing, setChanging] = useState(false);
+  const [notes, setNotes] = useState('');
   const google = card.by === 'google';
   // As on every approval: Enter never answers, a focused button does on Space.
   const noEnter = (e: React.KeyboardEvent) => {
@@ -89,29 +92,60 @@ export function GooglePrompt({
           task carries on without it.
         </p>
       )}
-      <div className="actions">
-        <button
-          className="primary"
-          disabled={busy}
-          onKeyDown={noEnter}
-          onClick={() => pick('allow')}
-        >
-          {(google && card.allow) || 'Allow once'}
-        </button>
-        {approval.can_always_allow !== false && (
+      {changing ? (
+        <>
+          <label className="proposal-notes">
+            <span className="muted">What should change?</span>
+            <textarea
+              value={notes}
+              rows={3}
+              autoFocus
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. make it shorter, and send it to Ana only"
+            />
+          </label>
+          <div className="actions">
+            <button
+              className="primary"
+              disabled={busy || notes.trim() === ''}
+              onKeyDown={noEnter}
+              onClick={() => void answer(approval.action_id, 'revise', notes.trim())}
+            >
+              Ask for the change
+            </button>
+            <button disabled={busy} onKeyDown={noEnter} onClick={() => setChanging(false)}>
+              Back
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="actions">
           <button
+            className={card.danger ? 'danger' : 'primary'}
             disabled={busy}
             onKeyDown={noEnter}
-            onClick={() => pick('always_allow')}
-            title="Stop asking for changes only you can see. You can revoke it in Settings → Tool permissions."
+            onClick={() => pick('allow')}
           >
-            Always allow {approval.always_scope.label}
+            {(google && card.allow) || 'Allow once'}
           </button>
-        )}
-        <button disabled={busy} onKeyDown={noEnter} onClick={() => pick('reject')}>
-          {(google && card.deny) || 'Don’t allow'}
-        </button>
-      </div>
+          {approval.can_always_allow !== false && (
+            <button
+              disabled={busy}
+              onKeyDown={noEnter}
+              onClick={() => pick('always_allow')}
+              title="Stop asking for changes only you can see. You can revoke it in Settings → Tool permissions."
+            >
+              Always allow {approval.always_scope.label}
+            </button>
+          )}
+          <button disabled={busy} onKeyDown={noEnter} onClick={() => setChanging(true)}>
+            Change…
+          </button>
+          <button disabled={busy} onKeyDown={noEnter} onClick={() => pick('reject')}>
+            {(google && card.deny) || 'Don’t allow'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

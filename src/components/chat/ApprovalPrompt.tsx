@@ -37,6 +37,23 @@ export function ApprovalPrompt({
   /** Inline in its chat (card chrome) rather than inside a dialog. */
   inline?: boolean;
 }) {
+  // The dialog shows it for itself.
+  const error = useApprovalStore((s) =>
+    inline && s.errorFor === approval.action_id ? s.error : null
+  );
+  return (
+    <>
+      <PromptFor approval={approval} inline={inline} />
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
+function PromptFor({ approval, inline }: { approval: PendingApproval; inline: boolean }) {
   if (approval.tool_name === SCHEDULE_TOOL) {
     return <SchedulePrompt approval={approval} inline={inline} />;
   }
@@ -67,7 +84,9 @@ function ToolApprovalPrompt({ approval, inline }: { approval: PendingApproval; i
   const preview = previewArgs(approval.tool_args);
   // A look at Google (a change has its own card): the engine's reason names the
   // services and accounts, which the tool's name does not.
-  const google = approval.tool_name.startsWith('google_') && !!approval.warning;
+  // Any other warning is a sentence of its own.
+  const google =
+    approval.tool_name.startsWith('google_') && !!approval.warning?.startsWith('wants to ');
 
   // Approving must be deliberate: Enter never approves; a focused button
   // still activates on Space (Phase 8 a11y).

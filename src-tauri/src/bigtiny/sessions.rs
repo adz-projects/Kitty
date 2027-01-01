@@ -394,6 +394,22 @@ pub(crate) fn access_in(
     }
 }
 
+/// Leave Google's levels out of what limits a chat while they limit nothing:
+/// it is off, or the chat's provider may use no account. The accounts'
+/// switches always, since full access does not lift one.
+fn drop_idle_google(policy: &mut bigtiny2_protocol::AccessPolicy, enabled: bool) {
+    use bigtiny2_protocol::access::{GOOGLE, GOOGLE_ACCOUNT};
+    use bigtiny2_protocol::Level;
+    let used = enabled
+        && policy
+            .levels
+            .iter()
+            .any(|(id, l)| id.starts_with(GOOGLE_ACCOUNT) && *l != Level::Off);
+    policy
+        .levels
+        .retain(|id, _| !id.starts_with(GOOGLE_ACCOUNT) && (used || !id.starts_with(GOOGLE)));
+}
+
 /// What limits a chat: its own card's permissions (the default card's while
 /// it has none), and whether the user lifted them for it. `None` is a chat not
 /// started yet, which will be on the default card.
@@ -405,14 +421,9 @@ pub async fn access(app: &AppHandle, session_id: Option<&str>) -> SessionAccess 
     };
     let mut policy = card_policy(app, meta["provider"].as_str());
     if let Some(policy) = &mut policy {
-        // An account is not lifted by full access, and nothing of Google
-        // limits a chat while it is off.
         let google = app.state::<crate::state::AppState>();
         let google = google.config.lock().unwrap().google_enabled;
-        policy.levels.retain(|id, _| {
-            use bigtiny2_protocol::access::{GOOGLE, GOOGLE_ACCOUNT};
-            !id.starts_with(GOOGLE_ACCOUNT) && (google || !id.starts_with(GOOGLE))
-        });
+        drop_idle_google(policy, google);
     }
     let has_servers = match &client {
         // Asked only when it could change the answer.
@@ -1136,6 +1147,25 @@ mod tests {
         assert!(specialists_disabled_in(
             &json!({"specialists_disabled": true})
         ));
+    }
+
+    #[test]
+    fn google_limits_a_chat_only_where_an_account_may_be_used() {
+        use bigtiny2_protocol::Level;
+        let limited = |enabled: bool, account: Option<Level>| {
+            let mut policy = crate::config::providers::access::suggested(true);
+            assert!(policy.levels.contains_key("google_gmail_write"));
+            if let Some(level) = account {
+                policy.levels.insert("google_account:a".into(), level);
+            }
+            drop_idle_google(&mut policy, enabled);
+            assert!(!policy.levels.contains_key("google_account:a"));
+            policy.levels.contains_key("google_gmail_write")
+        };
+        assert!(limited(true, Some(Level::On)));
+        assert!(!limited(true, Some(Level::Off)));
+        assert!(!limited(true, None));
+        assert!(!limited(false, Some(Level::On)));
     }
 
     #[test]

@@ -21,7 +21,11 @@ import { AllowedDirsList, useAllowedDirs } from './AllowedDirsList';
 export function ChatHeaderMenu() {
   const [open, setOpen] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
-  const [google, setGoogle] = useState<GoogleChatAccount[] | null>(null);
+  // With the chat it was opened for: another may be on screen by now.
+  const [google, setGoogle] = useState<{
+    sessionId: string;
+    accounts: GoogleChatAccount[];
+  } | null>(null);
   const { triggerRef, popoverRef, style } = usePopoverPosition(open, () => setOpen(false));
   const sessionId = useChatStore((s) => s.sessionId);
   const hasMessages = useChatStore((s) => s.messages.length > 0);
@@ -47,7 +51,7 @@ export function ChatHeaderMenu() {
           <GoogleAccountsItem
             onOpen={(accounts) => {
               setOpen(false);
-              setGoogle(accounts);
+              if (sessionId) setGoogle({ sessionId, accounts });
             }}
           />
           {android && (
@@ -88,10 +92,11 @@ export function ChatHeaderMenu() {
           )}
         </div>
       )}
-      {google && sessionId && (
+      {google && (
         <GoogleAccountsDialog
-          sessionId={sessionId}
-          accounts={google}
+          key={google.sessionId}
+          sessionId={google.sessionId}
+          accounts={google.accounts}
           onClose={() => setGoogle(null)}
         />
       )}

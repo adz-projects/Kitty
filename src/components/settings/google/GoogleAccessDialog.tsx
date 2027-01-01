@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Dialog } from '@/components/shared/Dialog';
 import { levelOf } from '@/lib/access';
-import { accountKey, startingUse, type GoogleAccount } from '@/lib/google';
+import { accountKey, readsAnyService, startingUse, type GoogleAccount } from '@/lib/google';
 import { TrustBadge } from '@/lib/provider_trust';
 import type { AccessLevel, ProviderAccountView } from '@/lib/types';
 import { isLocal } from '../providers/providerUtils';
@@ -51,6 +51,12 @@ export function GoogleAccessDialog({
               <small className="muted trust-note">
                 <TrustBadge tier={p.network_tier} isTrusted={p.is_trusted} />
               </small>
+              {levels[p.id] === 'on' && !readsAnyService(p.access) && (
+                <small className="muted">
+                  Its models may not read any Google service yet, so this does nothing until you
+                  allow one under Providers.
+                </small>
+              )}
             </div>
             <LevelSwitch
               name={`google-access-${p.id}`}
@@ -72,12 +78,20 @@ export function GoogleAccessDialog({
         </div>
       )}
       <div className="modal-actions">
-        <button onClick={onCancel} disabled={busy}>
-          {isNew ? 'Nobody yet' : 'Cancel'}
-        </button>
-        <button className="primary" onClick={() => onSave(levels)} disabled={busy}>
-          {busy ? 'Saving…' : 'Save'}
-        </button>
+        {providers.length === 0 ? (
+          <button className="primary" onClick={onCancel}>
+            Close
+          </button>
+        ) : (
+          <>
+            <button onClick={onCancel} disabled={busy}>
+              {isNew ? 'Nobody yet' : 'Cancel'}
+            </button>
+            <button className="primary" onClick={() => onSave(levels)} disabled={busy}>
+              {busy ? 'Saving…' : 'Save'}
+            </button>
+          </>
+        )}
       </div>
     </Dialog>
   );

@@ -58,8 +58,9 @@ export const unsaid = (key: string): AccessLevel | null =>
 
 /** Whether two policies grant the same: a server named at the level it would
     have anyway makes no difference. Google accounts are left out: no level is
-    suggested for one. */
-export function sameAccess(a: AccessPolicy, b: AccessPolicy): boolean {
+    suggested for one. So is all of Google while it is switched off
+    (`google` false) and its rows are not shown. */
+export function sameAccess(a: AccessPolicy, b: AccessPolicy, google = true): boolean {
   const keys = new Set([
     ...Object.keys(a.levels),
     ...Object.keys(b.levels),
@@ -67,7 +68,7 @@ export function sameAccess(a: AccessPolicy, b: AccessPolicy): boolean {
     'server:',
   ]);
   return [...keys]
-    .filter((k) => !k.startsWith(ACCOUNT))
+    .filter((k) => !k.startsWith(google ? ACCOUNT : 'google_'))
     .every((k) => levelOf(a, k) === levelOf(b, k));
 }
 

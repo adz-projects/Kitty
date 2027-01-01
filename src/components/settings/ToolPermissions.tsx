@@ -66,19 +66,27 @@ export function ToolPermissions() {
   const [rules, setRules] = useState<AllowRule[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<Record<string, string> | null>(null);
-  const [accounts, setAccounts] = useState<Record<string, string>>({});
+  const [accounts, setAccounts] = useState<Record<string, string> | null>(null);
   const goto = useRouteStore((s) => s.goto);
-  const scopeOf = (r: AllowRule) => googleRule(r.tool_name, accounts) ?? ruleScope(r);
+  const scopeOf = (r: AllowRule) => googleRule(r.tool_name, accounts)?.scope ?? ruleScope(r);
 
   useEffect(() => {
+    let live = true;
     void ipc
       .listProviderAccounts()
-      .then((list) => setProviders(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .then((list) => live && setProviders(Object.fromEntries(list.map((p) => [p.id, p.name]))))
       .catch(() => {});
     void ipc
       .googleOverview()
-      .then((g) => setAccounts(Object.fromEntries(g.accounts.map((a) => [a.id, a.name]))))
+      .then((g) => {
+        // Off or out of reach says nothing about which accounts there are.
+        if (!live || !g.enabled || g.error) return;
+        setAccounts(Object.fromEntries(g.accounts.map((a) => [a.id, a.name])));
+      })
       .catch(() => {});
+    return () => {
+      live = false;
+    };
   }, []);
 
   const load = () =>
@@ -150,7 +158,9 @@ export function ToolPermissions() {
               <div key={r.id} className="provider-row">
                 <div className="provider-row-info">
                   <div className="provider-name">
-                    <span className="provider-name-text">{r.tool_name}</span>
+                    <span className="provider-name-text">
+                      {googleRule(r.tool_name, accounts)?.title ?? r.tool_name}
+                    </span>
                   </div>
                   <div className="muted">Allowed: {scopeOf(r)}</div>
                 </div>

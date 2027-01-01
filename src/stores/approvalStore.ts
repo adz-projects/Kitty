@@ -30,6 +30,8 @@ interface ApprovalState {
   /** Action ids with an answer on its way, so a double click sends one. */
   answering: string[];
   error: string | null;
+  /** The approval whose answer `error` is about. */
+  errorFor: string | null;
   /** Subscribe and load what is already waiting. Idempotent. */
   init: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -44,6 +46,7 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
   pending: [],
   answering: [],
   error: null,
+  errorFor: null,
 
   init: async () => {
     if (!subscribed) {
@@ -70,7 +73,11 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
 
   answer: async (actionId, decision, message) => {
     if (get().answering.includes(actionId)) return false;
-    set((s) => ({ answering: [...s.answering, actionId], error: null }));
+    set((s) => ({
+      answering: [...s.answering, actionId],
+      error: null,
+      errorFor: null,
+    }));
     try {
       await ipc.answerApproval(actionId, decision, message);
       set((s) => ({
@@ -82,6 +89,7 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
       set((s) => ({
         answering: s.answering.filter((id) => id !== actionId),
         error: String(e),
+        errorFor: actionId,
       }));
       return false;
     }

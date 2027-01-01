@@ -4490,16 +4490,25 @@ label.ext-card-head {
 /* A question about Google: what it would do, line by line, or Google's own
    words. An email can be long; the answers stay in reach below it. */
 .google-card-body {
-  margin: 8px 0 0;
-  max-height: min(50vh, 420px);
+  margin: 0;
+  padding: 6px 10px;
+  max-height: min(calc(var(--app-h, 100dvh) * 0.5), 420px);
   overflow: auto;
   overflow-wrap: anywhere;
+  background: var(--surface);
+  border-radius: var(--radius-sm);
 }
 .google-card-line {
   display: grid;
-  grid-template-columns: minmax(80px, max-content) 1fr;
+  grid-template-columns: minmax(80px, max-content) minmax(0, 1fr);
   gap: 4px 12px;
   padding: 3px 0;
+}
+@media (max-width: 480px) {
+  .google-card-line {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
 }
 .google-card-line dd {
   margin: 0;

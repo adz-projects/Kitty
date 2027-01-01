@@ -103,6 +103,11 @@ describe('google accounts', () => {
   it('are the user’s own choice, never a suggested one', () => {
     expect(sameAccess(mine, trusted)).toBe(true);
     expect(withAccountsOf(trusted, mine)).toEqual(mine);
+    // Nor any of Google while it is off.
+    const reads = withLevel(trusted, 'google_gmail_read', 'off');
+    const other = withLevel(trusted, 'google_gmail_read', 'on');
+    expect(sameAccess(reads, other)).toBe(false);
+    expect(sameAccess(reads, other, false)).toBe(true);
   });
 
   it('are taken from a provider that is no longer trusted', () => {

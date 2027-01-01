@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use bigtiny2_protocol::access::{GOOGLE, GOOGLE_ACCOUNT};
+use bigtiny2_protocol::access::{GOOGLE_ACCOUNT, GOOGLE_CAPABILITIES};
 use bigtiny2_protocol::{AccessPolicy, Level};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -29,11 +29,20 @@ const MAX_CLIENT_FILE: u64 = 64 * 1024;
 /// said whether to delete it.
 static CLIENT_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Google's page for the sign-in under way, to open it again.
+static SIGN_IN_PAGE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Long enough for the calls that wait for Google; the sign-in is asked about
+/// for 20 seconds at a time.
+const ENGINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// What was picked, as a path that can be read. Android hands back an address
 /// inside another app: its text goes through a private copy, which
 /// [`Picked::text`] removes.
 struct Picked {
     path: PathBuf,
+    /// What the user knows it as.
+    name: String,
     /// Made by Kitty, in a folder of its own.
     copied: bool,
 }
@@ -43,6 +52,10 @@ impl Picked {
     fn open(_: &AppHandle, picked: &std::path::Path) -> Result<Self, String> {
         Ok(Self {
             path: picked.to_path_buf(),
+            name: picked
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             copied: false,
         })
     }
@@ -61,6 +74,7 @@ impl Picked {
         )?;
         Ok(Self {
             path: copy.path.into(),
+            name: copy.name,
             copied: true,
         })
     }
@@ -92,7 +106,7 @@ async fn engine(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    let mut request = client.request_long(method, path);
+    let mut request = client.request(method, path).timeout(ENGINE_TIMEOUT);
     if let Some(body) = body {
         request = request.json(body);
     }
@@ -115,26 +129,54 @@ async fn engine(
     })
 }
 
+/// The list under `key`, which the webview may then count on being one.
+fn list(mut answer: Value, key: &str) -> Value {
+    match answer[key].take() {
+        list @ Value::Array(_) => list,
+        _ => json!([]),
+    }
+}
+
+fn enabled(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().unwrap();
+    cfg.google_enabled
+}
+
+/// Change the settings; when they cannot be saved, nothing has changed.
+fn change(app: &AppHandle, what: impl FnOnce(&mut config::Config)) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut cfg = state.config.lock().unwrap();
+    let mut next = cfg.clone();
+    what(&mut next);
+    config::save(&next).map_err(|e| e.to_string())?;
+    *cfg = next;
+    Ok(())
+}
+
+/// Whether Google is on, and with which accounts. The engine is asked only
+/// while it is.
 #[tauri::command]
 pub async fn google_overview(app: AppHandle) -> Result<GoogleOverview, String> {
-    let enabled = app
-        .state::<AppState>()
-        .config
-        .lock()
-        .unwrap()
-        .google_enabled;
+    if !enabled(&app) {
+        return Ok(GoogleOverview {
+            enabled: false,
+            accounts: json!([]),
+            error: None,
+        });
+    }
     let listed = match ensure_client(&app) {
         Ok(client) => engine(&client, Method::GET, "/api/google/accounts", None).await,
         Err(e) => Err(e),
     };
     Ok(match listed {
         Ok(v) => GoogleOverview {
-            enabled,
-            accounts: v["accounts"].clone(),
+            enabled: true,
+            accounts: list(v, "accounts"),
             error: None,
         },
         Err(e) => GoogleOverview {
-            enabled,
+            enabled: true,
             accounts: json!([]),
             error: Some(e),
         },
@@ -143,12 +185,7 @@ pub async fn google_overview(app: AppHandle) -> Result<GoogleOverview, String> {
 
 #[tauri::command]
 pub async fn set_google_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-    {
-        let state = app.state::<AppState>();
-        let mut cfg = state.config.lock().unwrap();
-        cfg.google_enabled = enabled;
-        config::save(&cfg).map_err(|e| e.to_string())?;
-    }
+    change(&app, |cfg| cfg.google_enabled = enabled)?;
     super::mcp_servers::apply(&app, "google", "Google").await
 }
 
@@ -168,7 +205,12 @@ pub async fn google_pick_client_file(app: AppHandle) -> Result<Option<String>, S
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().add_filter("JSON file", &["json"]);
+    let mut dialog = app.dialog().file();
+    // Android greys out a download it does not know to be JSON.
+    #[cfg(not(target_os = "android"))]
+    {
+        dialog = dialog.add_filter("JSON file", &["json"]);
+    }
     if let Ok(downloads) = app.path().download_dir() {
         dialog = dialog.set_directory(downloads);
     }
@@ -179,14 +221,15 @@ pub async fn google_pick_client_file(app: AppHandle) -> Result<Option<String>, S
         return Ok(None);
     };
     let path = PathBuf::from(picked.to_string());
-    // On Android it is an address, with nothing in it the user would know.
-    let name = if cfg!(target_os = "android") {
-        "The file you chose".to_string()
-    } else {
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
+    let (app2, picked) = (app.clone(), path.clone());
+    let name = tokio::task::spawn_blocking(move || {
+        let file = Picked::open(&app2, &picked)?;
+        let name = file.name.clone();
+        // Read here only to say at once when it cannot be the right one.
+        file.text().map(|_| name)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     *CLIENT_FILE.lock().unwrap() = Some(path);
     Ok(Some(name))
 }
@@ -216,20 +259,10 @@ pub struct GoogleSignIn {
     use_client_file: bool,
 }
 
-#[derive(Serialize)]
-pub struct GoogleConnected {
-    account: String,
-    /// The services that do not answer yet: `{service, message}`.
-    problems: Value,
-}
-
 /// Sign an account in, or in again: opens Google's page in the user's own
-/// browser and waits until they are done there.
+/// browser and waits until they are done there. Returns the account's id.
 #[tauri::command]
-pub async fn google_sign_in(
-    app: AppHandle,
-    request: GoogleSignIn,
-) -> Result<GoogleConnected, String> {
+pub async fn google_sign_in(app: AppHandle, request: GoogleSignIn) -> Result<String, String> {
     let client = ensure_client(&app)?;
     let client_file = if request.use_client_file {
         let path = CLIENT_FILE
@@ -267,14 +300,35 @@ pub async fn google_sign_in(
     // Google's answer comes to an address of this process, which Android may
     // freeze while the browser is in front.
     #[cfg(target_os = "android")]
-    let _awake = Awake::hold(&app);
-    super::file::open_url(app.clone(), url.to_string())?;
+    let _awake = Awake::hold(&app, id);
+    *SIGN_IN_PAGE.lock().unwrap() = Some(url.to_string());
+    let done = match super::file::open_url(app.clone(), url.to_string()) {
+        Ok(()) => wait_for_sign_in(&client, id).await,
+        Err(e) => {
+            tracing::warn!("the browser did not open for a Google sign-in: {e}");
+            // Nobody will come back from a page that did not open.
+            let _ = google_cancel_sign_in(app).await;
+            Err("Your browser did not open.".to_string())
+        }
+    };
+    // A second sign-in may have taken this one's place.
+    let mut page = SIGN_IN_PAGE.lock().unwrap();
+    if page.as_deref() == Some(url) {
+        *page = None;
+    }
+    done
+}
+
+/// Wait for the browser, and return the connected account.
+async fn wait_for_sign_in(client: &BigTinyClient, id: &str) -> Result<String, String> {
     let path = format!("/api/google/sign-in/{id}?wait_secs=20");
-    let account = loop {
-        let state = engine(&client, Method::GET, &path, None).await?;
+    loop {
+        let state = engine(client, Method::GET, &path, None).await?;
         match state["state"].as_str() {
             Some("waiting") => {}
-            Some("connected") => break state["account"].as_str().unwrap_or_default().to_string(),
+            Some("connected") => {
+                return Ok(state["account"].as_str().unwrap_or_default().to_string())
+            }
             _ => {
                 return Err(state["message"]
                     .as_str()
@@ -282,36 +336,40 @@ pub async fn google_sign_in(
                     .to_string())
             }
         }
-    };
-    let problems = google_check_account(app, account.clone())
-        .await
-        .unwrap_or_else(|_| json!([]));
-    Ok(GoogleConnected { account, problems })
+    }
+}
+
+/// Open Google's page again, for a user who closed it.
+#[tauri::command]
+pub fn google_reopen_sign_in(app: AppHandle) -> Result<(), String> {
+    let page = SIGN_IN_PAGE.lock().unwrap().clone();
+    super::file::open_url(app, page.ok_or("That sign-in is over.")?)
 }
 
 /// Keeps Kitty running behind the browser, for as long as it lives.
 #[cfg(target_os = "android")]
-struct Awake;
+struct Awake(String);
 
 #[cfg(target_os = "android")]
 impl Awake {
-    const KEY: &'static str = "google-sign-in";
-
-    fn hold(app: &AppHandle) -> Self {
+    /// Under the sign-in's own id: one that took another's place must not be
+    /// let go of when that one ends.
+    fn hold(app: &AppHandle, id: &str) -> Self {
+        let key = format!("google-sign-in:{id}");
         crate::android::turn_service::hold(
             app,
-            Self::KEY,
+            &key,
             crate::working::Stop::GoogleSignIn,
             Some("Connecting Google"),
         );
-        Self
+        Self(key)
     }
 }
 
 #[cfg(target_os = "android")]
 impl Drop for Awake {
     fn drop(&mut self) {
-        crate::android::turn_service::release(Self::KEY);
+        crate::android::turn_service::release(&self.0);
     }
 }
 
@@ -330,7 +388,18 @@ pub async fn google_cancel_sign_in(app: AppHandle) -> Result<(), String> {
 pub async fn google_check_account(app: AppHandle, id: String) -> Result<Value, String> {
     let client = ensure_client(&app)?;
     let path = format!("/api/google/accounts/{id}/check");
-    Ok(engine(&client, Method::POST, &path, None).await?["problems"].clone())
+    let answer = engine(&client, Method::POST, &path, None).await?;
+    Ok(list(answer, "problems"))
+}
+
+/// Call an account something else.
+#[tauri::command]
+pub async fn google_rename_account(app: AppHandle, id: String, name: String) -> Result<(), String> {
+    let client = ensure_client(&app)?;
+    let path = format!("/api/google/accounts/{id}");
+    engine(&client, Method::PUT, &path, Some(&json!({ "name": name })))
+        .await
+        .map(|_| ())
 }
 
 /// Disconnect: take Kitty's access back at Google and forget the account.
@@ -340,11 +409,10 @@ pub async fn google_remove_account(app: AppHandle, id: String) -> Result<bool, S
     let client = ensure_client(&app)?;
     let path = format!("/api/google/accounts/{id}");
     let gone = engine(&client, Method::DELETE, &path, None).await?;
-    {
-        let state = app.state::<AppState>();
-        let mut cfg = state.config.lock().unwrap();
-        access::forget_google_account(&mut cfg, &id);
-        config::save(&cfg).map_err(|e| e.to_string())?;
+    // The account is gone whatever happens here; a switch left behind names
+    // nothing.
+    if let Err(e) = change(&app, |cfg| access::forget_google_account(cfg, &id)) {
+        tracing::warn!("could not forget a Google account's switches: {e}");
     }
     if let Err(e) = crate::bigtiny::providers::sync_all_providers(&app).await {
         tracing::warn!("could not sync providers after disconnecting a Google account: {e}");
@@ -359,12 +427,7 @@ pub async fn set_google_account_access(
     id: String,
     levels: BTreeMap<String, Level>,
 ) -> Result<(), String> {
-    {
-        let state = app.state::<AppState>();
-        let mut cfg = state.config.lock().unwrap();
-        access::set_google_account(&mut cfg, &id, &levels);
-        config::save(&cfg).map_err(|e| e.to_string())?;
-    }
+    change(&app, |cfg| access::set_google_account(cfg, &id, &levels))?;
     crate::bigtiny::providers::sync_all_providers(&app).await
 }
 
@@ -406,11 +469,15 @@ pub async fn google_chat_accounts(
     session_id: String,
 ) -> Result<Vec<ChatAccount>, String> {
     use crate::bigtiny::sessions;
-    let all = google_overview(app.clone()).await?;
-    if !all.enabled {
+    if !enabled(&app) {
         return Ok(Vec::new());
     }
-    let meta = sessions::metadata(&ensure_client(&app)?, &session_id).await;
+    let client = ensure_client(&app)?;
+    let (all, meta) = tokio::join!(
+        google_overview(app.clone()),
+        sessions::metadata(&client, &session_id),
+    );
+    let all = all?;
     let policy = sessions::card_policy(&app, meta["provider"].as_str()).unwrap_or_default();
     Ok(chat_accounts(&all.accounts, &policy, &meta["google_only"]))
 }
@@ -432,15 +499,19 @@ pub async fn set_google_chat_accounts(
         .map(|_| ())
 }
 
-/// Whether `to` may read less of Google than `from`: what a chat on `from`
-/// holds may then not go along.
-fn reads_less(from: Option<&AccessPolicy>, to: Option<&AccessPolicy>) -> bool {
-    let (Some(from), Some(to)) = (from, to) else {
+/// Whether `to` may read less of Google than a chat on `from` could: what the
+/// chat holds may then not go along. With `full` access the chat could read
+/// every service of its accounts.
+fn reads_less(from: Option<AccessPolicy>, full: bool, to: Option<&AccessPolicy>) -> bool {
+    let (Some(mut from), Some(to)) = (from, to) else {
         return true;
     };
-    from.levels.keys().any(|id| {
-        id.starts_with(GOOGLE) && from.google(id) != Level::Off && to.google(id) == Level::Off
-    })
+    if full {
+        for id in GOOGLE_CAPABILITIES {
+            from.levels.insert(id.to_string(), Level::On);
+        }
+    }
+    !to.reads_as_much_google_as(&from)
 }
 
 /// Whether a chat holds something from Google that the models of `provider_id`
@@ -459,7 +530,7 @@ pub async fn google_stays_behind(
     }
     let from = sessions::card_policy(&app, meta["provider"].as_str());
     let to = sessions::card_policy(&app, Some(&provider_id));
-    Ok(reads_less(from.as_ref(), to.as_ref()))
+    Ok(reads_less(from, meta["access_full"] == true, to.as_ref()))
 }
 
 #[cfg(test)]
@@ -489,6 +560,13 @@ mod tests {
         assert_eq!(said.unwrap_err(), "Choose at least one Google service.");
         let said = engine(&client, Method::GET, "/old", None).await;
         assert!(said.unwrap_err().contains("restart"));
+    }
+
+    #[test]
+    fn a_list_is_always_a_list() {
+        assert_eq!(list(json!({"problems": [1]}), "problems"), json!([1]));
+        assert_eq!(list(json!({}), "problems"), json!([]));
+        assert_eq!(list(Value::Null, "problems"), json!([]));
     }
 
     #[test]
@@ -541,10 +619,21 @@ mod tests {
             ("google_account:a1", Level::On),
             ("google_gmail_read", Level::Ask),
         ]);
+        let writes = policy(&[
+            ("google_account:a1", Level::On),
+            ("google_gmail_read", Level::On),
+            ("google_gmail_write", Level::On),
+        ]);
         let no_account = policy(&[("google_gmail_read", Level::On)]);
-        assert!(!reads_less(Some(&both), Some(&asks)));
-        assert!(!reads_less(Some(&asks), Some(&both)));
-        assert!(reads_less(Some(&both), Some(&no_account)));
-        assert!(reads_less(None, Some(&both)), "where it was is not known");
+        let less = |from: &AccessPolicy, full, to| reads_less(Some(from.clone()), full, Some(to));
+        assert!(!less(&both, false, &asks));
+        assert!(!less(&asks, false, &both));
+        assert!(!less(&writes, false, &both), "writing shows nothing more");
+        assert!(less(&both, false, &no_account));
+        assert!(less(&both, true, &both), "it could read all of Google");
+        assert!(
+            reads_less(None, false, Some(&both)),
+            "where it was is not known"
+        );
     }
 }

@@ -65,5 +65,17 @@ describe('GooglePrompt', () => {
     expect(html).toContain('Let the model save a draft?');
     expect(html).toContain('&lt;b&gt;Hi&lt;/b&gt; [x](https://e.example)');
     expect(html).toContain('Always allow private changes there');
+    expect(html).toContain('Change…');
+    expect(html).not.toContain('class="danger"');
+    expect(show({ ...card, danger: true })).toContain('class="danger"');
+  });
+
+  it('puts “The model” only before what the model wants', () => {
+    const look = (warning: string) =>
+      show({} as GoogleCard, { card: null, tool_name: 'google_search', warning });
+    expect(look('wants to read Gmail in Me')).toContain('The model wants to read Gmail in Me');
+    const other = look('Kitty could not approve this automatically: down');
+    expect(other).not.toContain('The model');
+    expect(other).toContain('Kitty could not approve this');
   });
 });

@@ -5,7 +5,11 @@ import {
   chatAccountsChoice,
   googleRule,
   googleSummary,
+  canChangeAny,
+  readsAnyService,
+  signInBlocked,
   startingUse,
+  usedBy,
   type GoogleAccount,
 } from './google';
 
@@ -80,12 +84,56 @@ describe('startingUse', () => {
 
 describe('googleRule', () => {
   it('puts a remembered answer in words', () => {
-    expect(googleRule('google:a1:gmail_read', { a1: 'Me' })).toBe('reading Gmail in Me');
-    expect(googleRule('google:a1:gmail_write', { a1: 'Me' })).toBe(
+    expect(googleRule('google:a1:gmail_read', { a1: 'Me' })).toEqual({
+      title: 'Google: Gmail',
+      scope: 'reading Gmail in Me',
+    });
+    expect(googleRule('google:a1:gmail_write', { a1: 'Me' })?.scope).toBe(
       'private changes to Gmail in Me'
     );
-    expect(googleRule('google:gone:drive_read', {})).toContain('disconnected');
+    expect(googleRule('google:gone:drive_read', {})?.scope).toContain('disconnected');
+    // Not known yet is not the same as gone.
+    expect(googleRule('google:a1:drive_read', null)).toEqual({
+      title: 'Google Drive',
+      scope: 'reading Google Drive in one of your accounts',
+    });
     expect(googleRule('google_search', {})).toBeNull();
     expect(googleRule('lean_file_read', {})).toBeNull();
+  });
+});
+
+describe('signing in', () => {
+  const form = { name: 'Me', services: ['gmail'], needsFile: false };
+  it('says what is missing', () => {
+    expect(signInBlocked(form)).toBeNull();
+    expect(signInBlocked({ ...form, needsFile: true })).toContain('file');
+    expect(signInBlocked({ ...form, name: ' ' })).toContain('name');
+    expect(signInBlocked({ ...form, services: [] })).toContain('service');
+  });
+  it('offers changes only where something can be changed', () => {
+    expect(canChangeAny(['contacts'])).toBe(false);
+    expect(canChangeAny(['contacts', 'tasks'])).toBe(true);
+  });
+});
+
+describe('who uses an account', () => {
+  const access = (levels: Record<string, 'on' | 'ask' | 'off'>) => ({ levels, servers: {} });
+  it('names the providers it is on for', () => {
+    const providers = [
+      { name: 'A', access: access({ 'google_account:a1': 'on' }) },
+      { name: 'B', access: access({ 'google_account:a1': 'off' }) },
+      { name: 'C', access: null },
+    ];
+    expect(usedBy('a1', providers)).toEqual(['A']);
+  });
+  it('knows when a provider may read nothing of Google', () => {
+    expect(readsAnyService(access({ google_gmail_read: 'ask' }))).toBe(true);
+    const off = access({
+      google_gmail_read: 'off',
+      google_gmail_write: 'ask',
+      'google_account:x_read': 'on',
+    });
+    expect(readsAnyService(off)).toBe(false);
+    expect(readsAnyService(null)).toBe(false);
   });
 });
