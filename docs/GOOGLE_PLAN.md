@@ -151,14 +151,17 @@ What this changes in later phases:
 ### Tools
 | Tool | Does |
 |---|---|
-| `google_search(query, sources?, accounts?, after?, before?)` | Searches the allowed services and accounts at once |
-| `google_read(ref)` | One email thread, file, event or task in full |
+| `google_search(query, sources?, accounts?, after?, before?, all_mail?, newest_first?)` | Searches the allowed services and accounts at once |
+| `google_read(ref)` | One email thread, file, event or task in full. `ref` may also be a Drive file's web address, tried in each account the model may use |
 | `google_agenda(from, to, accounts?)` | Events and dated tasks in order. "What's on tomorrow?" is not a search. |
 
 - A result carries a `ref` naming its account, service and item. The model passes it back unchanged, so it cannot mix up accounts. Every use of a `ref` is checked against the provider's limits again.
 - Search returns at most 5 items per service and account, each with title, people, date, a short extract and a link.
 - Each service gets 10 seconds. One that fails, or wants an approval, is named in the reply and the rest are returned.
 - Kitty builds each service's query in code: Gmail's operators, Drive's `fullText contains`, Calendar's own search on the main calendar. When only mail is searched, the model may use Gmail's operators itself.
+- Mail is searched in the inbox, unless `all_mail` is set or the query says where (`in:`, `label:`, `from:me`). Drive files come by best match, or last changed first with `newest_first`.
+- A calendar search by day always sends both ends. Google fills an open end with now or a week, so Kitty fills it with a year past the named day, or past today if that is further.
+- A search that finds nothing says what it did not cover: mail outside the inbox, calendars other than the main one.
 - A read returns up to 24 KB, as file reads do. The rest is saved in the chat's own download folder, which is already readable by that chat alone and cleared after a day idle.
 - Contacts are searched only when `sources` names them. Google asks that a contact found this way be confirmed with the user before it is used, and the description says so.
 

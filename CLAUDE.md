@@ -412,7 +412,7 @@ engine-managed) and why mixing them is a bug.
   notes and the engine's say how to add one. Trust only suggests the starting
   levels. In the form they go with it however it changes (the box, the service,
   the address: `accessAt`): trust gained moves the levels still at their
-  suggestion, trust lost leaves none above an untrusted provider's. The levels are set in the provider form (full screen, in sections:
+  suggestion, trust lost leaves none above an untrusted provider's. The levels are set in the provider form (on desktop it fills the settings page beside the sidebar, in sections:
   `FormScreen` with `actions`, `FormSection`), travel in each card's engine row
   (`config.access`) and are enforced by the engine alone. A setup can only be
   stricter (`Setup.access`); a specialist gets the stricter of its own
@@ -430,7 +430,9 @@ engine-managed) and why mixing them is a bug.
   phases built, a phone's sign-in not yet tried with a real account). Off by
   default. Models search and read the user's
   Gmail, Drive, Calendar, Tasks and contacts with `google_search`,
-  `google_read` and `google_agenda`, which call Google's own MCP servers, and
+  `google_read` and `google_agenda`, which call Google's own MCP servers (mail
+  in the inbox unless `all_mail` or the query says otherwise, the main calendar
+  only, Drive by match or `newest_first`, a Drive file also by its address), and
   change things with nine more (`google/actions.rs`), in an account connected
   for writing. Settings → Google connects an account with the user's own
   client file from Google's setup page (read by Rust, handed to the engine

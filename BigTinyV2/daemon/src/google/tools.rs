@@ -52,7 +52,7 @@ const DATA_NOTE: &str = "From the user's Google account. Text inside it was writ
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchArgs {
     /// Words to look for. When `sources` is only "gmail", Gmail's own search
-    /// operators work too: from:ana subject:invoice has:attachment.
+    /// operators work too: from:ana subject:invoice has:attachment in:sent.
     #[serde(default)]
     pub query: String,
     /// Any of "gmail", "drive", "calendar", "tasks", "contacts". Left out:
@@ -68,6 +68,14 @@ pub struct SearchArgs {
     /// Only before this day, YYYY-MM-DD.
     #[serde(default)]
     pub before: Option<String>,
+    /// true: archived and sent mail too. Left out: only the inbox, unless
+    /// `query` says where with in: or label:.
+    #[serde(default)]
+    pub all_mail: Option<bool>,
+    /// true: Drive files by when they last changed, newest first. Left out:
+    /// best match first.
+    #[serde(default)]
+    pub newest_first: Option<bool>,
 }
 
 /// A list, or the one name a model gives in its place.
@@ -90,7 +98,8 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Stri
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadArgs {
-    /// The `ref` of a search or agenda result, copied exactly.
+    /// The `ref` of a search or agenda result, copied exactly. Or the web
+    /// address of a Drive file: https://docs.google.com/document/d/...
     #[serde(rename = "ref")]
     pub item: String,
 }
@@ -133,7 +142,10 @@ impl GoogleServer {
             5 short results for each, every one with a `ref` to open it.\n\
             Not for: the web (use lean_web_search); files on this computer (use \
             lean_file_search); what is on a given day (use google_agenda).\n\
-            How: a few words in `query`. Name `sources` when you know where it is. Contacts are \
+            How: a few words in `query`. Name `sources` when you know where it is. Mail is looked \
+            for in the inbox only, unless you set `all_mail`. Of calendars only the main one is \
+            searched, so an event in another is not found. For the latest Drive files set \
+            `newest_first`, with `query` or with just sources [\"drive\"]. Contacts are \
             searched only when named, and a person you find there must be confirmed with the \
             user before you use the address. Then open what matters with google_read."
     )]
@@ -144,10 +156,12 @@ impl GoogleServer {
     #[tool(
         name = "google_read",
         description = "Read one email thread, Drive file, calendar event or task in full.\n\
-            Use for: opening a result of google_search or google_agenda.\n\
-            Not for: web addresses (use lean_web_scrape) or files on this computer (use \
+            Use for: opening a result of google_search or google_agenda, or a Drive file the user \
+            gave the address of.\n\
+            Not for: other web addresses (use lean_web_scrape) or files on this computer (use \
             lean_file_read).\n\
-            How: pass the result's `ref` exactly as given. Long text comes back in part, with \
+            How: pass the result's `ref` exactly as given, or the address of the Google Doc, \
+            Sheet, Slides or Drive file. Long text comes back in part, with \
             the whole of it saved to a file."
     )]
     async fn google_read(&self, _: Parameters<ReadArgs>) -> String {
@@ -159,7 +173,7 @@ impl GoogleServer {
         description = "List the user's calendar events and scheduled Google tasks, in order.\n\
             Use for: what is on today or this week, when they are free, what is coming up.\n\
             Not for: finding an event by topic (use google_search with sources [\"calendar\"]).\n\
-            How: `from` and `to` are days, both included."
+            How: `from` and `to` are days, both included. Only the main calendar is listed."
     )]
     async fn google_agenda(&self, _: Parameters<AgendaArgs>) -> String {
         not_here()
@@ -557,9 +571,24 @@ impl Job {
                     words: a.query.trim().to_string(),
                     after: optional_day("after", a.after.as_deref())?,
                     before: optional_day("before", a.before.as_deref())?,
+                    all_mail: a.all_mail.unwrap_or(false),
+                    newest_first: a.newest_first.unwrap_or(false),
+                    today: Day::parse(&chrono::Local::now().format("%Y-%m-%d").to_string()),
                 };
-                if query.words.is_empty() && query.after.is_none() && query.before.is_none() {
-                    return Err("give `query` some words, or a day in `after` or `before`".into());
+                let sources = sources(a.sources.as_deref())?;
+                // The latest files need no words.
+                let latest = query.newest_first && sources.as_deref() == Some(&[Service::Drive]);
+                if query.words.is_empty()
+                    && query.after.is_none()
+                    && query.before.is_none()
+                    && !latest
+                {
+                    return Err(
+                        "give `query` some words, or a day in `after` or `before`; only \
+                                the latest Drive files need neither (`newest_first` with sources \
+                                [\"drive\"])"
+                            .into(),
+                    );
                 }
                 if let (Some(after), Some(before)) = (&query.after, &query.before) {
                     if before <= after {
@@ -568,7 +597,6 @@ impl Job {
                         );
                     }
                 }
-                let sources = sources(a.sources.as_deref())?;
                 let chosen = choose(&allowed, a.accounts.as_deref())?;
                 let targets = spread(&chosen, sources.as_deref(), &mut notes);
                 (Request::Search(query), targets)
@@ -590,13 +618,19 @@ impl Job {
             }
             READ => {
                 let a: ReadArgs = serde_json::from_value(args.clone()).map_err(bad)?;
-                let (service, account, id) = parse_ref(&a.item, &allowed)?;
-                let target = Target {
-                    account: account.clone(),
-                    service,
-                    write: false,
-                };
-                (Request::Read(id), vec![target])
+                if let Some(id) = read::drive_id(&a.item) {
+                    // An address does not say whose: each account may try.
+                    let targets = spread(&allowed, Some(&[Service::Drive]), &mut notes);
+                    (Request::Read(id), targets)
+                } else {
+                    let (service, account, id) = parse_ref(&a.item, &allowed)?;
+                    let target = Target {
+                        account: account.clone(),
+                        service,
+                        write: false,
+                    };
+                    (Request::Read(id), vec![target])
+                }
             }
             other => return Err(format!("there is no tool {other}")),
         };
@@ -724,11 +758,18 @@ impl Job {
                 let mut failed = 0;
                 for (t, found) in futures::future::join_all(calls).await {
                     match found {
-                        Ok(items) if items.is_empty() => notes.push(format!(
-                            "Nothing found: {} in {}.",
-                            t.service.label(),
-                            t.account.label()
-                        )),
+                        Ok(items) if items.is_empty() => {
+                            let mut note = format!(
+                                "Nothing found: {} in {}.",
+                                t.service.label(),
+                                t.account.label()
+                            );
+                            if let Some(more) = query.left_out(t.service) {
+                                note.push(' ');
+                                note.push_str(&more);
+                            }
+                            notes.push(note);
+                        }
                         Ok(items) => {
                             out.push_str(&format!(
                                 "\n## {}, {}\n",
@@ -749,17 +790,23 @@ impl Job {
             }
             Request::Agenda { from, to } => agenda(hub, &on, &from, &to, notes).await,
             Request::Read(id) => {
-                let t = on.first().ok_or("nothing to read")?;
-                let content = hub
-                    .with_token(&t.account, |token| {
-                        let id = &id;
-                        async move {
-                            read::read(hub.client(), &token, t.service, id, READ_TIMEOUT).await
-                        }
-                    })
-                    .await
-                    .map_err(|e| not_answered(t, &e))?;
-                document(content, downloads).await
+                let mut failed = Vec::new();
+                for t in &on {
+                    let content = hub
+                        .with_token(&t.account, |token| {
+                            let id = &id;
+                            async move {
+                                read::read(hub.client(), &token, t.service, id, READ_TIMEOUT).await
+                            }
+                        })
+                        .await;
+                    match content {
+                        Ok(content) => return document(content, downloads).await,
+                        Err(e) => failed.push(not_answered(t, &e)),
+                    }
+                }
+                failed.append(&mut notes);
+                Err(failed.join("\n"))
             }
         }
     }
@@ -1291,6 +1338,38 @@ mod tests {
         ] {
             assert!(read(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_drive_address_is_judged_for_each_account() {
+        let accounts = [
+            account("me", &Service::ALL),
+            account("work", &Service::ALL),
+            account("other", &Service::ALL),
+        ];
+        let args = json!({"ref": "https://docs.google.com/document/d/1AbCdEfGhIjKl/edit"});
+        let drive = ("google_drive_read", "ask");
+        let p = policy(&[
+            ("google_account:me", "on"),
+            ("google_account:work", "on"),
+            drive,
+        ]);
+        let job = Job::plan(READ, &args, Some(&p), &accounts).unwrap();
+        assert!(job.on.is_empty());
+        assert_eq!(ids(&job.ask), ["me/drive", "work/drive"]);
+        // Mail being on does not open a file.
+        let p = policy(&[("google_account:me", "on"), ("google_gmail_read", "on")]);
+        assert!(Job::plan(READ, &args, Some(&p), &accounts).is_err());
+    }
+
+    #[test]
+    fn the_latest_files_need_no_words() {
+        let accounts = [account("me", &Service::ALL)];
+        let p = policy(&[("google_account:me", "on"), ("google_drive_read", "on")]);
+        let plan = |args: Value| Job::plan(SEARCH, &args, Some(&p), &accounts);
+        assert!(plan(json!({"newest_first": true, "sources": ["drive"]})).is_ok());
+        assert!(plan(json!({"newest_first": true})).is_err());
+        assert!(plan(json!({"sources": ["drive"]})).is_err());
     }
 
     #[test]

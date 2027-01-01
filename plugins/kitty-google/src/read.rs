@@ -75,6 +75,14 @@ impl Day {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The same day `years` later, or earlier; 28 February for a leap day.
+    fn years_on(&self, years: i32) -> Self {
+        let number = |r: std::ops::Range<usize>| self.0[r].parse::<u32>().unwrap_or(1);
+        let (y, m, d) = (number(0..4), number(5..7), number(8..10));
+        let y = y.saturating_add_signed(years).min(9999);
+        Self(format!("{y:04}-{m:02}-{:02}", d.min(days_in(y, m))))
+    }
 }
 
 fn day_before(day: &str) -> Option<String> {
@@ -109,6 +117,101 @@ pub struct Query {
     pub after: Option<Day>,
     /// Up to, and not with, this day.
     pub before: Option<Day>,
+    /// Mail outside the inbox too: archived and sent, never spam or trash.
+    pub all_mail: bool,
+    /// Drive files by when they last changed, not by how well they match.
+    pub newest_first: bool,
+    /// The day it is, for a calendar search with one end left open.
+    pub today: Option<Day>,
+}
+
+impl Query {
+    /// Whether mail is looked for in the inbox alone: so, unless the query
+    /// itself says where.
+    fn inbox_only(&self) -> bool {
+        !self.all_mail && !names_a_place(&self.words)
+    }
+
+    /// The days a calendar search covers. Google fills in an end left open
+    /// with now, or with a week after the start, so both are always given: a
+    /// year past the day that was named, or past today if that is further.
+    fn calendar_days(&self) -> Option<(Day, Day)> {
+        let today = self.today.as_ref();
+        match (&self.after, &self.before) {
+            (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+            (Some(a), None) => Some((a.clone(), today.map_or(a, |t| t.max(a)).years_on(1))),
+            (None, Some(b)) => Some((today.map_or(b, |t| t.min(b)).years_on(-1), b.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// What a search of `service` that found nothing did not cover.
+    pub fn left_out(&self, service: Service) -> Option<String> {
+        match service {
+            Service::Gmail if self.inbox_only() => Some(
+                "Only the inbox was searched: set `all_mail` for archived and sent mail too."
+                    .into(),
+            ),
+            Service::Calendar => Some(match self.calendar_days() {
+                Some((from, to)) => format!(
+                    "Only the main calendar was searched, from {} up to {}.",
+                    from.0, to.0
+                ),
+                None => "Only the main calendar was searched.".into(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a Gmail query says where to look. `from:me` does: what the user
+/// sent is not in the inbox.
+fn names_a_place(words: &str) -> bool {
+    // What is in quotes is text to find.
+    let outside: String = words.split('"').step_by(2).collect::<Vec<_>>().join(" ");
+    outside
+        .to_lowercase()
+        .split(|c: char| c.is_whitespace() || "(){}".contains(c))
+        .map(|w| w.trim_start_matches(['-', '+']))
+        .any(|w| {
+            w == "from:me"
+                || ["in:", "label:", "rfc822msgid:", "is:snoozed"]
+                    .iter()
+                    .any(|p| w.starts_with(p))
+        })
+}
+
+/// The id in the web address of a Drive file or a Google Doc, Sheet or the
+/// like. `None` for any other text.
+pub fn drive_id(link: &str) -> Option<String> {
+    let link = link.trim();
+    let url = match url::Url::parse(link) {
+        Ok(u) => u,
+        Err(_) => url::Url::parse(&format!("https://{link}")).ok()?,
+    };
+    if !matches!(url.scheme(), "https" | "http")
+        || !matches!(url.host_str(), Some("docs.google.com" | "drive.google.com"))
+    {
+        return None;
+    }
+    let parts: Vec<&str> = url.path_segments()?.collect();
+    let in_path = parts
+        .windows(2)
+        .find(|w| matches!(w[0], "d" | "folders"))
+        .map(|w| w[1].to_string());
+    in_path
+        .or_else(|| {
+            url.query_pairs()
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.into_owned())
+        })
+        // `/d/e/…` is a published copy, which has no id of the file.
+        .filter(|id| {
+            id.len() >= 10
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 /// Why there is no answer from one service.
@@ -202,11 +305,16 @@ fn search_call(service: Service, q: &Query) -> (&'static str, Value) {
     let words = q.words.trim();
     match service {
         Service::Gmail => {
-            let mut text = if words.contains(" OR ") && (q.after.is_some() || q.before.is_some()) {
+            let inbox = q.inbox_only();
+            let more = inbox || q.after.is_some() || q.before.is_some();
+            let mut text = if words.contains(" OR ") && more {
                 format!("({words})")
             } else {
                 words.to_string()
             };
+            if inbox {
+                text.push_str(" in:inbox");
+            }
             for (name, day) in [("after", &q.after), ("before", &q.before)] {
                 if let Some(d) = day {
                     text.push_str(&format!(" {name}:{}", d.0.replace('-', "/")));
@@ -232,14 +340,19 @@ fn search_call(service: Service, q: &Query) -> (&'static str, Value) {
                     parts.push(format!("modifiedTime {op} '{}T00:00:00Z'", d.0));
                 }
             }
-            (
-                "search_files",
-                json!({
-                    "query": parts.join(" and "),
-                    "pageSize": MAX_RESULTS,
-                    "snippetVerbosity": "BRIEF",
-                }),
-            )
+            if parts.is_empty() {
+                parts.push("trashed = false".to_string());
+            }
+            let mut args = json!({
+                "query": parts.join(" and "),
+                "pageSize": MAX_RESULTS,
+                "snippetVerbosity": "BRIEF",
+            });
+            // With no words there is nothing for a file to match well.
+            if q.newest_first || words.is_empty() {
+                args["orderBy"] = json!("modifiedTime desc");
+            }
+            ("search_files", args)
         }
         // Google's own search knows meanings but no dates; the list knows
         // dates but only exact words.
@@ -252,10 +365,13 @@ fn search_call(service: Service, q: &Query) -> (&'static str, Value) {
             if !words.is_empty() {
                 args["fullText"] = json!(words);
             }
-            for (name, day) in [("startTime", &q.after), ("endTime", &q.before)] {
-                if let Some(d) = day {
-                    args[name] = json!(format!("{}T00:00:00", d.0));
-                }
+            if let Some((from, to)) = q.calendar_days() {
+                args["startTime"] = json!(format!("{}T00:00:00", from.0));
+                args["endTime"] = json!(format!("{}T00:00:00", to.0));
+            }
+            // Before a day: those nearest to it, not the oldest.
+            if q.after.is_none() && q.before.is_some() {
+                args["orderBy"] = json!("startTimeDesc");
             }
             ("list_events", args)
         }
@@ -964,6 +1080,8 @@ mod tests {
             words: words.into(),
             after: after.and_then(Day::parse),
             before: before.and_then(Day::parse),
+            today: Day::parse("2027-01-01"),
+            ..Query::default()
         }
     }
 
@@ -1016,14 +1134,14 @@ mod tests {
         let args = |s, q: &Query| search_call(s, q).1;
         assert_eq!(
             args(Service::Gmail, &q)["query"],
-            "budget after:2026/12/01 before:2027/01/01"
+            "budget in:inbox after:2026/12/01 before:2027/01/01"
         );
         assert_eq!(
             args(
                 Service::Gmail,
                 &query("from:a OR from:b", Some("2026-12-01"), None)
             )["query"],
-            "(from:a OR from:b) after:2026/12/01"
+            "(from:a OR from:b) in:inbox after:2026/12/01"
         );
         assert_eq!(
             args(Service::Drive, &q)["query"],
@@ -1044,6 +1162,113 @@ mod tests {
             search_call(Service::Calendar, &query("budget", None, None)).0,
             "search_events"
         );
+    }
+
+    #[test]
+    fn mail_is_the_inbox_unless_the_query_says_where() {
+        let sent = |q: &Query| search_call(Service::Gmail, q).1["query"].clone();
+        for (words, whole) in [
+            ("budget", "budget in:inbox"),
+            ("a OR b", "(a OR b) in:inbox"),
+            (
+                "is:unread category:social",
+                "is:unread category:social in:inbox",
+            ),
+            // Text to find, not a place.
+            (r#""check in: noon""#, r#""check in: noon" in:inbox"#),
+            ("plugin:x", "plugin:x in:inbox"),
+            ("budget in:sent", "budget in:sent"),
+            ("(In:Anywhere budget)", "(In:Anywhere budget)"),
+            ("budget -in:archive", "budget -in:archive"),
+            (r#"label:"Board Prep""#, r#"label:"Board Prep""#),
+            ("from:me budget", "from:me budget"),
+            ("from:melissa", "from:melissa in:inbox"),
+        ] {
+            assert_eq!(sent(&query(words, None, None)), whole);
+        }
+        let all = Query {
+            all_mail: true,
+            ..query("budget", None, None)
+        };
+        assert_eq!(sent(&all), "budget");
+        assert!(all.left_out(Service::Gmail).is_none());
+        let inbox = query("budget", None, None).left_out(Service::Gmail);
+        assert!(inbox.unwrap().contains("all_mail"));
+    }
+
+    #[test]
+    fn drive_files_come_by_match_or_newest_first() {
+        let args = |q: &Query| search_call(Service::Drive, q).1;
+        assert!(args(&query("budget", None, None)).get("orderBy").is_none());
+        let newest = |words: &str| {
+            args(&Query {
+                newest_first: true,
+                ..query(words, None, None)
+            })
+        };
+        assert_eq!(newest("budget")["query"], "fullText contains 'budget'");
+        assert_eq!(newest("budget")["orderBy"], "modifiedTime desc");
+        assert_eq!(newest("")["query"], "trashed = false");
+        let dated = args(&query("", Some("2026-12-01"), None));
+        assert_eq!(dated["orderBy"], "modifiedTime desc");
+    }
+
+    #[test]
+    fn a_calendar_search_has_both_ends() {
+        let days = |after, before| {
+            let args = search_call(Service::Calendar, &query("x", after, before)).1;
+            let day = |n: &str| args[n].as_str().unwrap()[..10].to_string();
+            let order = args["orderBy"].as_str().unwrap().to_string();
+            (day("startTime"), day("endTime"), order)
+        };
+        let is = |a: &str, b: &str, o: &str| (a.to_string(), b.to_string(), o.to_string());
+        assert_eq!(
+            days(Some("2026-12-01"), Some("2026-12-05")),
+            is("2026-12-01", "2026-12-05", "startTime")
+        );
+        // Long past: up to now and beyond. To come: a year from there.
+        assert_eq!(
+            days(Some("2020-03-01"), None),
+            is("2020-03-01", "2028-01-01", "startTime")
+        );
+        assert_eq!(
+            days(Some("2028-02-29"), None),
+            is("2028-02-29", "2029-02-28", "startTime")
+        );
+        assert_eq!(
+            days(None, Some("2026-06-01")),
+            is("2025-06-01", "2026-06-01", "startTimeDesc")
+        );
+        assert_eq!(
+            days(None, Some("2027-06-01")),
+            is("2026-01-01", "2027-06-01", "startTimeDesc")
+        );
+    }
+
+    #[test]
+    fn a_drive_address_names_its_file() {
+        const ID: &str = "1AbC-dEf_gHiJkLmNoP";
+        for link in [
+            "https://docs.google.com/document/d/1AbC-dEf_gHiJkLmNoP/edit?tab=t.0#heading=h.1",
+            "https://docs.google.com/spreadsheets/u/1/d/1AbC-dEf_gHiJkLmNoP/edit#gid=0",
+            "https://drive.google.com/file/d/1AbC-dEf_gHiJkLmNoP/view?usp=sharing",
+            "https://drive.google.com/open?id=1AbC-dEf_gHiJkLmNoP",
+            " docs.google.com/presentation/d/1AbC-dEf_gHiJkLmNoP ",
+        ] {
+            assert_eq!(drive_id(link).as_deref(), Some(ID), "{link}");
+        }
+        for other in [
+            "drive/me/1AbC-dEf_gHiJkLmNoP",
+            "gmail/me/docs.google.com/d/1AbC-dEf_gHiJkLmNoP",
+            "https://docs.google.com/document/d/e/2PACX-1vQabcdef/pub",
+            "https://docs.google.com.evil.example/document/d/1AbC-dEf_gHiJkLmNoP",
+            "https://evil.example/d/1AbC-dEf_gHiJkLmNoP",
+            "https://drive.google.com/open?id=1AbC'dEf%20gHiJkLmNoP",
+            "1AbC-dEf_gHiJkLmNoP",
+            "",
+        ] {
+            assert_eq!(drive_id(other), None, "{other}");
+        }
     }
 
     #[tokio::test]

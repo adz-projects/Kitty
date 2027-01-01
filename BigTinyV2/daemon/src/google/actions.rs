@@ -2513,6 +2513,8 @@ impl Action {
                      with google_search{}, and tell the user.",
                     if self.tool == MAIL_SEND {
                         " (query \"in:sent\", sources [\"gmail\"])"
+                    } else if self.tool == MAIL_ORGANIZE {
+                        " (sources [\"gmail\"], `all_mail` true)"
                     } else {
                         ""
                     }
