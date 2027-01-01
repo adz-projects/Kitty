@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "adaptive-pathway"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3697,7 +3697,7 @@ dependencies = [
 
 [[package]]
 name = "kitty"
-version = "1.7.5"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "bigtiny2-client",
@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-tools"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-wasm"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3832,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "kitty-web"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "memorabilia"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "async-trait",
  "chrono",

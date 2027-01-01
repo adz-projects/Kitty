@@ -12,9 +12,9 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
-## Unreleased ↔ BigTiny 3.1.6: permissions for each provider
+## Kitty 1.8.0 ↔ BigTiny 3.1.6: permissions for each provider, and Google
 
-API version unchanged (3): a provider row without `config.access` behaves exactly as before, so other apps are not
+API version unchanged (3); the tool plugins are **2.1.5**. A provider row without `config.access` behaves exactly as before, so other apps are not
 affected. New: `config.access`, the session keys `access_full` and `access_ceiling`, `access` on `hitl_pause` and pending
 approvals, `scope` on stored rules (migration 047), and `no_learn` on messages (migration 048), which keeps what was said
 with memory off out of learning. API.md, "What a provider's model may do".
