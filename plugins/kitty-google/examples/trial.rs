@@ -274,6 +274,7 @@ fn kind_of(e: &kitty_google::client::Error) -> String {
         Rpc { code, .. } => format!("rpc {code}"),
         Unauthorized => "unauthorized".into(),
         Forbidden(_) => "forbidden".into(),
+        NotSent(_) => "not sent".into(),
         Busy { .. } => "busy".into(),
         Unreachable(_) => "unreachable".into(),
         NoReply(_) => "no reply".into(),

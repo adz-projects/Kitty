@@ -72,7 +72,7 @@ pub enum Error {
     /// The refresh token no longer works: the user has to sign in again.
     #[error("this account has to be signed in again")]
     SignInAgain,
-    #[error("Google refused the sign-in: {0}")]
+    #[error("Google refused: {0}")]
     Google(String),
     #[error("Google could not be reached: {0}")]
     Unreachable(String),
@@ -90,7 +90,10 @@ impl ClientKey {
             return Err(Error::NotAClientFile);
         };
         let id = body["client_id"].as_str().ok_or(Error::NotAClientFile)?;
-        if !id.ends_with(".apps.googleusercontent.com") {
+        if id
+            .strip_suffix(".apps.googleusercontent.com")
+            .is_none_or(str::is_empty)
+        {
             return Err(Error::NotAClientFile);
         }
         if kind == ClientKind::Web
@@ -102,10 +105,15 @@ impl ClientKey {
         }
         Ok(Self {
             id: id.to_string(),
-            secret: body["client_secret"].as_str().map(Secret::new),
+            secret: given(&body["client_secret"]),
             kind,
         })
     }
+}
+
+/// A secret that is there: an empty one is none.
+fn given(v: &Value) -> Option<Secret> {
+    v.as_str().filter(|s| !s.is_empty()).map(Secret::new)
 }
 
 /// What a finished sign-in, or a refresh, brings.
@@ -181,12 +189,10 @@ impl OAuth {
             }));
         }
         Ok(Tokens {
-            access: v["access_token"]
-                .as_str()
-                .map(Secret::new)
+            access: given(&v["access_token"])
                 .ok_or_else(|| Error::Google("it sent no access token".into()))?,
             expires_in: Duration::from_secs(v["expires_in"].as_u64().unwrap_or(0)),
-            refresh: v["refresh_token"].as_str().map(Secret::new),
+            refresh: given(&v["refresh_token"]),
             granted: v["scope"]
                 .as_str()
                 .unwrap_or_default()
@@ -277,6 +283,12 @@ fn not_listening(e: std::io::Error, port: u16) -> Error {
         std::io::ErrorKind::AddrInUse => format!(
             "another program is using port {port}. Close it, or restart the computer, and try again"
         ),
+        // On Windows: held by a program that shares it with nobody, or set
+        // aside by the system.
+        std::io::ErrorKind::PermissionDenied => format!(
+            "port {port} is not free. Close programs that may use it, or restart the computer, \
+             and try again"
+        ),
         _ => e.to_string(),
     })
 }
@@ -302,7 +314,12 @@ impl SignIn {
             ClientKind::Web => match TcpListener::bind(("::1", port)).await {
                 Ok(l) => Some(l),
                 // Whoever has it would be sent Google's answer instead.
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
                     return Err(not_listening(e, port))
                 }
                 // No IPv6 here.
@@ -351,6 +368,8 @@ impl SignIn {
         let code = tokio::time::timeout(wait, self.code())
             .await
             .map_err(|_| Error::TimedOut)??;
+        // The browser has come back; nothing else is to be answered.
+        drop((self.listener, self.listener6));
         let tokens = oauth
             .tokens(
                 &self.key,
@@ -394,7 +413,18 @@ impl SignIn {
                 // Browsers open connections they never use, so each is read
                 // on its own.
                 accepted = accepted => {
-                    let (stream, _) = accepted.map_err(|e| Error::Listener(e.to_string()))?;
+                    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+                    let stream = match accepted {
+                        Ok((stream, _)) => stream,
+                        // A browser that hung up again at once.
+                        Err(e)
+                            if [ConnectionAborted, ConnectionReset, Interrupted]
+                                .contains(&e.kind()) =>
+                        {
+                            continue
+                        }
+                        Err(e) => return Err(Error::Listener(e.to_string())),
+                    };
                     let (tx, path, state) = (tx.clone(), self.path.clone(), self.state.clone());
                     tokio::spawn(async move {
                         let answer = read_return(stream, &path, &state);
@@ -422,10 +452,15 @@ async fn read_return(
     while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
         let mut part = [0u8; 2048];
         let n = stream.read(&mut part).await.ok()?;
-        if n == 0 || raw.len() + n > MAX_REQUEST_BYTES {
+        if n == 0 {
             return None;
         }
         raw.extend_from_slice(&part[..n]);
+        // Cookies of everything on `localhost` can come along. What counts is
+        // in the first line.
+        if raw.len() > MAX_REQUEST_BYTES {
+            break;
+        }
     }
     let head = String::from_utf8_lossy(&raw);
     let outcome = parse_return(head.lines().next()?, path, state);
@@ -459,12 +494,17 @@ async fn read_return(
 }
 
 fn page(title: &str, text: &str) -> String {
+    let text = match text {
+        "" => String::new(),
+        t => format!("<p>{t}</p>"),
+    };
     format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>\
+         <link rel=\"icon\" href=\"data:,\">\
          <style>:root{{color-scheme:light dark}}\
          body{{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem}}\
-         h1{{font-size:1.4rem}}</style><h1>{title}</h1><p>{text}</p>"
+         h1{{font-size:1.4rem}}</style><h1>{title}</h1>{text}"
     )
 }
 
@@ -568,8 +608,15 @@ mod tests {
                 Err(Error::NotAClientFile)
             ));
         }
-        let fake = file("installed", json!({"client_id": "someone-else"}));
-        assert!(ClientKey::from_file_text(&fake).is_err());
+        for id in ["someone-else", ".apps.googleusercontent.com"] {
+            let fake = file("installed", json!({ "client_id": id }));
+            assert!(ClientKey::from_file_text(&fake).is_err());
+        }
+        let no_secret = file("installed", json!({"client_secret": ""}));
+        assert!(ClientKey::from_file_text(&no_secret)
+            .unwrap()
+            .secret
+            .is_none());
     }
 
     #[test]
@@ -658,6 +705,26 @@ mod tests {
             challenge(&sent["code_verifier"]),
             query(&url, "code_challenge")
         );
+    }
+
+    #[tokio::test]
+    async fn other_programs_cookies_do_not_stop_it() {
+        let sign_in = SignIn::start(&desktop(), &["s1"], None).await.unwrap();
+        let back = format!(
+            "{}?state={}&code=c",
+            query(&sign_in.url, "redirect_uri"),
+            query(&sign_in.url, "state")
+        );
+        let port = url::Url::parse(&back).unwrap().port().unwrap();
+        let browser = async {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let path = back.split_once(&port.to_string()).unwrap().1;
+            let cookies = "c=1; ".repeat(MAX_REQUEST_BYTES / 4);
+            let request = format!("GET {path} HTTP/1.1\r\nCookie: {cookies}\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.ok();
+        };
+        let (code, ()) = tokio::join!(sign_in.code(), browser);
+        assert_eq!(code.unwrap().expose(), "c");
     }
 
     #[tokio::test]

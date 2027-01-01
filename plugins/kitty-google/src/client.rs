@@ -163,6 +163,9 @@ pub enum Error {
     Unauthorized,
     #[error("Google refused: {0}")]
     Forbidden(String),
+    /// Nothing was asked of Google: there was no token to ask with.
+    #[error("{0}")]
+    NotSent(String),
     #[error("Google is limiting requests")]
     Busy { retry_after: Option<Duration> },
     #[error("Google could not be reached: {0}")]
@@ -404,7 +407,7 @@ fn last_event(text: &str) -> Option<Value> {
                 .collect();
             serde_json::from_str::<Value>(&data.join("\n")).ok()
         })
-        .filter(|v| v.get("result").is_some() || v.get("error").is_some())
+        .filter(|v| !v["result"].is_null() || !v["error"].is_null())
         .last()
 }
 
@@ -413,9 +416,15 @@ fn last_event(text: &str) -> Option<Value> {
 fn error_text(message: Option<&Value>) -> String {
     message
         .and_then(|m| {
-            m["error"]["message"]
-                .as_str()
-                .or_else(|| m["result"]["content"][0]["text"].as_str())
+            [
+                &m["error"]["message"],
+                &m["result"]["content"][0]["text"],
+                // Google's sign-in service words it like this.
+                &m["error_description"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.trim().is_empty())
         })
         .unwrap_or("no reason given")
         .to_string()
@@ -470,13 +479,13 @@ fn read_form(call: &Call, result: &Map<String, Value>) -> Option<Form> {
     }
     let fields = params["requestedSchema"]["properties"].as_object()?;
     let (field, schema) = fields.iter().next().filter(|_| fields.len() == 1)?;
-    let offered: Vec<String> = schema["enum"]
-        .as_array()?
+    let choices = schema["enum"].as_array()?;
+    let offered: Vec<String> = choices
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     let label = |choice: &str| {
-        let i = offered.iter().position(|o| o == choice)?;
+        let i = choices.iter().position(|o| o == choice)?;
         Some(
             schema["enumNames"][i]
                 .as_str()
@@ -486,7 +495,7 @@ fn read_form(call: &Call, result: &Map<String, Value>) -> Option<Form> {
     };
     Some(Form {
         call: call.clone(),
-        state: result.get("requestState")?.clone(),
+        state: result.get("requestState").filter(|s| !s.is_null())?.clone(),
         request: request.clone(),
         field: field.clone(),
         message: params["message"].as_str()?.to_string(),
@@ -667,6 +676,13 @@ mod tests {
         ] {
             assert!(matches!(read(form(choices)), Reply::AsksSomethingElse));
         }
+        // The labels go by place, whatever else is in the list.
+        let odd = read(form(json!(["ALLOW_ONCE", null, "DENY_ONCE"])));
+        assert!(matches!(odd, Reply::Asks(f) if f.deny_label == "Nein"));
+        let mut lost = form(all_choices());
+        lost["result"]["requestState"] = Value::Null;
+        assert!(matches!(read(lost), Reply::AsksSomethingElse));
+
         let mut more = form(all_choices());
         let fields = &mut more["result"]["inputRequests"]["approval_choice"]["params"]
             ["requestedSchema"]["properties"];
@@ -686,9 +702,10 @@ mod tests {
     #[tokio::test]
     async fn an_event_stream_reads_like_json() {
         let text = format!(
-            ": hello\r\n\r\nevent: message\r\ndata: {}\r\n\r\ndata: {}\r\n\r\n",
+            ": hello\r\n\r\nevent: message\r\ndata: {}\r\n\r\ndata: {}\r\n\r\ndata: {}\r\n\r\n",
             json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
             done("streamed"),
+            json!({"jsonrpc": "2.0", "result": null, "error": null}),
         );
         let server = FakeServer::start(vec![Canned::text(200, "text/event-stream", &text)]).await;
         let reply = client(&server)

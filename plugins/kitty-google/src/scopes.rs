@@ -86,6 +86,11 @@ pub fn can_write(service: Service, granted: &BTreeSet<String>) -> bool {
     has_any(granted, any)
 }
 
+/// Whether `granted` lets Drive files Kitty did not make be changed.
+pub fn can_write_all_files(granted: &BTreeSet<String>) -> bool {
+    has_any(granted, &["drive"])
+}
+
 fn has_any(granted: &BTreeSet<String>, names: &[&str]) -> bool {
     granted
         .iter()

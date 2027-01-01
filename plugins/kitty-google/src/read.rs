@@ -440,7 +440,8 @@ fn encoded(data: &Value, plain: &str) -> Option<Vec<u8>> {
                 if name == "id"
                     || is(&[
                         "fileid", "driveid", "mime", "title", "name", "url", "link", "hash",
-                        "checksum", "md5", "sha1", "sha256", "token",
+                        "checksum", "md5", "sha1", "sha256", "token", "type", "encoding", "size",
+                        "length", "snippet",
                     ]) => {}
             Value::String(s) => out.push((is(&["content", "data", "base64", "blob", "bytes"]), s)),
             Value::Array(l) => l.iter().for_each(|v| strings(&name, v, out)),
@@ -450,22 +451,26 @@ fn encoded(data: &Value, plain: &str) -> Option<Vec<u8>> {
     }
     let mut all = Vec::new();
     strings("", data, &mut all);
+    let empty = all.iter().any(|(named, s)| *named && s.is_empty());
     if data.is_null() {
         all.push((true, plain));
     }
     all.sort_by_key(|(named, s)| std::cmp::Reverse((*named, s.len())));
-    all.into_iter().find_map(|(named, s)| {
-        let s: String = s.split_whitespace().collect();
-        let s = s.trim_end_matches('=');
-        // A short one counts only where contents are said to be.
-        if s.is_empty() || (!named && s.len() < 8) {
-            return None;
-        }
-        STANDARD_NO_PAD
-            .decode(s)
-            .or_else(|_| URL_SAFE_NO_PAD.decode(s))
-            .ok()
-    })
+    all.into_iter()
+        .find_map(|(named, s)| {
+            let s: String = s.split_whitespace().collect();
+            let s = s.trim_end_matches('=');
+            // A short one counts only where contents are said to be.
+            if s.is_empty() || (!named && s.len() < 8) {
+                return None;
+            }
+            STANDARD_NO_PAD
+                .decode(s)
+                .or_else(|_| URL_SAFE_NO_PAD.decode(s))
+                .ok()
+        })
+        // A file with nothing in it is a file.
+        .or_else(|| empty.then(Vec::new))
 }
 
 // ---------------------------------------------------------------------------
@@ -477,12 +482,20 @@ pub(crate) fn text(v: &Value, name: &str) -> String {
 
 /// One line, entities decoded, cut at a word.
 fn extract(raw: &str) -> String {
-    let line = one_line(&plain(raw));
+    shortened(one_line(&plain(raw)))
+}
+
+fn shortened(line: String) -> String {
     if line.chars().count() <= EXTRACT_CHARS {
         return line;
     }
     let cut: String = line.chars().take(EXTRACT_CHARS).collect();
-    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a))
+    let whole_words = cut
+        .rsplit_once(' ')
+        .map(|(a, _)| a)
+        // One long address at the end is worth more cut than left out.
+        .filter(|a| a.len() * 2 > cut.len());
+    format!("{}…", whole_words.unwrap_or(&cut))
 }
 
 /// Text from what may be HTML: tags dropped, the usual entities decoded.
@@ -509,16 +522,26 @@ fn plain(raw: &str) -> String {
         let is_tag = !name.is_empty() && after.is_some_and(|c| " \t\r\n/>".contains(c));
         match tag_end(tail).filter(|_| is_tag) {
             // What is in these is for the browser, not for a reader.
-            Some(_) if !tail.starts_with("</") && ["style", "script"].contains(&name.as_str()) => {
-                let close = format!("</{name}");
+            Some(end)
+                if !tail.starts_with("</") && ["style", "script"].contains(&name.as_str()) =>
+            {
                 rest = tail
-                    .to_ascii_lowercase()
-                    .find(&close)
-                    .map_or("", |at| &tail[at..]);
+                    .match_indices("</")
+                    .map(|(at, _)| &tail[at..])
+                    .find(|t| {
+                        t[2..]
+                            .get(..name.len())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                    })
+                    // Never closed: then only the tag goes.
+                    .unwrap_or(&tail[end + 1..]);
             }
             Some(end) => {
-                if ["br", "p", "div", "li", "tr"].contains(&name.as_str()) {
-                    out.push('\n');
+                match name.as_str() {
+                    "br" | "p" | "div" | "li" | "tr" | "table" | "h1" | "h2" | "h3" | "h4"
+                    | "h5" | "h6" | "blockquote" => out.push('\n'),
+                    "td" | "th" => out.push(' '),
+                    _ => {}
                 }
                 rest = &tail[end + 1..];
             }
@@ -537,8 +560,11 @@ const MAX_TAG_CHARS: usize = 8 * 1024;
 
 /// Where the tag `text` starts with ends: a `>` inside quotes does not end it.
 fn tag_end(text: &str) -> Option<usize> {
-    let mut quote = None;
+    let (mut quote, mut first) = (None, None);
     for (i, c) in text.char_indices().take(MAX_TAG_CHARS) {
+        if c == '>' {
+            first = first.or(Some(i));
+        }
         match (quote, c) {
             (None, '>') => return Some(i),
             (None, '"' | '\'') => quote = Some(c),
@@ -547,7 +573,7 @@ fn tag_end(text: &str) -> Option<usize> {
         }
     }
     // A quote nobody closed.
-    text.find('>')
+    first
 }
 
 /// `&amp;`, `&#39;`, `&#x27;` and the like, each decoded once.
@@ -568,6 +594,14 @@ fn entities(text: &str) -> String {
             "apos" => Some('\''),
             "nbsp" => Some(' '),
             "amp" => Some('&'),
+            "mdash" => Some('\u{2014}'),
+            "ndash" => Some('\u{2013}'),
+            "hellip" => Some('\u{2026}'),
+            "lsquo" => Some('\u{2018}'),
+            "rsquo" => Some('\u{2019}'),
+            "ldquo" => Some('\u{201C}'),
+            "rdquo" => Some('\u{201D}'),
+            "bull" => Some('\u{2022}'),
             n => {
                 let n = n.strip_prefix('#')?;
                 let code = match n.strip_prefix(['x', 'X']) {
@@ -705,7 +739,8 @@ fn thread(v: &Value) -> Document {
         title: messages
             .first()
             .map(|m| text(m, "subject"))
-            .unwrap_or_default(),
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "(no subject)".to_string()),
         text: out,
         link: text(v, "viewUrl"),
     }
@@ -736,7 +771,9 @@ fn file_kind(mime: &str) -> String {
         "application/pdf" => "PDF".into(),
         m if m.contains("wordprocessingml") || m == "application/msword" => "Word".into(),
         m if m.contains("spreadsheetml") || m == "application/vnd.ms-excel" => "Excel".into(),
-        m if m.contains("presentationml") => "PowerPoint".into(),
+        m if m.contains("presentationml") || m == "application/vnd.ms-powerpoint" => {
+            "PowerPoint".into()
+        }
         "" => "file".into(),
         m => m.to_string(),
     }
@@ -768,14 +805,17 @@ fn guests(e: &Value) -> String {
         .into_iter()
         .flatten()
         .filter(|a| a["self"] != true && a["resource"] != true)
-        .map(
-            |a| match a["displayName"].as_str().filter(|n| !n.is_empty()) {
-                Some(n) => format!("{n} <{}>", text(a, "email")),
-                None => text(a, "email"),
-            },
-        )
+        .map(named)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn named(person: &Value) -> String {
+    let email = text(person, "email");
+    match person["displayName"].as_str().filter(|n| !n.is_empty()) {
+        Some(n) if *n != email => format!("{n} <{email}>"),
+        _ => email,
+    }
 }
 
 fn event_item(e: &Value) -> Item {
@@ -793,7 +833,8 @@ fn event_item(e: &Value) -> Item {
             s if s.is_empty() => "(no title)".into(),
             s => s,
         },
-        who: extract(&guests(e)),
+        // Names and addresses, no HTML.
+        who: shortened(one_line(&guests(e))),
         when: event_when(e),
         extract: extract(&extract_of),
         link: text(e, "htmlLink"),
@@ -804,7 +845,7 @@ fn event(e: &Value) -> Document {
     let mut lines = vec![format!("When: {}", event_when(e))];
     for (label, value) in [
         ("Where", text(e, "location")),
-        ("Organizer", text(&e["organizer"], "email")),
+        ("Organizer", named(&e["organizer"])),
         ("Guests", guests(e)),
         (
             "Video call",
@@ -1101,6 +1142,21 @@ mod tests {
             Some(b"hello world".to_vec())
         );
         assert_eq!(found(json!({"id": "aGVsbG8gd29ybGQ="})), None);
+        // What is said about the contents is not the contents.
+        assert_eq!(
+            found(json!({
+                "content": "aGk=",
+                "contentType": "application/json",
+                "contentEncoding": "base64",
+                "sizeBytes": "1024",
+            })),
+            Some(b"hi".to_vec())
+        );
+        // A file can be empty.
+        assert_eq!(
+            found(json!({"content": "", "contentType": "text/plain"})),
+            Some(Vec::new())
+        );
     }
 
     #[tokio::test]
@@ -1136,9 +1192,16 @@ mod tests {
                 "don\u{2019}t &lt; 'now' &bogus; AT&T",
             ),
             ("a < b <ana@example.com>", "a < b <ana@example.com>"),
+            ("<STYLE>x</Style>Hi<script/> there", "Hi there"),
+            (
+                "<h1>Plan</h1><td>a</td><td>b</td> 1&ndash;2",
+                "\nPlan\n a  b  1\u{2013}2",
+            ),
         ] {
             assert_eq!(plain(html), text);
         }
+        let long = format!("See https://example.com/{}", "a".repeat(600));
+        assert!(extract(&long).starts_with("See https://example.com/aaa"));
     }
 
     #[tokio::test]

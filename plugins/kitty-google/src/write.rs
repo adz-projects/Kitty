@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::client::{Client, Service};
+use crate::client::{Client, Error, Service};
 use crate::read::{call, event_when, text, Problem};
 use crate::Secret;
 
@@ -52,7 +52,7 @@ pub async fn file(
     let people = match people {
         Ok(v) if !text(&v, "nextPageToken").is_empty() => Value::Null,
         Ok(mut v) => v["permissions"].take(),
-        Err(Problem::Refused(_)) => Value::Null,
+        Err(Problem::Refused(_) | Problem::Call(Error::Forbidden(_))) => Value::Null,
         Err(e) => return Err(e),
     };
     Ok(json!({"file": file, "people": people}))
@@ -104,7 +104,7 @@ pub fn event_is_private(event: &Value) -> bool {
         // Some guests were left out of the list.
         && event["attendeesOmitted"] != true
         // Anyone who can see the calendar reads it.
-        && event["visibility"] != "public"
+        && !text(event, "visibility").eq_ignore_ascii_case("public")
         && event["organizer"]["self"] == true
 }
 
@@ -155,7 +155,12 @@ pub fn reply_to(message: &Value, me: &str, all: bool) -> (Vec<String>, Vec<Strin
             .collect()
     };
     let mut to = if same_address(&sender, me) {
-        list("toRecipients")
+        let all = list("toRecipients");
+        match others(all.clone(), &[]) {
+            // Only to the user: then the answer is too.
+            l if l.is_empty() => all,
+            l => l,
+        }
     } else {
         // Nobody, when Google does not say who it is from.
         once(
@@ -219,34 +224,45 @@ pub fn one_line(text: &str) -> String {
 /// that nothing makes links of them; a sender could put them into a subject
 /// to make it read as another.
 pub fn visible(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, c) in chars.iter().enumerate() {
-        match c {
-            '\u{FF20}' => out.push('@'),
-            // Joins the parts of one emoji.
-            '\u{200D}'
-                if i > 0
-                    && !chars[i - 1].is_ascii()
-                    && chars.get(i + 1).is_some_and(|n| !n.is_ascii()) =>
-            {
-                out.push(*c)
-            }
-            '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            // Invisible copies of the ASCII letters.
-            | '\u{E0000}'..='\u{E007F}' => {}
-            c if c.is_control() && !['\n', '\r', '\t'].contains(c) => {}
-            c => out.push(*c),
-        }
-    }
-    out
+    const JOINER: char = '\u{200D}';
+    let hidden = |c: char| match c {
+        '\u{00AD}'
+        | '\u{034F}'
+        | '\u{061C}'
+        // Letters that are drawn as nothing.
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{3164}'
+        | '\u{FFA0}'
+        | '\u{180E}'
+        | '\u{200B}'
+        | '\u{200C}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        // Invisible copies of the ASCII letters, and marks that can carry any
+        // text.
+        | '\u{E0000}'..='\u{E007F}'
+        | '\u{E0100}'..='\u{E01EF}' => true,
+        c => c.is_control() && !['\n', '\r', '\t'].contains(&c),
+    };
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|c| !hidden(*c))
+        .map(|c| if c == '\u{FF20}' { '@' } else { c })
+        .collect();
+    // It joins the parts of one emoji, and has no business elsewhere.
+    let part = |c: Option<&char>| c.is_some_and(|c| !c.is_ascii() && *c != JOINER);
+    (0..chars.len())
+        .filter(|&i| {
+            chars[i] != JOINER
+                || (part(i.checked_sub(1).and_then(|b| chars.get(b))) && part(chars.get(i + 1)))
+        })
+        .map(|i| chars[i])
+        .collect()
 }
 
 #[cfg(test)]
@@ -359,6 +375,12 @@ mod tests {
         // The user's own message: on to the same people, not to themself.
         let mine = json!({"sender": "ME@example.com", "toRecipients": ["bo@example.com"]});
         assert_eq!(reply_to(&mine, ME, false).0, list(&["bo@example.com"]));
+        let also_me = json!({
+            "sender": ME, "toRecipients": ["me@example.com", "bo@example.com"],
+        });
+        assert_eq!(reply_to(&also_me, ME, false).0, list(&["bo@example.com"]));
+        let only_me = json!({"sender": ME, "toRecipients": [ME]});
+        assert_eq!(reply_to(&only_me, ME, false).0, list(&[ME]));
         // Nobody twice, and nobody at all when Google does not say.
         let twice = json!({
             "sender": "ana@example.com",
@@ -394,5 +416,10 @@ mod tests {
         assert_eq!(one_line("Invoice\u{202E}fdp\n\n now "), "Invoicefdp now");
         let family = "\u{1F468}\u{200D}\u{1F467}";
         assert_eq!(visible(family), family);
+        // Joining nothing that is left.
+        assert_eq!(
+            visible("\u{E9}\u{200D}\u{200B}\u{200D}\u{3164}\u{E0101}b"),
+            "\u{E9}b"
+        );
     }
 }
