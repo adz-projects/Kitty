@@ -33,6 +33,18 @@ file tool's path that starts with `~/`: it leads to the user's home folder, and 
 Settings → MCP servers has one web card, with the Brave key, the Firecrawl key and the Wikipedia contact on it. The
 engine's `plan` server is not listed; one that had been switched off there comes back on.
 
+Google (`docs/GOOGLE_PLAN.md`): new `/api/google/...` routes, the in-process `google` server, migration
+049 (`google_accounts`), the session keys `has_google_content` and `google_only`, and `card` on `HitlPause` and pending actions. Off until the user switches it on, and another app
+sees neither accounts nor tools. Kitty calls these servers of Google's, checked 2027-01-01 with MCP version 2026-07-28:
+Gmail, Drive, Calendar, Tasks and People. Reading uses `search_threads`, `get_thread`, `search_files`, `get_file_metadata`,
+`list_recent_files`, `read_file_content`, `download_file_content`, `search_events`, `list_events`, `get_event`,
+`list_tasks`, `get_task` and `search_contacts`.
+Changing things uses `create_draft`, `update_draft`, `get_draft`, `list_drafts`, `send_message`, `reply`, `forward`,
+`list_labels`, `create_label`, `label_thread`, `unlabel_thread`, `trash_thread`, `create_file`, `upload_file_revision`,
+`update_file`, `get_file_permissions`, `share_file`, `trash_file`, `create_event`, `update_event`, `respond_to_event`,
+`delete_event`, `list_task_lists`, `create_task`, `update_task`, `complete_task`, `uncomplete_task`, `move_task` and `delete_task`. Google's
+forms (`resultType: "input_required"`) offer `ALLOW_ONCE` and `DENY_ONCE`; nothing else is ever sent.
+
 ## Kitty 1.7.5 ↔ BigTiny 3.1.5: fewer searches, more reading
 
 API version unchanged (3); the tool plugins are **2.1.4**. In `agent/web_budget.rs`, at most 3 searches run in a

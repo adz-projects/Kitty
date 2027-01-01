@@ -424,6 +424,38 @@ engine-managed) and why mixing them is a bug.
   chat's ⋯ menu gives one chat full access (`access_full`), shown as a badge
   and not carried to a branch; protected folders, dangerous-looking commands
   and plan cards still ask.
+- **Google** (`commands/google.rs`, `lib/google.ts`,
+  `components/settings/Google.tsx`; engine `BigTinyV2/daemon/src/google/`,
+  library `plugins/kitty-google/`; plan `docs/GOOGLE_PLAN.md`, all
+  phases built, a phone's sign-in not yet tried with a real account). Off by
+  default. Models search and read the user's
+  Gmail, Drive, Calendar, Tasks and contacts with `google_search`,
+  `google_read` and `google_agenda`, which call Google's own MCP servers, and
+  change things with nine more (`google/actions.rs`), in an account connected
+  for writing. Settings → Google connects an account with the user's own
+  client file from Google's setup page (read by Rust, handed to the engine
+  once; offered for deletion) and asks whose models may use it. The engine
+  signs in, holds the sealed tokens and never returns one. Levels are
+  `google_<service>_read` and `_write` and a switch per account, off when not named: what is
+  Off is left out of a search and said so, what is Ask is one card. A result's
+  `ref` names account, service and item and is judged again on each use. The
+  first result marks the chat (`has_google_content`, kept by a branch, shared
+  with its specialists): from then on, a web address the user did not type and
+  no search or page gave, a program, and an added MCP server's tool always ask
+  (`google/guard.rs`), full access or not; its replies and Google's results are
+  never learned; and a branch to a model that may read less asks first.
+  A change only the user sees (a draft, a label, an own event, a private file,
+  a task, email to themself) follows the Write level. **Whatever reaches
+  others, and all trashing, asks every time**, whatever the level, and no
+  answer is kept. What is private is decided from Google's current data, never
+  from the model's arguments; not known means not private. Google asks about
+  some calls itself: its form is shown in its own words (`GooglePrompt`), only
+  ever answered once (`ALLOW_ONCE`/`DENY_ONCE`), and is the only question on a
+  personal account where Google is known to ask (`google_accounts.asks`);
+  elsewhere Kitty asks first. A call whose answer got lost is never repeated,
+  and a turn that reached others does not move to another provider. A chat can
+  be kept to some accounts from its ⋯ menu (`google_only`), which only
+  narrows.
 - **Specialists** (`bigtiny/specialists.rs`, `commands/specialists.rs`,
   `components/settings/Specialists.tsx`) — delegate agents the *model* calls
   mid-turn via `call_specialist`, each in its own session with its own model,

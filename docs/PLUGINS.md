@@ -227,6 +227,11 @@ limit from 10 searches a minute to 200. Neither is needed.
 `output_format="text"` is honored by rendering the extracted Markdown to plain
 text (`scrape::markdown_to_text`).
 
+**`kitty-google`** is a library, not a server: the engine links it for the
+in-process `google` server (`BigTinyV2/daemon/src/google/`,
+`docs/GOOGLE_PLAN.md`). It is not in `build.py`; a change to it means a new
+engine binary. `cargo run --example trial` tries it with a real account.
+
 **`kitty-docs-web` is retired.** Its web tools moved to `kitty-web`; its PDF
 (PyMuPDF) and Excel (openpyxl) tools moved to `kitty-tools`, implemented on
 `pdf-extract`/`lopdf` and `calamine` respectively

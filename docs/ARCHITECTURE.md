@@ -376,10 +376,38 @@ What a provider's models may do, from the form to the tool call:
    Kitty never decides a call that has a level; it shows the ones the engine
    asks about (`lifecycle/app_events.rs`).
 
+Google's capabilities and the switch of each Google account
+(`google_account:<id>`) travel the same way, except that one not named is off,
+and that `agent/access.rs` leaves them to `google/tools.rs`: one search covers
+several services, each at its own level.
+
 **Adding a capability**: an id in `bigtiny2_protocol::access`, what needs it
 in the engine's `agent/access.rs` (`needs`, `describe`), and a row in
 `CAPABILITIES`. The form, the setups, the start-up fill-in and the engine row
 follow from those.
+
+## Cross-cutting: Google
+
+See `docs/GOOGLE_PLAN.md`. The model sees Kitty's own tools, three that read
+and nine that change something, which call Google's MCP servers:
+
+- **`plugins/kitty-google/`**, a library the engine links: the MCP client
+  (`client.rs`), sign-in (`oauth.rs`), the permissions asked for (`scopes.rs`),
+  each service's queries and answers (`read.rs`), and what makes a thing at
+  Google private (`write.rs`).
+- **The engine's `google/`**: `mod.rs` keeps the accounts (sealed rows in
+  `google_accounts`), refreshes tokens one at a time per account and marks the
+  chats that hold something from Google; `sign_in.rs` waits for the browser;
+  `tools.rs` plans each look (what is on, what asks, what is left out);
+  `actions.rs` prepares a change from what is at Google now, decides who is
+  asked (Kitty, Google's own form, or both) and carries it out;
+  `guard.rs` decides what a marked chat asks about.
+- **Kitty**: `commands/google.rs` reads the client file, opens the browser and
+  saves the levels; `components/settings/Google.tsx` and `settings/google/` are
+  the page; `GooglePrompt` is the approval card, drawn from the pending
+  action's `card`; `GoogleAccounts` keeps a chat to some accounts. No secret
+  reaches the webview or `config.json`. On Android the sign-in uses a Web
+  client and `turn_service` keeps the process awake behind the browser.
 
 ## Cross-cutting: right-click menus and Ctrl+F
 
