@@ -12,6 +12,13 @@ The Goose/goosed, Goose Desktop conflict-detection, Ollama-installer and
 `starter_models.ts` sections were removed outright — Goose is not part of this
 app, and every file they referenced is gone.
 
+## Kitty 1.8.1 ↔ BigTiny 3.1.7: what a Google search covers
+
+API version unchanged (3), and so are the tool plugins (2.1.5). `google_search` looks for mail in the inbox unless
+`all_mail` is set or the query says where, orders Drive files by last change with `newest_first`, and sends Google both ends
+of a calendar search by day (Google ends an open one after a week, or starts it now). A search that finds nothing says what
+it did not cover. `google_read` also takes the web address of a Drive file.
+
 ## Kitty 1.8.0 ↔ BigTiny 3.1.6: permissions for each provider, and Google
 
 API version unchanged (3); the tool plugins are **2.1.5**. A provider row without `config.access` behaves exactly as before, so other apps are not

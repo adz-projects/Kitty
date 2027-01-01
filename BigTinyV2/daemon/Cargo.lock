@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "bigtiny2_daemon"
-version = "3.1.6"
+version = "3.1.7"
 dependencies = [
  "adaptive-pathway",
  "aes-gcm",

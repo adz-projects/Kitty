@@ -10,7 +10,7 @@ One-page module map with dependency direction. Arrows read "depends on" /
 >   reusable Rust client Kitty links). It is multi-app: several frontends
 >   (Kitty, a research pipeline, an AI notebook) attach to one instance, each
 >   with its own sessions, providers, MCP servers, schedules and plugin
->   instances. It is on the 3.x line (3.1.6, API version 3, as of Kitty 1.8.0); changes
+>   instances. It is on the 3.x line (3.1.7, API version 3, as of Kitty 1.8.1); changes
 >   made for Kitty are additive and app-scoped, because other apps share it.
 > - **`plugins/bigtiny_rust/` (V1) is frozen and unused.** Nothing builds or
 >   links it; it is kept only as a rollback path. A V1 install's data is
@@ -212,8 +212,8 @@ windows/{hub,overlay,screenshot-select}/App.tsx  one entry point per window labe
   │                          `outputs/` folder; never opens by itself
   ├─► components/shared/     Dialog (focus trap, Escape/Back), ConfirmDialog
   │                          (confirmDialog(), typed confirmation), FormScreen
-  │                          (a Settings form: a dialog on desktop, full
-  │                          window for a long one in FormSections, a screen
+  │                          (a Settings form: a dialog on desktop, the
+  │                          page beside the sidebar for a long one, a screen
   │                          under the tabs on Android, swiped back), Banner,
   │                          ErrorDetail, StackStatusView, ContextMenu (the
   │                          window's one right-click menu; surfaces register

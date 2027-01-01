@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "bigtiny2_daemon"
-version = "3.1.6"
+version = "3.1.7"
 dependencies = [
  "adaptive-pathway",
  "aes-gcm",
@@ -3697,7 +3697,7 @@ dependencies = [
 
 [[package]]
 name = "kitty"
-version = "1.8.0"
+version = "1.8.1"
 dependencies = [
  "base64 0.22.1",
  "bigtiny2-client",
