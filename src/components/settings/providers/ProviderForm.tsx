@@ -15,13 +15,7 @@ import {
   type CustomEndpointPreset,
 } from '@/lib/provider_defaults';
 import { ipc } from '@/lib/ipc';
-import {
-  accessAt,
-  sameAccess,
-  suggestedFor,
-  withAccountsOf,
-  type ChosenAccess,
-} from '@/lib/access';
+import { accessAt, sameAccess, suggestedFor, withSuggested, type ChosenAccess } from '@/lib/access';
 import { modelTitle, priceHint } from '@/lib/models';
 import {
   blank,
@@ -932,7 +926,8 @@ export function ProviderForm({
             {accessOptions && <EngineOutdatedNote options={accessOptions} />}
             {access &&
               suggested &&
-              !sameAccess(access, suggested, !!accessOptions?.google_accounts) && (
+              accessOptions &&
+              !sameAccess(access, suggested, accessOptions) && (
                 <div className="form-note">
                   <span className="muted">
                     The permissions below differ from what Kitty suggests for{' '}
@@ -941,7 +936,7 @@ export function ProviderForm({
                   <button
                     type="button"
                     className="link"
-                    onClick={() => chooseAccess(withAccountsOf(suggested, access))}
+                    onClick={() => chooseAccess(withSuggested(access, suggested, accessOptions))}
                   >
                     Use the suggested ones
                   </button>

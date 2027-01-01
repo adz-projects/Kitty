@@ -32,6 +32,8 @@ use super::handle;
 struct CopyArgs<'a> {
     uri: &'a str,
     dest_dir: &'a str,
+    /// Longer than this is not copied. 0 for any length.
+    max_bytes: u64,
 }
 
 /// Mirrors `KittyPlugin.copyContentUri`'s resolve shape.
@@ -44,9 +46,19 @@ pub struct CopiedAttachment {
     pub path: String,
 }
 
-/// Copy a `content://` attachment into `dest_dir`.
-pub fn copy_into(uri: &str, dest_dir: &str) -> Result<CopiedAttachment, String> {
+/// Copy a `content://` attachment into `dest_dir`, unless it is longer than
+/// `max_bytes`.
+pub fn copy_into(
+    uri: &str,
+    dest_dir: &str,
+    max_bytes: Option<u64>,
+) -> Result<CopiedAttachment, String> {
+    let args = CopyArgs {
+        uri,
+        dest_dir,
+        max_bytes: max_bytes.unwrap_or(0),
+    };
     handle()?
-        .run_mobile_plugin::<CopiedAttachment>("copyContentUri", CopyArgs { uri, dest_dir })
+        .run_mobile_plugin::<CopiedAttachment>("copyContentUri", args)
         .map_err(|e| format!("could not copy the attachment: {e}"))
 }

@@ -12,9 +12,12 @@ import {
 } from '@/lib/google';
 import type { AccessLevel, ProviderAccountView } from '@/lib/types';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useRouteStore } from '@/stores/routeStore';
 import { GoogleAccessDialog } from './google/GoogleAccessDialog';
 import { GoogleSignInDialog } from './google/GoogleSignInDialog';
+
+const usable = async () => (await ipc.listProviderAccounts()).filter((p) => !p.disabled_reason);
 
 /** Settings → Google: the accounts models may look in, and whose models. */
 export function Google() {
@@ -25,8 +28,10 @@ export function Google() {
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<Record<string, GoogleProblem[]>>({});
   const [checking, setChecking] = useState<string[]>([]);
-  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
-  /** `null` while not known. */
+  const [renaming, setRenaming] = useState<{ id: string; name: string; error?: string } | null>(
+    null
+  );
+  /** Those that can be used; `null` while not known. */
   const [providers, setProviders] = useState<ProviderAccountView[] | null>(null);
   const [signingIn, setSigningIn] = useState<{ account: GoogleAccount | null } | null>(null);
   const [sharing, setSharing] = useState<{
@@ -39,8 +44,7 @@ export function Google() {
   const load = useCallback(async () => {
     const [o] = await Promise.all([
       ipc.googleOverview(),
-      ipc
-        .listProviderAccounts()
+      usable()
         .then(setProviders)
         .catch(() => {}),
     ]);
@@ -48,19 +52,21 @@ export function Google() {
     return o;
   }, []);
 
+  useEscapeLayer(renaming !== null && !busy, () => setRenaming(null));
+
   useEffect(() => {
     load().catch((e) => setError(String(e)));
   }, [load]);
 
   /** Do one thing at a time, then show how things are now. */
-  const run = async (what: () => Promise<void>) => {
+  const run = async (what: () => Promise<void>, failed: (why: string) => void = setError) => {
     setBusy(true);
     setError('');
     setNotice(null);
     try {
       await what();
     } catch (e) {
-      setError(String(e));
+      failed(String(e));
     } finally {
       setBusy(false);
       await load().catch(() => {});
@@ -70,8 +76,7 @@ export function Google() {
   const share = async (account: GoogleAccount, isNew: boolean) => {
     setError('');
     try {
-      const all = await ipc.listProviderAccounts();
-      setSharing({ account, isNew, providers: all.filter((p) => !p.disabled_reason) });
+      setSharing({ account, isNew, providers: await usable() });
     } catch (e) {
       setError(String(e));
     }
@@ -105,7 +110,9 @@ export function Google() {
       setChecked((c) => ({ ...c, [id]: problems }));
       await load();
     } catch (e) {
-      setError(String(e));
+      // It may have been disconnected meanwhile.
+      const now = await load().catch(() => null);
+      if (!now || now.accounts.some((a) => a.id === id)) setError(String(e));
     } finally {
       setChecking((all) => all.filter((x) => x !== id));
     }
@@ -113,10 +120,13 @@ export function Google() {
 
   const rename = () =>
     renaming &&
-    run(async () => {
-      await ipc.googleRenameAccount(renaming.id, renaming.name.trim());
-      setRenaming(null);
-    });
+    run(
+      async () => {
+        await ipc.googleRenameAccount(renaming.id, renaming.name.trim());
+        setRenaming(null);
+      },
+      (why) => setRenaming((r) => r && { ...r, error: why })
+    );
 
   const disconnect = async (a: GoogleAccount) => {
     const ok = await confirmDialog({
@@ -217,18 +227,11 @@ export function Google() {
                   <button
                     type="submit"
                     className="primary"
-                    disabled={busy || renaming.name.trim() === ''}
+                    disabled={busy || ['', a.name].includes(renaming.name.trim())}
                   >
                     Save
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setRenaming(null);
-                      setError('');
-                    }}
-                  >
+                  <button type="button" disabled={busy} onClick={() => setRenaming(null)}>
                     Cancel
                   </button>
                 </form>
@@ -245,6 +248,11 @@ export function Google() {
                     Rename
                   </button>
                 </div>
+              )}
+              {renaming?.id === a.id && renaming.error && (
+                <p className="error" role="alert">
+                  {renaming.error}
+                </p>
               )}
               <span className="muted ext-card-desc">
                 {a.services.map((s) => serviceLabel(s.id)).join(', ')} · {accountAccess(a)}
@@ -265,11 +273,13 @@ export function Google() {
                   </span>
                 )
               )}
-              {checked[a.id]?.map((p) => (
-                <p key={p.service} className="error">
-                  {serviceLabel(p.service)}: {p.message}
-                </p>
-              ))}
+              {/* Each would say again that the sign-in is over. */}
+              {!a.needs_sign_in &&
+                checked[a.id]?.map((p) => (
+                  <p key={p.service} className="error">
+                    {serviceLabel(p.service)}: {p.message}
+                  </p>
+                ))}
               <div className="web-service-entry">
                 <button disabled={busy} onClick={() => void share(a, false)}>
                   Who may use it…

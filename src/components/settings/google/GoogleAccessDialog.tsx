@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Dialog } from '@/components/shared/Dialog';
 import { levelOf } from '@/lib/access';
-import { accountKey, readsAnyService, startingUse, type GoogleAccount } from '@/lib/google';
+import { accountKey, startingUse, usesAnyService, type GoogleAccount } from '@/lib/google';
 import { TrustBadge } from '@/lib/provider_trust';
 import type { AccessLevel, ProviderAccountView } from '@/lib/types';
 import { isLocal } from '../providers/providerUtils';
@@ -37,7 +37,7 @@ export function GoogleAccessDialog({
     )
   );
   return (
-    <Dialog title={`Who may use “${account.name}”?`} onClose={onCancel}>
+    <Dialog title={`Who may use “${account.name}”?`} onClose={onCancel} blocking={busy}>
       <p className="muted">
         What a model finds in this account is sent to its provider. Choose which providers&apos;
         models may look in it; what they may read there, and whether Kitty asks you first, is set on
@@ -51,10 +51,10 @@ export function GoogleAccessDialog({
               <small className="muted trust-note">
                 <TrustBadge tier={p.network_tier} isTrusted={p.is_trusted} />
               </small>
-              {levels[p.id] === 'on' && !readsAnyService(p.access) && (
+              {levels[p.id] === 'on' && !usesAnyService(p.access, account) && (
                 <small className="muted">
-                  Its models may not read any Google service yet, so this does nothing until you
-                  allow one under Providers.
+                  Its models may not use any of this account&apos;s services yet, so this does
+                  nothing until you allow one under Providers.
                 </small>
               )}
             </div>
@@ -62,8 +62,8 @@ export function GoogleAccessDialog({
               name={`google-access-${p.id}`}
               label={p.name}
               value={levels[p.id]}
-              choices={['off', 'on']}
-              unavailable={() => 'An account is only on or off'}
+              choices={busy ? [] : ['off', 'on']}
+              unavailable={() => (busy ? 'Saving…' : 'An account is only on or off')}
               onChange={(level) => setLevels((l) => ({ ...l, [p.id]: level }))}
             />
           </div>

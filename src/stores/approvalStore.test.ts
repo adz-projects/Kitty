@@ -58,6 +58,11 @@ describe('approvalStore.answer', () => {
     expect(s.pending).toHaveLength(1);
     expect(s.answering).toEqual([]);
     expect(s.error).toBe('Error: boom');
+    // It is about that one only, until the user does something else with it.
+    s.clearError('b');
+    expect(useApprovalStore.getState().error).toBe('Error: boom');
+    s.clearError('a');
+    expect(useApprovalStore.getState().error).toBeNull();
   });
 
   it('sends one answer for a double click', async () => {

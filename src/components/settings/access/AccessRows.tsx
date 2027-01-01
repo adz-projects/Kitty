@@ -92,6 +92,11 @@ export function CapabilityRows({ group, options, ...rest }: RowsProps & { group:
   const accounts = group === 'google' ? (options.google_accounts ?? []) : [];
   return (
     <div className="access-rows">
+      {group === 'google' && options.google_unknown && (
+        <p className="muted">
+          Kitty could not ask its engine for your accounts. Their switches stay as they are.
+        </p>
+      )}
       {accounts.map((a) => (
         <Row
           key={a.id}

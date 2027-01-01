@@ -127,11 +127,16 @@ export const usedBy = (
 ): string[] =>
   providers.filter((p) => p.access?.levels[accountKey(accountId)] === 'on').map((p) => p.name);
 
-/** Whether a provider's models may read any Google service. Switching an
+/** Whether a provider's models may use any service of an account. Switching the
     account on for one where they may not does nothing. Pure. */
-export const readsAnyService = (access: AccessPolicy | null | undefined): boolean =>
-  Object.entries(access?.levels ?? {}).some(
-    ([id, level]) => /^google_[a-z]+_read$/.test(id) && level !== 'off'
+export const usesAnyService = (
+  access: AccessPolicy | null | undefined,
+  account: Pick<GoogleAccount, 'services' | 'can_write'>
+): boolean =>
+  account.services.some((s) =>
+    (account.can_write ? ['read', 'write'] : ['read']).some(
+      (what) => (access?.levels[`google_${s.id}_${what}`] ?? 'off') !== 'off'
+    )
   );
 
 /** What a chat may use, for its menu. Pure. */

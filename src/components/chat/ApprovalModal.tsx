@@ -24,6 +24,7 @@ export function ApprovalModal({
   const init = useApprovalStore((s) => s.init);
   const pending = useApprovalStore((s) => s.pending);
   const error = useApprovalStore((s) => s.error);
+  const errorFor = useApprovalStore((s) => s.errorFor);
   const sessions = useSessionStore((s) => s.sessions);
 
   useEffect(() => {
@@ -49,8 +50,12 @@ export function ApprovalModal({
 
   return (
     <Dialog title={title} onClose={() => {}} blocking alert className="approval-modal">
-      <ApprovalPrompt approval={approval} inline={false} />
-      {error && <p className="error">{error}</p>}
+      <ApprovalPrompt key={approval.action_id} approval={approval} inline={false} />
+      {error && errorFor === approval.action_id && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
       {canOpenChat && chat && (
         <div className="modal-actions">
           <button className="link" onClick={openChat}>

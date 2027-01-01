@@ -28,10 +28,12 @@ export function useBranchToProvider(onDone?: () => void) {
   // At once, where `busy` is known only to the next render: a double click
   // must not make two chats.
   const starting = useRef(false);
+  const running = useRef(false);
 
   const run = async (target: ProviderView, choice: HandoffChoice) => {
     const { sessionId, cwd, title } = useChatStore.getState();
-    if (!sessionId || !cwd) return;
+    if (!sessionId || !cwd || running.current) return;
+    running.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -50,6 +52,7 @@ export function useBranchToProvider(onDone?: () => void) {
     } catch (e) {
       setError(String(e));
     } finally {
+      running.current = false;
       setBusy(false);
     }
   };
@@ -183,7 +186,7 @@ export function BranchProviderDialog({ onClose }: { onClose: () => void }) {
 
   if (flow.gate) return flow.gate;
   return (
-    <Dialog title="Continue on another model" onClose={onClose}>
+    <Dialog title="Continue on another model" onClose={onClose} blocking={flow.busy}>
       <p className="muted" style={{ margin: 0 }}>
         The conversation continues in a new chat on the model you pick. This chat stays as it is.
       </p>
@@ -204,7 +207,9 @@ export function BranchProviderDialog({ onClose }: { onClose: () => void }) {
       </div>
       {flow.error && <p className="error">{flow.error}</p>}
       <div className="modal-actions">
-        <button onClick={onClose}>Cancel</button>
+        <button onClick={onClose} disabled={flow.busy}>
+          {flow.busy ? 'Opening the new chat…' : 'Cancel'}
+        </button>
       </div>
     </Dialog>
   );

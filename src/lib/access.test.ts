@@ -7,8 +7,8 @@ import {
   sameAccess,
   strictCount,
   stricter,
-  withAccountsOf,
   withLevel,
+  withSuggested,
 } from './access';
 import type { AccessOptions, AccessPolicy } from './types';
 
@@ -22,13 +22,19 @@ const untrusted: AccessPolicy = {
   servers: {},
   servers_default: 'off',
 };
+const row = (id: string, group: string) => ({ id, group, label: id, help: '', can_ask: true });
 const options: AccessOptions = {
-  groups: [],
-  capabilities: [],
+  groups: [{ id: 'files', title: 'Files', help: '' }],
+  capabilities: [
+    row('read_files', 'files'),
+    row('memory', 'files'),
+    row('google_gmail_read', 'google'),
+  ],
   trusted,
   untrusted,
   servers: [],
   google_accounts: null,
+  google_unknown: false,
   engine_outdated: false,
 };
 
@@ -83,9 +89,9 @@ describe('trust', () => {
   });
 
   it('ignores a server named at the level it has anyway', () => {
-    expect(sameAccess(withLevel(trusted, 'server:a', 'on'), trusted)).toBe(true);
-    expect(sameAccess(withLevel(trusted, 'server:a', 'ask'), trusted)).toBe(false);
-    expect(sameAccess(trusted, untrusted)).toBe(false);
+    expect(sameAccess(withLevel(trusted, 'server:a', 'on'), trusted, options)).toBe(true);
+    expect(sameAccess(withLevel(trusted, 'server:a', 'ask'), trusted, options)).toBe(false);
+    expect(sameAccess(trusted, untrusted, options)).toBe(false);
   });
 });
 
@@ -101,13 +107,23 @@ describe('google accounts', () => {
   };
 
   it('are the user’s own choice, never a suggested one', () => {
-    expect(sameAccess(mine, trusted)).toBe(true);
-    expect(withAccountsOf(trusted, mine)).toEqual(mine);
-    // Nor any of Google while it is off.
+    expect(sameAccess(mine, trusted, options)).toBe(true);
+    expect(withSuggested(mine, trusted, options)).toEqual(mine);
+  });
+
+  it('and what has no row changes nothing behind the user’s back', () => {
     const reads = withLevel(trusted, 'google_gmail_read', 'off');
     const other = withLevel(trusted, 'google_gmail_read', 'on');
-    expect(sameAccess(reads, other)).toBe(false);
-    expect(sameAccess(reads, other, false)).toBe(true);
+    // Google is off, so its rows are not shown.
+    expect(sameAccess(reads, other, options)).toBe(true);
+    expect(withSuggested(other, reads, options)).toEqual(other);
+    const groups = [...options.groups, { id: 'google', title: 'Google', help: '' }];
+    const shown = { ...options, groups };
+    expect(sameAccess(reads, other, shown)).toBe(false);
+    expect(withSuggested(other, reads, shown)).toEqual(reads);
+    // Nor has a phone one for what only a computer can do.
+    const phone = withLevel(trusted, 'specialists', 'off');
+    expect(sameAccess(phone, trusted, options)).toBe(true);
   });
 
   it('are taken from a provider that is no longer trusted', () => {

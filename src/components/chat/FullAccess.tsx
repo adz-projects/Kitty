@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { ipc, onConfigChanged, onSessionAccess } from '@/lib/ipc';
 import { useAccessStore } from '@/stores/accessStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useGoogleChatStore } from '@/stores/googleChatStore';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { WarningIcon } from '@/components/icons/WarningIcon';
 
@@ -28,10 +29,14 @@ export function useSessionAccessSync() {
 
 async function change(sessionId: string, full: boolean) {
   if (full) {
+    const google = !!useGoogleChatStore.getState().bySession[sessionId]?.some((a) => a.on);
     const ok = await confirmDialog({
       title: 'Give this chat full access?',
-      message:
-        'Until you take it back, this chat’s model can read, change, move and delete files anywhere you can, run programs, and use specialists, memory and every MCP server, without asking and whatever its provider’s permissions say. What it reads is sent to that provider. Your keys, Kitty’s own files, commands that look dangerous, and plans still ask. A branch of this chat starts without it.',
+      message: `Until you take it back, this chat’s model can read, change, move and delete files anywhere you can, run programs, and use specialists, memory${
+        google ? ', every service of this chat’s Google accounts' : ''
+      } and every MCP server, without asking and whatever its provider’s permissions say. What it reads is sent to that provider. Your keys, Kitty’s own files, commands that look dangerous, ${
+        google ? 'anything in Google that reaches other people or is deleted, ' : ''
+      }and plans still ask. A branch of this chat starts without it.`,
       confirmLabel: 'Give full access',
       danger: true,
     });

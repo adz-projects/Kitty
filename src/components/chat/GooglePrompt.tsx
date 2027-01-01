@@ -43,6 +43,7 @@ export function GooglePrompt({
   inline?: boolean;
 }) {
   const answer = useApprovalStore((s) => s.answer);
+  const clearError = useApprovalStore((s) => s.clearError);
   const busy = useApprovalStore((s) => s.answering.includes(approval.action_id));
   const [changing, setChanging] = useState(false);
   const [notes, setNotes] = useState('');
@@ -50,6 +51,9 @@ export function GooglePrompt({
   // As on every approval: Enter never answers, a focused button does on Space.
   const noEnter = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') e.preventDefault();
+  };
+  const revise = () => {
+    if (!busy && notes.trim() !== '') void answer(approval.action_id, 'revise', notes.trim());
   };
   const pick = (decision: 'allow' | 'always_allow' | 'reject') =>
     void answer(approval.action_id, decision);
@@ -101,7 +105,14 @@ export function GooglePrompt({
               rows={3}
               autoFocus
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g. make it shorter, and send it to Ana only"
+              onKeyDown={(e) => {
+                // This allows nothing: it only sends the words back.
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  revise();
+                }
+              }}
+              placeholder="Say what to do differently. Nothing is done now."
             />
           </label>
           <div className="actions">
@@ -109,11 +120,18 @@ export function GooglePrompt({
               className="primary"
               disabled={busy || notes.trim() === ''}
               onKeyDown={noEnter}
-              onClick={() => void answer(approval.action_id, 'revise', notes.trim())}
+              onClick={revise}
             >
               Ask for the change
             </button>
-            <button disabled={busy} onKeyDown={noEnter} onClick={() => setChanging(false)}>
+            <button
+              disabled={busy}
+              onKeyDown={noEnter}
+              onClick={() => {
+                clearError(approval.action_id);
+                setChanging(false);
+              }}
+            >
               Back
             </button>
           </div>

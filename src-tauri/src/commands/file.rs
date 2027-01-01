@@ -1144,7 +1144,7 @@ fn stage_one(path: String, cwd: &str) -> StagedAttachment {
     // Kotlin. See `android::attachments`.
     #[cfg(target_os = "android")]
     if is_content_uri(&path) {
-        return match crate::android::attachments::copy_into(&path, cwd) {
+        return match crate::android::attachments::copy_into(&path, cwd, None) {
             Ok(copied) => StagedAttachment {
                 original_path,
                 path: copied.path,

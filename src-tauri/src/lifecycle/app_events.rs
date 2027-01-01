@@ -313,7 +313,9 @@ async fn on_pause(
     let Some(_handling) = Handling::claim(&action_id) else {
         return;
     };
-    let session = session_view(app, &session_id).await;
+    // Only Kitty's own judgement needs the chat's folders.
+    let judged = !(approvals::is_always_ask(&tool_name) || escalated || by_level);
+    let session = session_view(app, &session_id, judged).await;
     // A call that is itself a question for the user (a proposed task) is
     // never answered by Kitty, however safe its arguments look.
     let mut shell_needs_person = false;
@@ -644,21 +646,18 @@ fn ensure_approval_action_watcher(app: &AppHandle) {
                     );
                 }
             }
-            let empty = app
-                .state::<AppState>()
-                .pending_approvals
-                .lock()
-                .unwrap()
-                .is_empty();
-            if empty {
-                WATCHING.store(false, Ordering::SeqCst);
-                let still_empty = app
-                    .state::<AppState>()
+            // A card is never answered from its notification.
+            let none_left = || {
+                app.state::<AppState>()
                     .pending_approvals
                     .lock()
                     .unwrap()
-                    .is_empty();
-                if still_empty || WATCHING.swap(true, Ordering::SeqCst) {
+                    .values()
+                    .all(|p| p.card.is_some())
+            };
+            if none_left() {
+                WATCHING.store(false, Ordering::SeqCst);
+                if none_left() || WATCHING.swap(true, Ordering::SeqCst) {
                     break;
                 }
             }
@@ -715,7 +714,8 @@ fn scheduled_cache() -> &'static Mutex<HashMap<String, bool>> {
 /// What the approval policy needs to know about a session.
 struct SessionView {
     /// Everything it may touch: its folders and attached files. `None` when
-    /// they could not be read, which makes any path-naming call ask.
+    /// they were not asked for or could not be read, which makes any
+    /// path-naming call ask.
     dirs: Option<Vec<String>>,
     /// The same, as the engine sent it (with the chat's own tool folders),
     /// for judging a shell command.
@@ -724,7 +724,7 @@ struct SessionView {
     scheduled: bool,
 }
 
-async fn session_view(app: &AppHandle, session_id: &str) -> SessionView {
+async fn session_view(app: &AppHandle, session_id: &str, with_folders: bool) -> SessionView {
     // The folders are read fresh every time (a grant can be revoked between
     // two calls); whether the chat is a scheduled run's never changes.
     let known = scheduled_cache().lock().unwrap().get(session_id).copied();
@@ -747,13 +747,17 @@ async fn session_view(app: &AppHandle, session_id: &str) -> SessionView {
         cache.insert(session_id.to_string(), s);
         s
     };
-    let (dirs, scheduled) = tokio::join!(
-        crate::bigtiny::sessions::allowed_dirs(app, session_id),
-        scheduled_lookup
-    );
+    let folders = async {
+        match with_folders {
+            true => Some(crate::bigtiny::sessions::allowed_dirs(app, session_id).await),
+            false => None,
+        }
+    };
+    let (dirs, scheduled) = tokio::join!(folders, scheduled_lookup);
     let grants = match dirs {
-        Ok(v) => Some(v),
-        Err(e) => {
+        None => None,
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => {
             tracing::warn!("could not read {session_id}'s folders for an approval: {e}");
             None
         }

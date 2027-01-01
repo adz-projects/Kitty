@@ -758,6 +758,8 @@ export interface AccessOptions {
   servers: { id: string; name: string; enabled: boolean }[] | null;
   /** The connected Google accounts; `null` while Google is off. */
   google_accounts: { id: string; name: string; email: string }[] | null;
+  /** Google is on, but the engine could not say which accounts there are. */
+  google_unknown: boolean;
   /** An older engine is still running, which may not enforce the levels. */
   engine_outdated: boolean;
 }

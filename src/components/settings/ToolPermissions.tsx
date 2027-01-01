@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ipc } from '@/lib/ipc';
 import { confirmDialog } from '@/components/shared/ConfirmDialog';
 import { googleRule } from '@/lib/google';
@@ -67,33 +67,43 @@ export function ToolPermissions() {
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<Record<string, string> | null>(null);
   const [accounts, setAccounts] = useState<Record<string, string> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const live = useRef(true);
   const goto = useRouteStore((s) => s.goto);
   const scopeOf = (r: AllowRule) => googleRule(r.tool_name, accounts)?.scope ?? ruleScope(r);
 
   useEffect(() => {
-    let live = true;
+    live.current = true;
     void ipc
       .listProviderAccounts()
-      .then((list) => live && setProviders(Object.fromEntries(list.map((p) => [p.id, p.name]))))
+      .then(
+        (list) => live.current && setProviders(Object.fromEntries(list.map((p) => [p.id, p.name])))
+      )
       .catch(() => {});
+    return () => {
+      live.current = false;
+    };
+  }, []);
+
+  // Only a rule about Google has an account to name.
+  const aboutGoogle = !!rules?.some((r) => googleRule(r.tool_name, null));
+  useEffect(() => {
+    if (!aboutGoogle) return;
     void ipc
       .googleOverview()
       .then((g) => {
         // Off or out of reach says nothing about which accounts there are.
-        if (!live || !g.enabled || g.error) return;
+        if (!live.current || !g.enabled || g.error) return;
         setAccounts(Object.fromEntries(g.accounts.map((a) => [a.id, a.name])));
       })
       .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []);
+  }, [aboutGoogle]);
 
   const load = () =>
     ipc
       .listAllowRules()
-      .then(setRules)
-      .catch((e) => setError(String(e)));
+      .then((all) => live.current && setRules(all))
+      .catch((e) => live.current && setError(String(e)));
   useEffect(() => void load(), []);
 
   const revoke = async (revoked: AllowRule[], message: string) => {
@@ -104,12 +114,14 @@ export function ToolPermissions() {
     });
     if (!ok) return;
     setError(null);
+    setBusy(true);
     try {
       for (const r of revoked) await ipc.revokeAllowRule(r.id);
     } catch (e) {
       setError(String(e));
     }
     await load();
+    setBusy(false);
   };
 
   return (
@@ -139,6 +151,7 @@ export function ToolPermissions() {
             {g.rules.length > 1 && (
               <button
                 className="link"
+                disabled={busy}
                 onClick={() =>
                   void revoke(
                     g.rules,
@@ -166,6 +179,7 @@ export function ToolPermissions() {
                 </div>
                 <div className="row provider-row-actions">
                   <button
+                    disabled={busy}
                     onClick={() => void revoke([r], `Kitty will ask again for ${scopeOf(r)}.`)}
                   >
                     Revoke

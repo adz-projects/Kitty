@@ -47,15 +47,40 @@ export function GoogleSignInDialog({
   const [cancelling, setCancelling] = useState(false);
   const cancelled = useRef(false);
   const inBrowser = useRef(false);
+  /** Closed, by the user or with the page: nothing more is reported. */
+  const over = useRef(false);
   const writes = canWrite && canChangeAny(services);
 
   // Leaving Settings is a cancel too.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    over.current = false;
+    return () => {
+      over.current = true;
       if (inBrowser.current) void ipc.googleCancelSignIn().catch(() => {});
-    },
-    []
-  );
+    };
+  }, []);
+
+  const finish = (connected: string | null, found?: GoogleProblem[]) => {
+    if (over.current) return;
+    over.current = true;
+    onClose(connected, found);
+  };
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const copyAddress = async () => {
+    setError('');
+    try {
+      await navigator.clipboard.writeText(GOOGLE_PHONE_REDIRECT);
+      setCopied(true);
+    } catch {
+      setError('It could not be copied. Press and hold the address to copy it yourself.');
+    }
+  };
 
   const attempt = async (what: () => Promise<void>) => {
     setError('');
@@ -88,7 +113,7 @@ export function GoogleSignInDialog({
         use_client_file: newClient,
       });
     } catch (e) {
-      if (cancelled.current) onClose(null);
+      if (cancelled.current) finish(null);
       else setError(String(e));
       return;
     } finally {
@@ -96,6 +121,7 @@ export function GoogleSignInDialog({
       setWaiting(false);
       setCancelling(false);
     }
+    if (over.current) return;
     // Also when the user cancelled a moment too late: it is connected now.
     setDone(id);
     try {
@@ -106,11 +132,11 @@ export function GoogleSignInDialog({
   };
 
   const close = () => {
-    if (!waiting) return onClose(done, problems ?? undefined);
+    if (!waiting) return finish(done, problems ?? undefined);
     // `signIn` closes this once it hears that the wait is over.
     cancelled.current = true;
     setCancelling(true);
-    ipc.googleCancelSignIn().catch(() => onClose(null));
+    ipc.googleCancelSignIn().catch(() => finish(null));
   };
 
   if (done) {
@@ -177,6 +203,7 @@ export function GoogleSignInDialog({
     <Dialog
       title={account ? `Access to “${account.name}”` : 'Add a Google account'}
       onClose={close}
+      blocking={cancelling}
     >
       {newClient && (
         <>
@@ -194,12 +221,8 @@ export function GoogleSignInDialog({
                 <button
                   type="button"
                   className="link"
-                  onClick={() =>
-                    void attempt(async () => {
-                      await navigator.clipboard.writeText(GOOGLE_PHONE_REDIRECT);
-                      setCopied(true);
-                    })
-                  }
+                  disabled={waiting}
+                  onClick={() => void copyAddress()}
                 >
                   {copied ? 'Copied' : 'Copy'}
                 </button>

@@ -34,6 +34,8 @@ pub struct AccessOptions {
     pub servers: Option<Vec<AccessServer>>,
     /// The connected Google accounts; `None` while Google is off.
     pub google_accounts: Option<serde_json::Value>,
+    /// Google is on, but the engine could not say which accounts there are.
+    pub google_unknown: bool,
     /// An older engine is still running, which may not hold models to these.
     pub engine_outdated: bool,
 }
@@ -61,6 +63,7 @@ pub async fn get_access_options(app: tauri::AppHandle) -> Result<AccessOptions, 
             .filter(|g| google.is_some() || g.id != access::GOOGLE_GROUP)
             .copied()
             .collect(),
+        google_unknown: google.as_ref().is_some_and(|g| g.error.is_some()),
         google_accounts: google.map(|g| g.accounts),
         capabilities: access::CAPABILITIES
             .iter()

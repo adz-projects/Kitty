@@ -6,12 +6,13 @@ import {
   googleRule,
   googleSummary,
   canChangeAny,
-  readsAnyService,
   signInBlocked,
   startingUse,
   usedBy,
+  usesAnyService,
   type GoogleAccount,
 } from './google';
+import type { AccessLevel } from './types';
 
 const account = (over: Partial<GoogleAccount> = {}): GoogleAccount => ({
   id: 'a1',
@@ -126,14 +127,16 @@ describe('who uses an account', () => {
     ];
     expect(usedBy('a1', providers)).toEqual(['A']);
   });
-  it('knows when a provider may read nothing of Google', () => {
-    expect(readsAnyService(access({ google_gmail_read: 'ask' }))).toBe(true);
-    const off = access({
-      google_gmail_read: 'off',
-      google_gmail_write: 'ask',
-      'google_account:x_read': 'on',
-    });
-    expect(readsAnyService(off)).toBe(false);
-    expect(readsAnyService(null)).toBe(false);
+  it('knows when a provider may use none of an account’s services', () => {
+    const uses = (levels: Record<string, AccessLevel>, over: Partial<GoogleAccount> = {}) =>
+      usesAnyService(access(levels), account(over));
+    expect(uses({ google_gmail_read: 'ask' })).toBe(true);
+    expect(uses({ google_gmail_read: 'off', 'google_account:a1': 'on' })).toBe(false);
+    // Not one this account has.
+    expect(uses({ google_drive_read: 'on' })).toBe(false);
+    // Writing counts only where the account can.
+    expect(uses({ google_gmail_write: 'ask' })).toBe(false);
+    expect(uses({ google_gmail_write: 'ask' }, { can_write: true })).toBe(true);
+    expect(usesAnyService(null, account())).toBe(false);
   });
 });

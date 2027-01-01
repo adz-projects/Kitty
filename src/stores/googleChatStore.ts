@@ -8,6 +8,9 @@ interface GoogleChatState {
   refresh: (sessionId: string) => Promise<void>;
 }
 
+/** The latest read of each chat: an earlier one may answer after it. */
+const latest = new Map<string, number>();
+
 /** Which Google accounts a chat may use: the ⋯ menu's line, and the mark
     beside the model's name when the chat is kept from some. Read when a chat
     opens rather than when its menu does, so the menu opens at its full size.
@@ -15,11 +18,14 @@ interface GoogleChatState {
 export const useGoogleChatStore = create<GoogleChatState>((set) => ({
   bySession: {},
   refresh: async (sessionId) => {
+    const turn = (latest.get(sessionId) ?? 0) + 1;
+    latest.set(sessionId, turn);
     try {
       const accounts = await ipc.googleChatAccounts(sessionId);
+      if (latest.get(sessionId) !== turn) return;
       set((s) => ({ bySession: { ...s.bySession, [sessionId]: accounts } }));
     } catch {
-      // Not known: nothing to offer, and the engine keeps to the limits.
+      // Not known: what was last read stays, and the engine keeps to the limits.
     }
   },
 }));

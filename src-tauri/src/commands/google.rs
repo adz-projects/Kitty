@@ -15,7 +15,7 @@ use bigtiny2_protocol::{AccessPolicy, Level};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::bigtiny::client::{ensure_client, BigTinyClient};
 use crate::config;
@@ -35,6 +35,9 @@ static SIGN_IN_PAGE: Mutex<Option<String>> = Mutex::new(None);
 /// Long enough for the calls that wait for Google; the sign-in is asked about
 /// for 20 seconds at a time.
 const ENGINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// For those the engine answers by itself.
+const LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What was picked, as a path that can be read. Android hands back an address
 /// inside another app: its text goes through a private copy, which
@@ -71,6 +74,7 @@ impl Picked {
         let copy = crate::android::attachments::copy_into(
             &picked.to_string_lossy(),
             &dir.to_string_lossy(),
+            Some(MAX_CLIENT_FILE),
         )?;
         Ok(Self {
             path: copy.path.into(),
@@ -96,17 +100,28 @@ pub struct GoogleOverview {
     /// As the engine describes them. Never with a secret.
     pub(crate) accounts: Value,
     /// Why there are none to show.
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
-/// One engine call, with the engine's own sentence when it refuses.
+/// One engine call that may wait for Google, with the engine's own sentence
+/// when it refuses.
 async fn engine(
     client: &BigTinyClient,
     method: Method,
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    let mut request = client.request(method, path).timeout(ENGINE_TIMEOUT);
+    engine_within(ENGINE_TIMEOUT, client, method, path, body).await
+}
+
+async fn engine_within(
+    timeout: std::time::Duration,
+    client: &BigTinyClient,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let mut request = client.request(method, path).timeout(timeout);
     if let Some(body) = body {
         request = request.json(body);
     }
@@ -166,7 +181,10 @@ pub async fn google_overview(app: AppHandle) -> Result<GoogleOverview, String> {
         });
     }
     let listed = match ensure_client(&app) {
-        Ok(client) => engine(&client, Method::GET, "/api/google/accounts", None).await,
+        Ok(client) => {
+            let path = "/api/google/accounts";
+            engine_within(LOCAL_TIMEOUT, &client, Method::GET, path, None).await
+        }
         Err(e) => Err(e),
     };
     Ok(match listed {
@@ -306,15 +324,22 @@ pub async fn google_sign_in(app: AppHandle, request: GoogleSignIn) -> Result<Str
         Ok(()) => wait_for_sign_in(&client, id).await,
         Err(e) => {
             tracing::warn!("the browser did not open for a Google sign-in: {e}");
-            // Nobody will come back from a page that did not open.
-            let _ = google_cancel_sign_in(app).await;
             Err("Your browser did not open.".to_string())
         }
     };
     // A second sign-in may have taken this one's place.
-    let mut page = SIGN_IN_PAGE.lock().unwrap();
-    if page.as_deref() == Some(url) {
-        *page = None;
+    let ours = {
+        let mut page = SIGN_IN_PAGE.lock().unwrap();
+        let ours = page.as_deref() == Some(url);
+        if ours {
+            *page = None;
+        }
+        ours
+    };
+    // Nobody hears of it any more, so it must not go on: a no-op when it was
+    // the sign-in that ended.
+    if done.is_err() && ours {
+        let _ = engine(&client, Method::DELETE, "/api/google/sign-in", None).await;
     }
     done
 }
@@ -396,10 +421,14 @@ pub async fn google_check_account(app: AppHandle, id: String) -> Result<Value, S
 #[tauri::command]
 pub async fn google_rename_account(app: AppHandle, id: String, name: String) -> Result<(), String> {
     let client = ensure_client(&app)?;
-    let path = format!("/api/google/accounts/{id}");
-    engine(&client, Method::PUT, &path, Some(&json!({ "name": name })))
-        .await
-        .map(|_| ())
+    let (path, body) = (
+        format!("/api/google/accounts/{id}"),
+        json!({ "name": name }),
+    );
+    engine_within(LOCAL_TIMEOUT, &client, Method::PUT, &path, Some(&body)).await?;
+    // Chats and the provider form show the name too.
+    let _ = app.emit("config://changed", ());
+    Ok(())
 }
 
 /// Disconnect: take Kitty's access back at Google and forget the account.
@@ -462,6 +491,16 @@ fn chat_accounts(accounts: &Value, policy: &AccessPolicy, only: &Value) -> Vec<C
         .collect()
 }
 
+/// What the engine keeps on a chat. Not being able to read it is an error: it
+/// decides what may leave the chat.
+async fn chat_meta(client: &BigTinyClient, session_id: &str) -> Result<Value, String> {
+    use crate::bigtiny::sessions;
+    sessions::session_row(client, session_id)
+        .await
+        .map(|row| sessions::metadata_of(&row))
+        .ok_or_else(|| "Kitty could not read this chat from its engine.".to_string())
+}
+
 /// The Google accounts a chat could use. None while Google is off.
 #[tauri::command]
 pub async fn google_chat_accounts(
@@ -475,9 +514,12 @@ pub async fn google_chat_accounts(
     let client = ensure_client(&app)?;
     let (all, meta) = tokio::join!(
         google_overview(app.clone()),
-        sessions::metadata(&client, &session_id),
+        chat_meta(&client, &session_id)
     );
-    let all = all?;
+    let (all, meta) = (all?, meta?);
+    if let Some(why) = all.error {
+        return Err(why);
+    }
     let policy = sessions::card_policy(&app, meta["provider"].as_str()).unwrap_or_default();
     Ok(chat_accounts(&all.accounts, &policy, &meta["google_only"]))
 }
@@ -495,8 +537,10 @@ pub async fn set_google_chat_accounts(
             &format!("/api/chat/{session_id}/config"),
             &json!({ "google_only": only }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    // The same chat may be open in another window.
+    let _ = app.emit("session://access", json!({ "sessionId": session_id }));
+    Ok(())
 }
 
 /// Whether `to` may read less of Google than a chat on `from` could: what the
@@ -524,11 +568,16 @@ pub async fn google_stays_behind(
 ) -> Result<bool, String> {
     use crate::bigtiny::sessions;
     let client = ensure_client(&app)?;
-    let meta = sessions::metadata(&client, &session_id).await;
-    if meta["has_google_content"] != true {
+    let meta = chat_meta(&client, &session_id).await?;
+    // Its own provider has it all already.
+    if meta["has_google_content"] != true || meta["provider"] == provider_id.as_str() {
         return Ok(false);
     }
-    let from = sessions::card_policy(&app, meta["provider"].as_str());
+    // A chat that does not say which provider it is on may have been on any.
+    let from = meta["provider"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .and_then(|id| sessions::card_policy(&app, Some(id)));
     let to = sessions::card_policy(&app, Some(&provider_id));
     Ok(reads_less(from, meta["access_full"] == true, to.as_ref()))
 }
@@ -631,6 +680,10 @@ mod tests {
         assert!(!less(&writes, false, &both), "writing shows nothing more");
         assert!(less(&both, false, &no_account));
         assert!(less(&both, true, &both), "it could read all of Google");
+        assert!(
+            less(&no_account, false, &both),
+            "what it read before is not known"
+        );
         assert!(
             reads_less(None, false, Some(&both)),
             "where it was is not known"

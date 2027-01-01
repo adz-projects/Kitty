@@ -38,7 +38,13 @@ interface ApprovalState {
   /** Resolves whether the answer reached the engine; on failure the
       approval stays so it can be answered again. */
   answer: (actionId: string, decision: ApprovalDecision, message?: string) => Promise<boolean>;
+  /** Forget what went wrong with an answer: the user is doing something else. */
+  clearError: (actionId: string) => void;
 }
+
+/** Nothing is wrong any more with the answer to `actionId`. */
+const withoutError = (s: ApprovalState, actionId: string) =>
+  s.errorFor === actionId ? { error: null, errorFor: null } : {};
 
 let subscribed = false;
 
@@ -56,11 +62,14 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
         set((s) => ({
           pending: s.pending.filter((a) => a.action_id !== e.action_id),
           answering: s.answering.filter((id) => id !== e.action_id),
+          ...withoutError(s, e.action_id),
         }))
       );
     }
     await get().refresh();
   },
+
+  clearError: (actionId) => set((s) => withoutError(s, actionId)),
 
   refresh: async () => {
     try {

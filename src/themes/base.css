@@ -750,7 +750,8 @@ body:has(.overlay-root) {
     .chat-concluded-banner,
     .startup-phase-banner,
     .file-chips,
-    .approval-prompt
+    .approval,
+    .error
   ),
 .message-list.empty > p {
   width: 100%;
@@ -4836,9 +4837,19 @@ label.ext-card-head {
 .full-access-badge {
   white-space: nowrap;
 }
+.google-accounts-badge {
+  display: block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 @media (max-width: 700px) {
   .full-access-label {
     display: none;
+  }
+  .google-accounts-badge {
+    max-width: 96px;
   }
   .level-switch {
     grid-template-columns: repeat(3, 54px);

@@ -56,11 +56,18 @@ export function choices(canAsk: boolean, limit: AccessLevel | null = null): Acce
 export const unsaid = (key: string): AccessLevel | null =>
   key.startsWith('google_') ? 'off' : null;
 
-/** Whether two policies grant the same: a server named at the level it would
-    have anyway makes no difference. Google accounts are left out: no level is
-    suggested for one. So is all of Google while it is switched off
-    (`google` false) and its rows are not shown. */
-export function sameAccess(a: AccessPolicy, b: AccessPolicy, google = true): boolean {
+/** Whether the user cannot see a level: this device has no such thing, or
+    Google is switched off. */
+const isHidden = (key: string, options: AccessOptions): boolean =>
+  !key.startsWith('server:') &&
+  !options.capabilities.some(
+    (c) => c.id === key && options.groups.some((group) => group.id === c.group)
+  );
+
+/** Whether two policies grant the same where the user can see it: a server
+    named at the level it would have anyway makes no difference. Google
+    accounts are left out: no level is suggested for one. */
+export function sameAccess(a: AccessPolicy, b: AccessPolicy, options: AccessOptions): boolean {
   const keys = new Set([
     ...Object.keys(a.levels),
     ...Object.keys(b.levels),
@@ -68,20 +75,22 @@ export function sameAccess(a: AccessPolicy, b: AccessPolicy, google = true): boo
     'server:',
   ]);
   return [...keys]
-    .filter((k) => !k.startsWith(google ? ACCOUNT : 'google_'))
+    .filter((k) => !isHidden(k, options))
     .every((k) => levelOf(a, k) === levelOf(b, k));
 }
 
-/** The suggested levels, with the Google accounts `policy` has switched on. */
-export const withAccountsOf = (
+/** The suggested levels, for what the user can see: nothing else changes
+    behind their back, and a Google account stays as they set it. */
+export const withSuggested = (
+  policy: AccessPolicy | null | undefined,
   suggested: AccessPolicy,
-  policy: AccessPolicy | null | undefined
+  options: AccessOptions
 ): AccessPolicy => ({
   ...suggested,
   levels: {
     ...suggested.levels,
     ...Object.fromEntries(
-      Object.entries(policy?.levels ?? {}).filter(([id]) => id.startsWith(ACCOUNT))
+      Object.entries(policy?.levels ?? {}).filter(([id]) => isHidden(id, options))
     ),
   },
 });

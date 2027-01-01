@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ipc, onConfigChanged } from '@/lib/ipc';
+import { ipc, onConfigChanged, onSessionAccess } from '@/lib/ipc';
 import { chatAccountsChoice, googleSummary, type GoogleChatAccount } from '@/lib/google';
 import { Dialog } from '@/components/shared/Dialog';
 import { useChatStore } from '@/stores/chatStore';
@@ -14,7 +14,8 @@ const useChatAccounts = () => {
 };
 
 /** Keep the open chat's accounts current: read when the chat or its provider
-    changes, and when a provider or Google itself is set up differently. */
+    changes, when a provider or Google itself is set up differently, and when
+    another window changes the choice. */
 export function useGoogleChatSync() {
   const sessionId = useChatStore((s) => s.sessionId);
   const providerId = useChatStore((s) => s.sessionProviderId);
@@ -23,21 +24,46 @@ export function useGoogleChatSync() {
     if (!sessionId) return;
     void refresh(sessionId);
     const config = onConfigChanged(() => void refresh(sessionId));
-    return () => void config.then((off) => off());
+    const access = onSessionAccess((id) => {
+      if (id === sessionId) void refresh(sessionId);
+    });
+    return () => {
+      void config.then((off) => off());
+      void access.then((off) => off());
+    };
   }, [sessionId, providerId, refresh]);
 }
 
-/** Says, beside the model's name, that a chat is kept from some accounts. */
+/** Says, beside the model's name, that a chat is kept from some accounts.
+    Pressing it shows which. */
 export function GoogleAccountsBadge() {
   const accounts = useChatAccounts();
-  if (accounts.every((a) => a.on)) return null;
+  const sessionId = useChatStore((s) => s.sessionId);
+  const [open, setOpen] = useState<{
+    sessionId: string;
+    accounts: GoogleChatAccount[];
+  } | null>(null);
+  const summary = googleSummary(accounts);
+  const some = accounts.some((a) => a.on);
   return (
-    <span
-      className="status-badge"
-      title="This chat uses only some of your Google accounts. Change it in the ⋯ menu."
-    >
-      Google: {googleSummary(accounts)}
-    </span>
+    <>
+      {sessionId && !accounts.every((a) => a.on) && (
+        <button
+          className="status-badge google-accounts-badge"
+          onClick={() => setOpen({ sessionId, accounts })}
+          title={
+            some
+              ? `Of your Google accounts, this chat uses only ${summary}. Click to change it.`
+              : 'This chat uses none of your Google accounts. Click to change it.'
+          }
+        >
+          Google: {summary}
+        </button>
+      )}
+      {open && (
+        <GoogleAccountsDialog key={open.sessionId} {...open} onClose={() => setOpen(null)} />
+      )}
+    </>
   );
 }
 
@@ -88,7 +114,7 @@ export function GoogleAccountsDialog({
     }
   };
   return (
-    <Dialog title="Google in this chat" onClose={onClose}>
+    <Dialog title="Google in this chat" onClose={onClose} blocking={saving}>
       <p className="muted">
         This chat can use only the accounts ticked here, from its next message on. What it has
         already read stays in it.

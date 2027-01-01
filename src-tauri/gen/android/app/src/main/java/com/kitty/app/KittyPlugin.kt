@@ -53,6 +53,8 @@ class SecretArgs {
 class CopyContentUriArgs {
     lateinit var uri: String
     lateinit var destDir: String
+    /** Longer than this is not copied. 0 for any length. */
+    var maxBytes: Long = 0
 }
 
 @InvokeArg
@@ -211,7 +213,7 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(CopyContentUriArgs::class.java)
         Thread {
             try {
-                val dest = copyUriInto(Uri.parse(args.uri), File(args.destDir)) ?: run {
+                val dest = copyUriInto(Uri.parse(args.uri), File(args.destDir), args.maxBytes) ?: run {
                     invoke.reject("could not open the attachment: ${args.uri}")
                     return@Thread
                 }
@@ -228,8 +230,9 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /** The copy itself, shared with the share intake and photo picker below.
-     *  Null when the provider would not open a stream. */
-    private fun copyUriInto(uri: Uri, dir: File): File? {
+     *  Null when the provider would not open a stream. A copy that fails, or is
+     *  longer than `maxBytes` (when that is not 0), leaves nothing behind. */
+    private fun copyUriInto(uri: Uri, dir: File, maxBytes: Long = 0): File? {
         val resolver = activity.contentResolver
 
         var displayName: String? = null
@@ -267,9 +270,27 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
             n++
         }
 
-        resolver.openInputStream(uri)?.use { input ->
-            dest.outputStream().use { output -> input.copyTo(output) }
-        } ?: return null
+        val input = resolver.openInputStream(uri) ?: return null
+        try {
+            input.use {
+                dest.outputStream().use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var total = 0L
+                    while (true) {
+                        val read = it.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (maxBytes > 0 && total > maxBytes) {
+                            throw java.io.IOException("the file is too large")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
         return dest
     }
 
@@ -302,7 +323,7 @@ class KittyPlugin(private val activity: Activity) : Plugin(activity) {
     private fun pruneSharedCache() {
         Thread {
             val cutoff = System.currentTimeMillis() - 3_600_000L
-            for (folderName in listOf("shared", "camera")) {
+            for (folderName in listOf("shared", "camera", "google-client")) {
                 try {
                     val root = File(activity.cacheDir, folderName)
                     val entries = root.listFiles() ?: continue

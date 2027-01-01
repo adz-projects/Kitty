@@ -234,6 +234,7 @@ pub async fn import_user_theme(app: AppHandle) -> Result<Option<String>, String>
                 let copied = crate::android::attachments::copy_into(
                     &chosen_str,
                     &stage_dir.to_string_lossy(),
+                    None,
                 )?;
                 return Ok((std::path::PathBuf::from(copied.path), copied.name));
             }
