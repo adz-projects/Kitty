@@ -13,6 +13,8 @@ pub enum Canned {
         kind: String,
         body: String,
     },
+    /// An answer that breaks off before its end.
+    Cut(u16),
     /// Take the request and never answer.
     Hang,
 }
@@ -95,6 +97,11 @@ impl FakeServer {
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
+                        stream.write_all(text.as_bytes()).await.unwrap();
+                        stream.shutdown().await.ok();
+                    }
+                    Canned::Cut(status) => {
+                        let text = format!("HTTP/1.1 {status} X\r\nContent-Length: 99\r\n\r\n{{");
                         stream.write_all(text.as_bytes()).await.unwrap();
                         stream.shutdown().await.ok();
                     }

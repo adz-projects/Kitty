@@ -29,7 +29,10 @@ const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one browser connection may take to say what it wants.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Every cookie another program on this computer set for `localhost` comes
+/// along, so it can be long.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Where Google sends the browser back to for a "Web application" client. Such
 /// a client accepts only addresses registered with it, port included.
@@ -129,6 +132,7 @@ impl OAuth {
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -245,15 +249,36 @@ fn challenge(verifier: &str) -> String {
 
 /// A sign-in under way: open [`SignIn::url`] in the user's browser, then
 /// [`SignIn::finish`]. Dropping it cancels it.
-#[derive(Debug)]
 pub struct SignIn {
     pub url: String,
     key: ClientKey,
     listener: TcpListener,
+    /// The same port at `[::1]`, which is where some browsers look for the
+    /// `localhost` of a web client first.
+    listener6: Option<TcpListener>,
     redirect: String,
     path: String,
     state: String,
     verifier: String,
+}
+
+/// Not the address, the state or the verifier: whoever has those could finish
+/// the sign-in.
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIn")
+            .field("redirect", &self.redirect)
+            .finish_non_exhaustive()
+    }
+}
+
+fn not_listening(e: std::io::Error, port: u16) -> Error {
+    Error::Listener(match e.kind() {
+        std::io::ErrorKind::AddrInUse => format!(
+            "another program is using port {port}. Close it, or restart the computer, and try again"
+        ),
+        _ => e.to_string(),
+    })
 }
 
 impl SignIn {
@@ -271,7 +296,19 @@ impl SignIn {
         // This computer only.
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
-            .map_err(|e| Error::Listener(e.to_string()))?;
+            .map_err(|e| not_listening(e, port))?;
+        let listener6 = match key.kind {
+            ClientKind::Desktop => None,
+            ClientKind::Web => match TcpListener::bind(("::1", port)).await {
+                Ok(l) => Some(l),
+                // Whoever has it would be sent Google's answer instead.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    return Err(not_listening(e, port))
+                }
+                // No IPv6 here.
+                Err(_) => None,
+            },
+        };
         let port = listener
             .local_addr()
             .map_err(|e| Error::Listener(e.to_string()))?
@@ -301,6 +338,7 @@ impl SignIn {
             url: url.to_string(),
             key: key.clone(),
             listener,
+            listener6,
             redirect,
             path: "/google".to_string(),
             state,
@@ -323,7 +361,14 @@ impl SignIn {
                     ("redirect_uri", &self.redirect),
                 ],
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // Here it is the browser's answer that was not taken.
+                Error::SignInAgain => {
+                    Error::Google("it no longer took this answer. Start again".into())
+                }
+                e => e,
+            })?;
         if tokens.refresh.is_none() {
             return Err(Error::Google("it sent no lasting sign-in".into()));
         }
@@ -332,11 +377,23 @@ impl SignIn {
 
     async fn code(&self) -> Result<Secret, Error> {
         let (tx, mut rx) = mpsc::channel(1);
+        let second = || async {
+            match &self.listener6 {
+                Some(l) => l.accept().await,
+                None => std::future::pending().await,
+            }
+        };
         loop {
+            let accepted = async {
+                tokio::select! {
+                    a = self.listener.accept() => a,
+                    a = second() => a,
+                }
+            };
             tokio::select! {
                 // Browsers open connections they never use, so each is read
                 // on its own.
-                accepted = self.listener.accept() => {
+                accepted = accepted => {
                     let (stream, _) = accepted.map_err(|e| Error::Listener(e.to_string()))?;
                     let (tx, path, state) = (tx.clone(), self.path.clone(), self.state.clone());
                     tokio::spawn(async move {
@@ -373,18 +430,25 @@ async fn read_return(
     let head = String::from_utf8_lossy(&raw);
     let outcome = parse_return(head.lines().next()?, path, state);
     let (status, text) = match &outcome {
+        // Whether Google takes the answer is not known yet: Kitty says so.
         Some(Ok(_)) => (
             "200 OK",
-            "Signed in. You can close this tab and go back to Kitty.",
+            page(
+                "Go back to Kitty",
+                "Kitty is finishing the connection to your Google account. You can close this tab.",
+            ),
         ),
         Some(Err(_)) => (
             "200 OK",
-            "Not signed in. You can close this tab and go back to Kitty.",
+            page(
+                "Not connected",
+                "Nothing was connected. You can close this tab and go back to Kitty.",
+            ),
         ),
-        None => ("404 Not Found", "Nothing here."),
+        None => ("404 Not Found", page("Nothing here", "")),
     };
     let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
          Connection: close\r\n\r\n{text}",
         text.len()
@@ -392,6 +456,16 @@ async fn read_return(
     stream.write_all(reply.as_bytes()).await.ok();
     stream.shutdown().await.ok();
     outcome
+}
+
+fn page(title: &str, text: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>\
+         <style>:root{{color-scheme:light dark}}\
+         body{{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:20vh auto;padding:0 1rem}}\
+         h1{{font-size:1.4rem}}</style><h1>{title}</h1><p>{text}</p>"
+    )
 }
 
 /// `GET /google?state=...&code=... HTTP/1.1`. A request without our `state` did
@@ -416,7 +490,9 @@ fn parse_return(line: &str, path: &str, state: &str) -> Option<Result<Secret, Er
     if let Some(why) = value("error") {
         return Some(Err(Error::Refused(why)));
     }
-    value("code").map(|c| Ok(Secret::new(c)))
+    value("code")
+        .filter(|c| !c.is_empty())
+        .map(|c| Ok(Secret::new(c)))
 }
 
 #[cfg(test)]
@@ -508,6 +584,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_web_client_is_heard_wherever_localhost_leads() {
+        let key = ClientKey {
+            kind: ClientKind::Web,
+            ..desktop()
+        };
+        let sign_in = SignIn::start(&key, &["openid"], None).await.unwrap();
+        let again = SignIn::start(&key, &["openid"], None).await.unwrap_err();
+        assert!(again.to_string().contains("47813"), "{again}");
+        if sign_in.listener6.is_none() {
+            return;
+        }
+        let state = sign_in.state.clone();
+        let browser = visit(format!(
+            "http://[::1]:{WEB_PORT}/google?state={state}&code=c"
+        ));
+        let (code, _) = tokio::join!(sign_in.code(), browser);
+        assert_eq!(code.unwrap().expose(), "c");
+    }
+
+    #[tokio::test]
     async fn signing_in_end_to_end() {
         let claims = URL_SAFE_NO_PAD.encode(json!({"email": "a@example.com"}).to_string());
         let server = FakeServer::start(vec![Canned::json(
@@ -529,6 +625,8 @@ mod tests {
         assert_eq!(query(&url, "prompt"), "consent");
         let (redirect, state) = (query(&url, "redirect_uri"), query(&url, "state"));
         assert!(redirect.starts_with("http://127.0.0.1:"));
+        let shown = format!("{sign_in:?}");
+        assert!(!shown.contains(&state) && !shown.contains(&sign_in.verifier));
 
         let oauth = oauth(&server);
         let browser = async {
@@ -544,7 +642,7 @@ mod tests {
         };
         let (tokens, page) = tokio::join!(sign_in.finish(&oauth, REQUEST_TIMEOUT), browser);
         let tokens = tokens.unwrap();
-        assert!(page.contains("Signed in"));
+        assert!(page.contains("Go back to Kitty"));
         assert_eq!(tokens.access.expose(), "at");
         assert_eq!(tokens.refresh.as_ref().unwrap().expose(), "rt");
         assert_eq!(tokens.email.as_deref(), Some("a@example.com"));
@@ -573,7 +671,7 @@ mod tests {
         );
         let (outcome, page) = tokio::join!(sign_in.finish(&oauth, REQUEST_TIMEOUT), visit(back));
         assert!(matches!(outcome, Err(Error::Refused(why)) if why == "access_denied"));
-        assert!(page.contains("Not signed in"));
+        assert!(page.contains("Not connected"));
 
         let sign_in = SignIn::start(&desktop(), &["s1"], None).await.unwrap();
         assert!(matches!(

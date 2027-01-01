@@ -134,10 +134,17 @@ pub struct ToolResult {
 impl ToolResult {
     /// The result as data: the structured one, else the text when it is JSON.
     pub fn data(&self) -> Value {
-        self.structured
-            .clone()
-            .or_else(|| serde_json::from_str(&self.text).ok())
-            .unwrap_or(Value::Null)
+        self.structured.clone().unwrap_or_else(|| self.parsed())
+    }
+
+    /// [`ToolResult::data`] and the text, without a copy of either.
+    pub fn into_data(mut self) -> (Value, String) {
+        let data = self.structured.take().unwrap_or_else(|| self.parsed());
+        (data, self.text)
+    }
+
+    fn parsed(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
     }
 }
 
@@ -240,7 +247,7 @@ impl Client {
         // Google's guide promises a reason code with a refused call, but its
         // servers send only a sentence. What the user said is known here.
         if let (Answer::Deny, Reply::Done(r)) = (answer, &mut reply) {
-            if r.failure.is_some() {
+            if r.failure == Some(Failure::Other) {
                 r.failure = Some(Failure::Denied);
             }
         }
@@ -329,21 +336,25 @@ impl Client {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         };
-        let stream = header("content-type").is_some_and(|t| t.starts_with("text/event-stream"));
+        let stream = header("content-type")
+            .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/event-stream"));
         let retry_after = header("retry-after")
             .and_then(|s| s.parse().ok())
             .map(Duration::from_secs);
 
+        // A refusal is one whether or not its explanation arrives whole.
+        let refused = !(200..300).contains(&status);
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| Error::NoReply(e.without_url().to_string()))?
-        {
-            if bytes.len() + chunk.len() > MAX_REPLY_BYTES {
-                return Err(Error::Unreadable("it is too large"));
+        loop {
+            match response.chunk().await {
+                Ok(None) => break,
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= MAX_REPLY_BYTES => {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(Some(_)) | Err(_) if refused => break,
+                Ok(Some(_)) => return Err(Error::Unreadable("it is too large")),
+                Err(e) => return Err(Error::NoReply(e.without_url().to_string())),
             }
-            bytes.extend_from_slice(&chunk);
         }
         let size = bytes.len();
         let text = String::from_utf8_lossy(&bytes);
@@ -718,6 +729,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!e.may_have_run(), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_breaks_off_is_still_a_refusal() {
+        for (status, may_have_run) in [
+            (429, false),
+            (400, false),
+            (403, false),
+            (500, true),
+            (200, true),
+        ] {
+            let server = FakeServer::start(vec![Canned::Cut(status)]).await;
+            let client = Client::new("Kitty", "0", None)
+                .unwrap()
+                .at(&server.url("/"));
+            let e = client
+                .call(&Secret::new("t"), &send(), Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(e.may_have_run(), may_have_run, "{status}: {e}");
+        }
     }
 
     #[tokio::test]

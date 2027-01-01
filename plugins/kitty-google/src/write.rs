@@ -39,14 +39,19 @@ pub async fn file(
     timeout: Duration,
 ) -> Result<Value, Problem> {
     let drive = |tool, args| look(client, token, Service::Drive, tool, args, timeout);
-    let file = drive(
-        "get_file_metadata",
-        json!({"fileId": id, "excludeContentSnippets": true, "includeRichMetadata": true}),
-    )
-    .await?;
-    // Not everybody may list a file's people. Then it is not private.
-    let people = match drive("get_file_permissions", json!({"fileId": id})).await {
-        Ok(v) => v["permissions"].clone(),
+    let (file, people) = tokio::join!(
+        drive(
+            "get_file_metadata",
+            json!({"fileId": id, "excludeContentSnippets": true, "includeRichMetadata": true}),
+        ),
+        drive("get_file_permissions", json!({"fileId": id})),
+    );
+    let file = file?;
+    // Not everybody may list a file's people. Then it is not private, and
+    // neither is one with more people than came.
+    let people = match people {
+        Ok(v) if !text(&v, "nextPageToken").is_empty() => Value::Null,
+        Ok(mut v) => v["permissions"].take(),
         Err(Problem::Refused(_)) => Value::Null,
         Err(e) => return Err(e),
     };
@@ -95,12 +100,17 @@ pub fn event_is_private(event: &Value) -> bool {
         Value::Array(all) => all.iter().all(|a| a["self"] == true),
         _ => false,
     };
-    alone && event["organizer"]["self"] == true
+    alone
+        // Some guests were left out of the list.
+        && event["attendeesOmitted"] != true
+        // Anyone who can see the calendar reads it.
+        && event["visibility"] != "public"
+        && event["organizer"]["self"] == true
 }
 
 /// A task nobody else sees: shared ones say how they are shared.
 pub fn task_is_private(task: &Value) -> bool {
-    !task["id"].is_null() && task["assignmentInfo"].is_null()
+    !text(task, "id").is_empty() && task["assignmentInfo"].is_null()
 }
 
 pub fn same_address(a: &str, b: &str) -> bool {
@@ -129,6 +139,15 @@ pub fn reply_to(message: &Value, me: &str, all: bool) -> (Vec<String>, Vec<Strin
             .filter(|a| !a.is_empty())
             .collect()
     };
+    let once = |l: Vec<String>| {
+        let mut out: Vec<String> = Vec::new();
+        for a in l {
+            if !out.iter().any(|o| same_address(o, &a)) {
+                out.push(a);
+            }
+        }
+        out
+    };
     let sender = bare_address(&text(message, "sender"));
     let others = |l: Vec<String>, skip: &[String]| -> Vec<String> {
         l.into_iter()
@@ -138,7 +157,13 @@ pub fn reply_to(message: &Value, me: &str, all: bool) -> (Vec<String>, Vec<Strin
     let mut to = if same_address(&sender, me) {
         list("toRecipients")
     } else {
-        vec![sender.clone()]
+        // Nobody, when Google does not say who it is from.
+        once(
+            vec![sender.clone()]
+                .into_iter()
+                .filter(|a| !a.is_empty())
+                .collect(),
+        )
     };
     if all && !same_address(&sender, me) {
         to.extend(others(list("toRecipients"), &to));
@@ -148,16 +173,17 @@ pub fn reply_to(message: &Value, me: &str, all: bool) -> (Vec<String>, Vec<Strin
     } else {
         Vec::new()
     };
-    (to, cc)
+    (once(to), once(cc))
 }
 
 /// "ana@example.com" from "Ana Li <ana@example.com>".
 pub fn bare_address(text: &str) -> String {
     let text = text.trim();
-    match (text.rfind('<'), text.rfind('>')) {
-        (Some(a), Some(b)) if a < b => text[a + 1..b].trim().to_string(),
-        _ => text.to_string(),
-    }
+    text.rfind('<')
+        .map(|a| &text[a + 1..])
+        .and_then(|rest| rest.split_once('>'))
+        .map_or(text, |(address, _)| address.trim())
+        .to_string()
 }
 
 /// "Lunch, 2027-01-04T12:00:00-05:00 to ...", for a card and for the model.
@@ -187,7 +213,8 @@ pub fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-/// Without characters that show nothing or turn the writing direction. Google
+/// Without characters that show nothing or turn the writing direction, except
+/// a line's end and a tab. Google
 /// puts some into the addresses in its questions, with a full-width "@", so
 /// that nothing makes links of them; a sender could put them into a subject
 /// to make it read as another.
@@ -207,10 +234,15 @@ pub fn visible(text: &str) -> String {
             }
             '\u{00AD}'
             | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}' => {}
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            // Invisible copies of the ASCII letters.
+            | '\u{E0000}'..='\u{E007F}' => {}
+            c if c.is_control() && !['\n', '\r', '\t'].contains(c) => {}
             c => out.push(*c),
         }
     }
@@ -287,6 +319,8 @@ mod tests {
             // Guests may be hidden from an invited person.
             json!({"organizer": {"email": "ana@example.com"}}),
             json!({"attendees": []}),
+            json!({"organizer": mine, "attendeesOmitted": true}),
+            json!({"organizer": mine, "visibility": "public"}),
             json!({}),
         ] {
             assert!(!event_is_private(&event), "{event}");
@@ -300,6 +334,7 @@ mod tests {
             &json!({"id": "t", "assignmentInfo": {"surfaceType": "DOCUMENT"}})
         ));
         assert!(!task_is_private(&json!({})));
+        assert!(!task_is_private(&json!({"id": ""})));
     }
 
     #[test]
@@ -324,6 +359,20 @@ mod tests {
         // The user's own message: on to the same people, not to themself.
         let mine = json!({"sender": "ME@example.com", "toRecipients": ["bo@example.com"]});
         assert_eq!(reply_to(&mine, ME, false).0, list(&["bo@example.com"]));
+        // Nobody twice, and nobody at all when Google does not say.
+        let twice = json!({
+            "sender": "ana@example.com",
+            "toRecipients": ["bo@example.com", "Bo <BO@example.com>"],
+        });
+        assert_eq!(
+            reply_to(&twice, ME, true).0,
+            list(&["ana@example.com", "bo@example.com"])
+        );
+        assert!(reply_to(&json!({}), ME, false).0.is_empty());
+        assert_eq!(
+            bare_address("Ana <ana@example.com> (x>y)"),
+            "ana@example.com"
+        );
     }
 
     #[test]
@@ -341,6 +390,7 @@ mod tests {
             visible("ana\u{2060}\u{FF20}\u{200B}example.com"),
             "ana@example.com"
         );
+        assert_eq!(visible("a\u{E0041}b\u{1}c\n"), "abc\n");
         assert_eq!(one_line("Invoice\u{202E}fdp\n\n now "), "Invoicefdp now");
         let family = "\u{1F468}\u{200D}\u{1F467}";
         assert_eq!(visible(family), family);

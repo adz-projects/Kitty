@@ -6,18 +6,20 @@
 
 use std::time::Duration;
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::client::{Call, Client, Error, Failure, Reply, Service};
-use crate::write::DRAFT;
+use crate::write::{one_line, DRAFT};
 use crate::Secret;
 
 /// The most results one service gives for one account.
 pub const MAX_RESULTS: usize = 5;
-const MAX_AGENDA: usize = 50;
-/// Tasks have no search of their own: this many open ones are looked through.
+/// The most events, or tasks, an agenda takes from one account.
+pub const MAX_AGENDA: usize = 50;
+/// Tasks have no search of their own: this many open ones are looked through,
+/// and as many of all.
 const TASKS_LOOKED_THROUGH: usize = 100;
 const EXTRACT_CHARS: usize = 220;
 
@@ -66,13 +68,37 @@ impl Day {
         let fits = digits(y, 4)
             && digits(m, 2)
             && digits(d, 2)
-            && (1..=12).contains(&m.parse::<u32>().ok()?)
-            && (1..=31).contains(&d.parse::<u32>().ok()?);
+            && (1..=days_in(y.parse().ok()?, m.parse().ok()?)).contains(&d.parse::<u32>().ok()?);
         fits.then(|| Self(text.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+fn day_before(day: &str) -> Option<String> {
+    let day = Day::parse(day)?.0;
+    let part = |r: std::ops::Range<usize>| day[r].parse::<u32>().ok();
+    let (y, m, d) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    let (y, m, d) = match (m, d) {
+        (1, 1) => (y.checked_sub(1)?, 12, 31),
+        (m, 1) => (y, m - 1, days_in(y, m - 1)),
+        (m, d) => (y, m, d - 1),
+    };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// None for a month there is not.
+fn days_in(year: u32, month: u32) -> u32 {
+    match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
     }
 }
 
@@ -110,7 +136,7 @@ pub(crate) async fn call(
         .await?
     {
         Reply::Done(r) => match r.failure {
-            None => Ok((r.data(), r.text)),
+            None => Ok(r.into_data()),
             Some(Failure::Denied | Failure::BlockedByAdmin | Failure::Other) => {
                 Err(Problem::Refused(r.text))
             }
@@ -128,8 +154,22 @@ pub async fn search(
     timeout: Duration,
 ) -> Result<Vec<Item>, Problem> {
     let (tool, args) = search_call(service, query);
-    let (data, _) = call(client, token, service, tool, args, timeout).await?;
-    Ok(items(service, &data, query))
+    let all = call(client, token, service, tool, args, timeout);
+    if service != Service::Tasks {
+        return Ok(items(service, &all.await?.0, query));
+    }
+    // The open ones by themselves too: many done ones would hide them.
+    let args = json!({"pageSize": TASKS_LOOKED_THROUGH});
+    let open = call(client, token, service, tool, args, timeout);
+    let (open, all) = tokio::join!(open, all);
+    let mut found = items(service, &open?.0, query);
+    for item in items(service, &all?.0, query) {
+        if !found.iter().any(|f| f.id == item.id) {
+            found.push(item);
+        }
+    }
+    found.truncate(MAX_RESULTS);
+    Ok(found)
 }
 
 /// One small call, to learn whether a service really answers: it may be
@@ -250,7 +290,7 @@ fn items(service: Service, data: &Value, query: &Query) -> Vec<Item> {
             })
             .collect(),
     };
-    all.into_iter().take(MAX_RESULTS).collect()
+    all.into_iter().take(MAX_RESULTS).map(clean).collect()
 }
 
 /// Events and dated tasks between two moments, for an agenda. Each with the
@@ -278,7 +318,7 @@ pub async fn events(
         .as_array()
         .into_iter()
         .flatten()
-        .map(|e| (moment(&e["start"]), event_item(e)))
+        .map(|e| (moment(&e["start"]), clean(event_item(e))))
         .collect())
 }
 
@@ -301,7 +341,7 @@ pub async fn tasks(
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| (task_when(t), task_item(t)))
+        .map(|t| (task_when(t), clean(task_item(t))))
         .collect())
 }
 
@@ -347,7 +387,7 @@ async fn file(
 ) -> Result<Content, Problem> {
     let run =
         |tool: &'static str, args: Value| call(client, token, Service::Drive, tool, args, timeout);
-    match run("read_file_content", json!({"fileId": id})).await {
+    let no_text = match run("read_file_content", json!({"fileId": id})).await {
         Ok((v, _)) if !text(&v, "fileContent").trim().is_empty() => {
             return Ok(Content::Text(Document {
                 title: text(&v, "title"),
@@ -355,15 +395,28 @@ async fn file(
                 link: text(&v, "viewUrl"),
             }))
         }
-        // No text for this kind of file: fetch the file itself.
-        Ok(_) | Err(Problem::Refused(_)) => {}
+        Ok(_) => None,
+        Err(Problem::Refused(why)) => Some(why),
         Err(e) => return Err(e),
-    }
+    };
     let (about, _) = run(
         "get_file_metadata",
         json!({"fileId": id, "excludeContentSnippets": true}),
     )
     .await?;
+    // Google's own kinds are no files to fetch: this one is empty, or a form,
+    // a folder or the like.
+    if text(&about, "mimeType").starts_with("application/vnd.google-apps.") {
+        return match no_text {
+            Some(why) => Err(Problem::Refused(why)),
+            None => Ok(Content::Text(Document {
+                title: text(&about, "title"),
+                text: "(there is no text in it)".into(),
+                link: text(&about, "viewUrl"),
+            })),
+        };
+    }
+    // No text for this kind of file: fetch the file itself.
     let (data, plain) = run("download_file_content", json!({"fileId": id})).await?;
     let bytes = encoded(&data, &plain)
         .ok_or_else(|| Problem::Refused("the file's contents did not arrive".into()))?;
@@ -375,25 +428,44 @@ async fn file(
 }
 
 /// The Base64 in a download. Google publishes no format for this reply, so it
-/// is found by what it is: the longest text in it that decodes.
+/// is found by what it is: a field named for contents, else the longest text
+/// that decodes and is not named as something else.
 fn encoded(data: &Value, plain: &str) -> Option<Vec<u8>> {
-    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    fn strings<'a>(name: &str, v: &'a Value, out: &mut Vec<(bool, &'a str)>) {
+        let name = name.to_ascii_lowercase();
+        let is = |parts: &[&str]| parts.iter().any(|p| name.contains(p));
         match v {
-            Value::String(s) => out.push(s),
-            Value::Array(l) => l.iter().for_each(|v| strings(v, out)),
-            Value::Object(m) => m.values().for_each(|v| strings(v, out)),
+            // What a file is called or known by can be Base64 by accident.
+            Value::String(_)
+                if name == "id"
+                    || is(&[
+                        "fileid", "driveid", "mime", "title", "name", "url", "link", "hash",
+                        "checksum", "md5", "sha1", "sha256", "token",
+                    ]) => {}
+            Value::String(s) => out.push((is(&["content", "data", "base64", "blob", "bytes"]), s)),
+            Value::Array(l) => l.iter().for_each(|v| strings(&name, v, out)),
+            Value::Object(m) => m.iter().for_each(|(k, v)| strings(k, v, out)),
             _ => {}
         }
     }
     let mut all = Vec::new();
-    strings(data, &mut all);
+    strings("", data, &mut all);
     if data.is_null() {
-        all.push(plain.trim());
+        all.push((true, plain));
     }
-    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    all.into_iter()
-        .filter(|s| s.len() >= 8)
-        .find_map(|s| STANDARD.decode(s).or_else(|_| URL_SAFE.decode(s)).ok())
+    all.sort_by_key(|(named, s)| std::cmp::Reverse((*named, s.len())));
+    all.into_iter().find_map(|(named, s)| {
+        let s: String = s.split_whitespace().collect();
+        let s = s.trim_end_matches('=');
+        // A short one counts only where contents are said to be.
+        if s.is_empty() || (!named && s.len() < 8) {
+            return None;
+        }
+        STANDARD_NO_PAD
+            .decode(s)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(s))
+            .ok()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +477,7 @@ pub(crate) fn text(v: &Value, name: &str) -> String {
 
 /// One line, entities decoded, cut at a word.
 fn extract(raw: &str) -> String {
-    let line = plain(raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = one_line(&plain(raw));
     if line.chars().count() <= EXTRACT_CHARS {
         return line;
     }
@@ -420,6 +492,10 @@ fn plain(raw: &str) -> String {
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
+        if tail.starts_with("<!--") {
+            rest = tail.find("-->").map_or("", |end| &tail[end + 3..]);
+            continue;
+        }
         // Neither `a < b` nor `<ana@example.com>` is a tag.
         let name: String = tail[1..]
             .trim_start_matches(['/', '!'])
@@ -431,7 +507,15 @@ fn plain(raw: &str) -> String {
             .chars()
             .next();
         let is_tag = !name.is_empty() && after.is_some_and(|c| " \t\r\n/>".contains(c));
-        match tail.find('>').filter(|_| is_tag) {
+        match tag_end(tail).filter(|_| is_tag) {
+            // What is in these is for the browser, not for a reader.
+            Some(_) if !tail.starts_with("</") && ["style", "script"].contains(&name.as_str()) => {
+                let close = format!("</{name}");
+                rest = tail
+                    .to_ascii_lowercase()
+                    .find(&close)
+                    .map_or("", |at| &tail[at..]);
+            }
             Some(end) => {
                 if ["br", "p", "div", "li", "tr"].contains(&name.as_str()) {
                     out.push('\n');
@@ -445,16 +529,66 @@ fn plain(raw: &str) -> String {
         }
     }
     out.push_str(rest);
-    for (code, c) in [
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&nbsp;", " "),
-        ("&amp;", "&"),
-    ] {
-        out = out.replace(code, c);
+    entities(&out)
+}
+
+/// A longer one is no tag worth reading to its end.
+const MAX_TAG_CHARS: usize = 8 * 1024;
+
+/// Where the tag `text` starts with ends: a `>` inside quotes does not end it.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in text.char_indices().take(MAX_TAG_CHARS) {
+        match (quote, c) {
+            (None, '>') => return Some(i),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if q == c => quote = None,
+            _ => {}
+        }
     }
+    // A quote nobody closed.
+    text.find('>')
+}
+
+/// `&amp;`, `&#39;`, `&#x27;` and the like, each decoded once.
+fn entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let name = rest
+            .find(';')
+            .filter(|end| *end <= 10)
+            .map(|end| &rest[1..end]);
+        let c = name.and_then(|n| match n {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            "amp" => Some('&'),
+            n => {
+                let n = n.strip_prefix('#')?;
+                let code = match n.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => n.parse().ok()?,
+                };
+                char::from_u32(code)
+            }
+        });
+        match (c, name) {
+            (Some(c), Some(n)) => {
+                out.push(c);
+                rest = &rest[n.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -484,6 +618,16 @@ fn people(message: &Value, field: &str) -> String {
         .join(", ")
 }
 
+/// What a result is called, and by whom: others choose these, so nothing in
+/// them may be hidden or start a line of its own.
+fn clean(item: Item) -> Item {
+    Item {
+        title: one_line(&item.title),
+        who: one_line(&item.who),
+        ..item
+    }
+}
+
 fn mail_item(thread: &Value) -> Item {
     // The newest message stands for the thread.
     let last = thread["messages"]
@@ -491,7 +635,11 @@ fn mail_item(thread: &Value) -> Item {
         .and_then(|m| m.last())
         .cloned()
         .unwrap_or(Value::Null);
-    let count = thread["messageCount"].as_u64().unwrap_or(1);
+    // Google writes its larger numbers as text.
+    let count = thread["messageCount"]
+        .as_u64()
+        .or_else(|| thread["messageCount"].as_str()?.parse().ok())
+        .unwrap_or(1);
     let subject = match text(&last, "subject") {
         s if s.trim().is_empty() => "(no subject)".to_string(),
         s => s,
@@ -604,10 +752,11 @@ fn moment(v: &Value) -> String {
 pub(crate) fn event_when(e: &Value) -> String {
     let (start, end) = (moment(&e["start"]), moment(&e["end"]));
     match e["start"]["date"].as_str() {
-        // The end day of an all-day event is the day after.
-        Some(day) if text(&e["start"], "dateTime").is_empty() => {
-            format!("{day}, all day (until {end}, not included)")
-        }
+        // The end day of an all-day event is the day after its last.
+        Some(day) if text(&e["start"], "dateTime").is_empty() => match day_before(&end) {
+            Some(last) if last.as_str() > day => format!("{day} to {last}, all day"),
+            _ => format!("{day}, all day"),
+        },
         _ if end.is_empty() => start,
         _ => format!("{start} to {end}"),
     }
@@ -765,6 +914,7 @@ fn task_matches(t: &Value, q: &Query) -> bool {
 mod tests {
     use super::*;
     use crate::testing::{Canned, FakeServer};
+    use base64::engine::general_purpose::STANDARD;
 
     const SECOND: Duration = Duration::from_secs(5);
 
@@ -805,8 +955,11 @@ mod tests {
     #[test]
     fn days_are_days() {
         assert!(Day::parse(" 2026-12-31 ").is_some());
+        assert!(Day::parse("2028-02-29").is_some());
         for bad in [
             "2026-13-01",
+            "2027-02-29",
+            "2026-04-31",
             "2026-1-1",
             "tomorrow",
             "2026-12-31' or '1'='1",
@@ -928,6 +1081,64 @@ mod tests {
         assert!(doc.text.contains("To: me@example.com"));
         assert!(doc.text.contains("Attachments (not readable here): a.pdf"));
         assert!(doc.text.find("First.").unwrap() < doc.text.find("Second.").unwrap());
+    }
+
+    #[test]
+    fn a_download_is_found_by_its_name() {
+        let found = |v: Value| encoded(&v, "");
+        // A tiny file next to an id and a checksum that decode too.
+        assert_eq!(
+            found(json!({
+                "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
+                "md5Checksum": "d41d8cd98f00b204e9800998ecf8427e",
+                "content": "aGk=",
+            })),
+            Some(b"hi".to_vec())
+        );
+        // Broken into lines, and without its padding.
+        assert_eq!(
+            found(json!({"blob": "aGVsbG8g\r\nd29ybGQ"})),
+            Some(b"hello world".to_vec())
+        );
+        assert_eq!(found(json!({"id": "aGVsbG8gd29ybGQ="})), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_google_document_is_not_downloaded() {
+        let server = FakeServer::start(vec![
+            done(json!({"fileContent": ""})),
+            done(json!({"title": "Notes", "mimeType": "application/vnd.google-apps.document"})),
+        ])
+        .await;
+        let got = read(
+            &client(&server),
+            &Secret::new("t"),
+            Service::Drive,
+            "1",
+            SECOND,
+        )
+        .await;
+        assert!(matches!(got.unwrap(), Content::Text(d) if d.title == "Notes"));
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn html_becomes_what_a_reader_sees() {
+        for (html, text) in [
+            ("a<!-- hidden <b>note</b> -->b", "ab"),
+            (
+                "<style>p { color: red }</style>Hi<script>x()</script> there",
+                "Hi there",
+            ),
+            (r#"<a title="1 > 2">link</a>"#, "link"),
+            (
+                "don&#8217;t &amp;lt; &#x27;now&#x27; &bogus; AT&T",
+                "don\u{2019}t &lt; 'now' &bogus; AT&T",
+            ),
+            ("a < b <ana@example.com>", "a < b <ana@example.com>"),
+        ] {
+            assert_eq!(plain(html), text);
+        }
     }
 
     #[tokio::test]
